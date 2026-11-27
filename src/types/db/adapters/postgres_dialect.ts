@@ -65,6 +65,25 @@ export function searchVectorExpression(searchableCols: string[]): string {
   return `to_tsvector('simple', ${parts.join(" || ' ' || ")})`;
 }
 
+/**
+ * Canonical form of a tsvector expression for comparison. `pg_get_expr`
+ * deparses the stored generated-column expression with its own spelling
+ * (upper-case keywords, `::regconfig` / `::text` casts, extra parentheses
+ * around the concatenation), so a raw string comparison against
+ * searchVectorExpression() would always differ. Lower-casing and stripping
+ * casts, quotes, parentheses, and whitespace collapses both spellings to
+ * the same string for the same ordered column list — and different lists
+ * still differ, because the column names and their order survive the
+ * stripping. Only used to decide whether the stored column matches the
+ * schema's searchable columns, never to build SQL.
+ */
+export function normalizeSearchVectorExpression(expr: string): string {
+  return expr
+    .toLowerCase()
+    .replace(/::[a-z_]+/g, "")
+    .replace(/["()\s]/g, "");
+}
+
 export class PostgresDialect implements SqlDialect {
   readonly name = "pglite";
   readonly supportsReturning = true;

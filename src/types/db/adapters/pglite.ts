@@ -54,6 +54,7 @@ import {
   postgresDialect,
   PostgresDialect,
   PGLITE_SEARCH_VECTOR_COLUMN,
+  normalizeSearchVectorExpression,
   searchVectorExpression,
 } from "./postgres_dialect";
 
@@ -75,6 +76,8 @@ export const PGLITE_CAPABILITIES: AdapterCapabilities = {
   maxBindParams: 65535,
   // The Postgres dialect compiles runnable SQL.
   compilerSql: true,
+  // The dialect emits ON DELETE … in DDL; Postgres enforces it.
+  referentialActions: "native",
 };
 
 /**
@@ -786,9 +789,15 @@ export class PGliteSession implements DatabaseSession<"async"> {
    * Makes sure one table's search vector exists and matches its
    * searchable columns. Called by search() so a first search never fails
    * on a missing column. Idempotent: ADD COLUMN IF NOT EXISTS + CREATE
-   * INDEX IF NOT EXISTS. A column whose expression no longer matches
-   * (searchable columns changed) is not rewritten here — use
-   * rebuildSearchIndex for that.
+   * INDEX IF NOT EXISTS when the column is absent. When the column
+   * exists but its generated expression no longer matches the
+   * searchable columns (a column was marked or unmarked searchable
+   * since the last sync), the stored expression is stale — new terms
+   * would return no hits and removed terms would keep ghost-matching —
+   * so the index is rebuilt from the current schema (see
+   * rebuildSearchIndex). The comparison uses the canonical form of
+   * both expressions: pg_get_expr deparses the stored definition with
+   * its own spelling, so a raw string comparison would always differ.
    */
   /** Whether the search-vector generated column exists on this table (the PGlite shape of an FTS index). */
   async ftsTableExists(table: string): Promise<boolean> {
@@ -820,9 +829,34 @@ export class PGliteSession implements DatabaseSession<"async"> {
           `Create it first (a schema with autoMigrate creates tables on open).`,
       );
     }
-    for (const stmt of pgDialect.compileSearchRepairStatements(table, schema)) {
-      await this.executeBatch(stmt);
+    // The stored generated-column definition, or null when the column
+    // is absent. pg_get_expr deparses it; the canonical comparison
+    // below forgives the deparser's spelling.
+    const live = (await this.run(
+      `SELECT pg_get_expr(d.adbin, d.adrelid) AS expr FROM pg_attrdef d ` +
+        `JOIN pg_class c ON c.oid = d.adrelid ` +
+        `JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum ` +
+        `WHERE c.relname = $1 AND c.relnamespace = 'public'::regnamespace AND a.attname = $2;`,
+      [table, PGLITE_SEARCH_VECTOR_COLUMN],
+      "get",
+    )) as { expr: string } | null;
+    if (live === null || live === undefined) {
+      for (const stmt of pgDialect.compileSearchRepairStatements(table, schema)) {
+        await this.executeBatch(stmt);
+      }
+      return;
     }
+    if (
+      normalizeSearchVectorExpression(live.expr) !==
+      normalizeSearchVectorExpression(searchVectorExpression(cols))
+    ) {
+      // Stale expression: drop and re-add the generated column (and
+      // its GIN index) from the current searchable columns.
+      await this.rebuildSearchIndex(table, schema);
+      return;
+    }
+    // Expression matches — still make sure the GIN index exists.
+    await this.executeBatch(pgDialect.compileSearchIndexSql(table));
   }
 
   /** Finalizes and purges cached prepared statements. PGlite keeps none — a no-op. */

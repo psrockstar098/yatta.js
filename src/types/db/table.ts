@@ -923,6 +923,48 @@ export class Table<
               });
             }
 
+            // Drivers that emulate referential actions (DuckDB: the
+            // database cannot express ON DELETE CASCADE / SET NULL in
+            // DDL) must delete through the session, where the
+            // emulation lives — a compiled DELETE here would hit the
+            // FK and throw, with the children still referenced. A
+            // schemaless table has no schema for the session method,
+            // so it keeps the compiled path (no cascade, as before).
+            //
+            // The emulated delete deliberately does NOT run inside
+            // db.transaction(), even though every other Table write
+            // does: DuckDB 2.0.1's FK enforcement on DELETE does not
+            // see rows deleted or nulled earlier in the same
+            // transaction — a child deleted in the transaction still
+            // counts as referencing, so the parent DELETE always
+            // throws (probe-verified: raw UPDATE-then-DELETE and
+            // DELETE-then-DELETE both fail in one transaction, while
+            // the identical statements succeed one autocommit at a
+            // time). The session delete therefore runs in autocommit,
+            // exactly as a direct session.delete() call does — which
+            // is the documented, working session behaviour. The
+            // trade-off is atomicity: the cascade commits child by
+            // child, so a failure at the parent (e.g. a RESTRICT
+            // reference from a table outside the registry) leaves
+            // already-deleted children deleted instead of rolling
+            // back. The same limit applies to a cascade attempted
+            // inside a user transaction on DuckDB: db.session is then
+            // the ambient transaction session, so the engine limit
+            // hits and the FK error surfaces as it does today.
+            if (this.db.adapter.capabilities.referentialActions === "emulated" && this.schema) {
+              return chainResult(
+                this.db.mode,
+                this.db.session.delete(this.name, this.schema, options.where),
+                (deleted) => {
+                  return chainResult(
+                    this.db.mode,
+                    runSequential(this.db.mode, affectedPks.map((pk) => () => this.syncFtsDelete(pk))),
+                    () => ({ changes: deleted }),
+                  );
+                },
+              );
+            }
+
             // The where is compiled twice — once for the allowAll guard above and
             // once here. Both are the same pure compilation of the same input; the
             // guard needs the clause before the statement exists.

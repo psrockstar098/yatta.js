@@ -145,6 +145,19 @@ export interface AdapterCapabilities {
    * instead of compiling SQL itself.
    */
   readonly compilerSql: boolean;
+  /**
+   * How ON DELETE referential actions (CASCADE / SET NULL) are honoured.
+   * `"native"`: the dialect emits `ON DELETE …` in DDL and the database
+   * enforces the action itself (SQLite, PGlite, Turso). `"emulated"`:
+   * the database cannot express the action in DDL (DuckDB rejects
+   * `ON DELETE CASCADE` / `SET NULL` at parse time), so the adapter
+   * emulates it in `session.delete()` from an FK registry — and Table
+   * must route its deletes through the session instead of compiling its
+   * own DELETE, or the emulation never runs. SurrealDB declares
+   * `"native"` only because it has no enforced foreign keys at all and
+   * Table never takes the compiled-SQL delete path there.
+   */
+  readonly referentialActions: "native" | "emulated";
 }
 
 /** A find query compiled to dialect-neutral shape (no SQL strings). */

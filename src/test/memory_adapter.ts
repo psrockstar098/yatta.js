@@ -52,6 +52,8 @@ export const MEMORY_CAPABILITIES: AdapterCapabilities = {
   // The test double carries the real SQLite dialect; Table never runs
   // against it through YattaDB, but the compiler path is its shape.
   compilerSql: true,
+  // A Map store enforces no foreign keys, so there is nothing to emulate.
+  referentialActions: "native",
 };
 
 const CLOSED_MESSAGE = "Cannot use a closed database.";

@@ -82,7 +82,7 @@ methods need column definitions.
 |---|---|---|---|---|---|
 | Mode | sync | async | async | async | async |
 | Joins | no — relations are batched separate queries | no | no | no | no |
-| Foreign keys | yes | yes | yes | emulated in `delete()` — DuckDB rejects `ON DELETE CASCADE` / `SET NULL` at parse, so the dialect emits bare `REFERENCES` and the adapter cascades from an FK registry built at `syncSchema` | no — not enforced |
+| Foreign keys | yes | yes | yes | emulated in `delete()` — DuckDB rejects `ON DELETE CASCADE` / `SET NULL` at parse, so the dialect emits bare `REFERENCES` and the adapter cascades from an FK registry built at `syncSchema` (rebuilt from the catalog on a reopen without `syncSchema`). `Table.delete` routes through the session for this driver, in autocommit — a cascade cannot run inside a transaction on DuckDB 2.0.1 (see the DuckDB limits below) | no — not enforced |
 | ACID transactions | yes | yes | yes | yes, but a failed statement aborts the whole transaction (Postgres-style) | yes, but nested `transaction()` throws (no savepoints) |
 | Savepoints | yes | yes (nested tx uses `SAVEPOINT`) | yes | **no** — `SAVEPOINT` is a parser error in DuckDB 2.0.1; a nested call joins the outer transaction and an inner failure rolls back everything | no |
 | RETURNING clause | yes | yes | yes | yes | yes (CREATE/UPDATE/UPSERT return records; DELETE returns nothing, so the adapter counts first) |
@@ -151,19 +151,37 @@ including the SurrealDB null handling: `docs/db-migration.md`.
 
 ## Per-driver limits
 
-- **PGlite.** `syncSchema` does not rewrite an existing `__yatta_tsv`
-  expression when the searchable columns change — call
-  `rebuildSearchIndex()` instead. The ILIKE fallback (no searchable
+- **PGlite.** `ensureSearchIndex` compares the stored `__yatta_tsv`
+  generated-column definition against the current searchable columns
+  and rebuilds the column when they differ, so adding or removing a
+  searchable column takes effect on the next search or sync — no manual
+  `rebuildSearchIndex()` call needed. The ILIKE fallback (no searchable
   columns indexed) is a design choice; SQLite throws in that case.
   `pool.max` clamping is recorded at construction only. `mode:
   "immediate"` is accepted and has no Postgres effect.
 - **Turso.** Remote URLs are accepted but were not tested against a live
   server in this environment. BLOB values arrive as `ArrayBuffer` and are
   converted to `Uint8Array`; `COUNT(*)` is a number;
-  `lastInsertRowid` is a bigint converted to `Number`.
+  `lastInsertRowid` is a bigint converted to `Number`. `restore()`
+  clears the cached search vocabulary (and the FTS-verified flag), so
+  typo correction reflects the restored file.
+- **SQLite.** `restore()` clears the cached search vocabulary (and the
+  FTS-verified flag), so typo correction reflects the restored file.
+  Integers past 2^53 are rounded silently — see the integers limit below.
 - **DuckDB.** No `IDENTITY` / `AUTOINCREMENT` — `col.id()` is a sequence
-  default plus `setval` past `MAX(id)`. Session-path deletes cascade /
-  set-null from the FK registry; raw-SQL deletes do not. A failed statement
+  default plus `setval` past `MAX(id)`. Session-path and ORM deletes
+  cascade / set-null from the FK registry; raw-SQL deletes do not. The
+  ORM delete runs in autocommit, not inside a transaction: DuckDB
+  2.0.1's FK check does not see rows deleted or nulled earlier in the
+  same transaction, so a cascade attempted inside `db.transaction()`
+  fails with the FK error — a childless delete inside a transaction
+  still works, and the cascade itself is not atomic (children commit
+  one by one). A database reopened without `syncSchema` rebuilds the
+  registry from `information_schema` on first delete; the catalog
+  stores no intended action, so the action is inferred from the child
+  column's nullability (nullable → SET NULL, otherwise CASCADE) — a
+  nullable CASCADE column is treated as SET NULL, and a plain /
+  RESTRICT FK as CASCADE or SET NULL the same way. A failed statement
   aborts the whole transaction. In-memory databases cannot be backed up or
   restored into.
 - **SurrealDB.** No enforced foreign keys and no `compilerSql` — `Table`
@@ -173,7 +191,26 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   ORM level, `Table` writes inside a `db.transaction()` callback join the
   ambient transaction — the engine joins instead of opening a nested one
   when the adapter has no savepoints — so the ordinary round trip (insert
-  inside a transaction, then commit or roll back) works.
+  inside a transaction, then commit or roll back) works. Explicit nulls
+  on insert survive even on columns with a default (`col.json()`,
+  `col.boolean()`, any `.default()`): the insert repairs them with one
+  UPDATE setting those fields to `none`; omitting the field still yields
+  the default. Text filters (`contains` / `startsWith` / `endsWith` /
+  `like`) skip rows holding null in the column instead of throwing.
+  BLOB values read back as `Uint8Array`. `delete()` counts first and
+  then deletes by the same filter, so under concurrency the reported
+  count can exceed the rows actually deleted — count-then-delete is not
+  atomic, and no retry is attempted. Multi-group search fetches all
+  matches and sorts them in JS (no LIMIT pushdown), so a many-group
+  search over a large table reads more rows than the limit asks for.
+
+- **Integers past 2^53 (all drivers).** There is no bigint column type:
+  `col.integer()` is a JS number, so a value past
+  `Number.MAX_SAFE_INTEGER` is out of contract and the drivers diverge
+  instead of agreeing. SQLite silently rounds it (9007199254740993 →
+  9007199254740992, no error); Turso, PGlite, and DuckDB throw rather
+  than corrupt it; SurrealDB returns the exact bigint. Keep ids and
+  epoch-millisecond timestamps inside the safe range.
 
 ## ScyllaDB — outside the portable API
 

@@ -47,8 +47,16 @@
 //   - DuckDB rejects ON DELETE CASCADE / SET NULL at parse time, so
 //     the dialect emits a bare REFERENCES (RESTRICT behaviour) and the
 //     adapter emulates CASCADE/SET NULL in delete() from an FK
-//     registry built at syncSchema. Session-path deletes cascade;
-//     raw-SQL deletes do not (the database cannot express the action).
+//     registry built at syncSchema (rebuilt from information_schema on
+//     first delete when the database was opened without syncSchema).
+//     Session-path AND ORM deletes cascade — Table routes its deletes
+//     through the session for this driver — while raw-SQL deletes do
+//     not (the database cannot express the action). The emulated
+//     delete runs in autocommit, not inside a transaction: DuckDB
+//     2.0.1's FK check does not see rows deleted or nulled earlier in
+//     the same transaction, so a cascade inside a transaction always
+//     throws (see Table.delete). The cascade is therefore not atomic
+//     across the child deletes.
 //   - Backup is CHECKPOINT + file copy (verified: a copied file
 //     reopens with its rows). In-memory databases cannot be backed up
 //     or restored into, like SQLite's restore refusal.
@@ -64,6 +72,7 @@ import type {
 } from "@duckdb/node-api";
 import { YattaError } from "../errors";
 import type { ColumnDefinition, DatabaseSchema, TableSchema } from "../schema";
+import { ColumnBuilder } from "../schema";
 import { tokenizeText } from "../search";
 import { SqlCompiler, escapeLike } from "../sql_compiler";
 import type {
@@ -132,6 +141,42 @@ function pkColumnName(schema: TableSchema): string | null {
     if (builder.def.primaryKey) return colName;
   }
   return "id" in schema ? "id" : null;
+}
+
+/**
+ * Builds a minimal TableSchema from introspected columns: names, coarse
+ * types, primary key, and nullability are recovered from the catalog;
+ * defaults, searchability, JSON-vs-text nuances, and the FK target are
+ * not — the registry only needs the schema for delete()/update()
+ * recursion (compile the child DELETE / the SET NULL UPDATE and find
+ * the child's pk), where those details do not matter. Column types are
+ * mapped coarsely onto the ORM's four storage types: BOOLEAN and JSON
+ * keep their flags (the dialect keys off those, not the storage type),
+ * integers stay INTEGER, everything else reads as TEXT.
+ */
+function introspectedTableSchema(columns: IntrospectedColumn[]): TableSchema {
+  const schema: TableSchema = {};
+  for (const c of columns) {
+    const base: Partial<ColumnDefinition> = {
+      primaryKey: c.primaryKey ? true : undefined,
+      notNull: c.nullable ? false : true,
+    };
+    const t = c.type.toUpperCase();
+    if (t === "BOOLEAN") {
+      schema[c.name] = new ColumnBuilder("INTEGER", { ...base, isBoolean: true });
+    } else if (t === "JSON") {
+      schema[c.name] = new ColumnBuilder("TEXT", { ...base, isJson: true });
+    } else if (t.includes("INT")) {
+      schema[c.name] = new ColumnBuilder("INTEGER", base);
+    } else if (t === "DOUBLE" || t === "FLOAT" || t === "REAL" || t === "DECIMAL") {
+      schema[c.name] = new ColumnBuilder("REAL", base);
+    } else if (t === "BLOB") {
+      schema[c.name] = new ColumnBuilder("BLOB", base);
+    } else {
+      schema[c.name] = new ColumnBuilder("TEXT", base);
+    }
+  }
+  return schema;
 }
 
 /**
@@ -207,7 +252,11 @@ export const DUCKDB_CAPABILITIES: AdapterCapabilities = {
   // rejected with a foreign-key constraint error. CASCADE / SET NULL
   // cannot be expressed in DuckDB DDL (parser error), so the adapter
   // emulates them in delete() from the FK registry syncSchema builds
-  // — session-path deletes cascade; raw-SQL deletes do not.
+  // (rebuilt from the catalog on a reopen without syncSchema) — and
+  // Table routes its deletes through the session for this driver, in
+  // autocommit, because the emulation cannot run inside a transaction
+  // on DuckDB 2.0.1. Session-path and ORM deletes cascade; raw-SQL
+  // deletes do not.
   foreignKeys: true,
   acidTransactions: true,
   // SAVEPOINT is a parser error in DuckDB 2.0.1: nested transactions
@@ -229,6 +278,11 @@ export const DUCKDB_CAPABILITIES: AdapterCapabilities = {
   maxBindParams: 999,
   // The DuckDB dialect compiles runnable SQL.
   compilerSql: true,
+  // DuckDB rejects ON DELETE CASCADE / SET NULL at parse time: the
+  // dialect emits a bare REFERENCES and delete() emulates the action
+  // from the FK registry, so Table must route deletes through the
+  // session (see Table.delete).
+  referentialActions: "emulated",
 };
 
 /** Connection options for the DuckDB adapter. */
@@ -276,6 +330,98 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     string,
     Array<{ childTable: string; childCol: string; onDelete: string; childSchema: TableSchema }>
   >();
+  /**
+   * Whether `fkChildren` is known-good for this connection. Set by
+   * syncSchemaBody (which builds the registry from the declared
+   * schema) and by ensureFkRegistryLoaded (which rebuilds it from the
+   * catalog). Cleared by restore(), whose file swap can change the
+   * schema under the registry.
+   */
+  protected fkRegistryLoaded = false;
+
+  /**
+   * Columns of a table from the catalog (shared by the adapter's
+   * listColumns and the FK-registry rebuild below).
+   */
+  protected async introspectColumns(table: string): Promise<IntrospectedColumn[]> {
+    const rows = (await this.run(
+      `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'main' AND table_name = $1 ORDER BY ordinal_position;`,
+      [table],
+      "all",
+    )) as { column_name: string; data_type: string; is_nullable: string }[];
+    const pkRows = (await this.run(
+      `SELECT kcu.column_name FROM information_schema.table_constraints tc ` +
+        `JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_name = tc.table_name ` +
+        `WHERE tc.table_schema = 'main' AND tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY';`,
+      [table],
+      "all",
+    )) as { column_name: string }[];
+    const pk = new Set(pkRows.map((r) => r.column_name));
+    return rows.map((c) => ({
+      name: c.column_name as string,
+      type: c.data_type as string,
+      nullable: c.is_nullable === "YES",
+      primaryKey: pk.has(c.column_name),
+    }));
+  }
+
+  /**
+   * Rebuilds the FK registry from the database catalog, for a database
+   * opened without syncSchema (ready() only): the in-memory registry is
+   * empty then, and without it delete() cannot emulate CASCADE /
+   * SET NULL at all. Runs once per connection (the loaded flag); a
+   * registry built by syncSchemaBody is exact and never rebuilt.
+   *
+   * HONEST LIMIT — the intended action is not in the catalog. DuckDB
+   * stores every FK as bare `REFERENCES …` (delete_rule `NO ACTION`,
+   * constraint text with no `ON DELETE` clause) whether the schema
+   * declared CASCADE, SET NULL, RESTRICT, or nothing at all, so the
+   * action is inferred from the child column's nullability: a nullable
+   * child column is treated as SET NULL (the schema builder forces
+   * SET NULL columns nullable, so a real SET NULL is always caught)
+   * and a non-nullable one as CASCADE. That inference is wrong for
+   * two shapes: a nullable CASCADE column is treated as SET NULL
+   * (children survive with a null FK instead of being deleted), and
+   * a plain / RESTRICT FK is treated as CASCADE when non-nullable or
+   * SET NULL when nullable (a parent delete that should have been
+   * rejected cascades instead). The normal ORM flow never hits this:
+   * createDatabase with autoMigrate (the default) runs syncSchema on
+   * open and builds the exact registry. Only a direct-adapter open
+   * with ready() only, or autoMigrate off, relies on the inference.
+   */
+  protected async ensureFkRegistryLoaded(): Promise<void> {
+    if (this.fkRegistryLoaded) return;
+    const rows = (await this.run(
+      `SELECT kcu.table_name AS child_table, kcu.column_name AS child_col, ` +
+        `pkcu.table_name AS parent_table ` +
+        `FROM information_schema.referential_constraints rc ` +
+        `JOIN information_schema.key_column_usage kcu ` +
+        `ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = 'main' ` +
+        `JOIN information_schema.key_column_usage pkcu ` +
+        `ON pkcu.constraint_name = rc.unique_constraint_name AND pkcu.table_schema = 'main' ` +
+        `WHERE rc.constraint_schema = 'main';`,
+      [],
+      "all",
+    )) as Array<{ child_table: string; child_col: string; parent_table: string }>;
+    const childSchemas = new Map<string, TableSchema>();
+    const childColumns = new Map<string, IntrospectedColumn[]>();
+    for (const row of rows) {
+      let childSchema = childSchemas.get(row.child_table);
+      if (!childSchema) {
+        const cols = await this.introspectColumns(row.child_table);
+        childSchema = introspectedTableSchema(cols);
+        childSchemas.set(row.child_table, childSchema);
+        childColumns.set(row.child_table, cols);
+      }
+      const nullable =
+        childColumns.get(row.child_table)?.find((c) => c.name === row.child_col)?.nullable ?? false;
+      const onDelete = nullable ? "SET NULL" : "CASCADE";
+      const list = this.fkChildren.get(row.parent_table) ?? [];
+      list.push({ childTable: row.child_table, childCol: row.child_col, onDelete, childSchema });
+      this.fkChildren.set(row.parent_table, list);
+    }
+    this.fkRegistryLoaded = true;
+  }
 
   constructor(options: DuckDBAdapterOptions = {}) {
     this.duckDialect = new DuckDBDialect();
@@ -517,6 +663,10 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     schema: TableSchema,
     where: WhereClause<any>,
   ): Promise<number> {
+    // A database opened without syncSchema has an empty FK registry:
+    // rebuild it from the catalog before consulting it, or the cascade
+    // below never runs and the parent delete throws an FK error.
+    await this.ensureFkRegistryLoaded();
     // Referential actions the database cannot express (see the header):
     // CASCADE deletes the referencing rows first, SET NULL nulls them.
     // The child deletes go through delete()/update() themselves, so a
@@ -564,6 +714,10 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     return this.transaction(async () => {
       const existing = await this.find(table, schema, { where: plan.where, take: 1 });
       if (existing.length > 0) {
+        // An empty update is a no-op, not an UPDATE with an empty SET
+        // list (which is a SQL syntax error). PGlite and SurrealDB
+        // already return the existing row here.
+        if (Object.keys(plan.updateRow).length === 0) return existing[0]!;
         const pkCol = pkColumnName(schema) ?? "id";
         const pk = (existing[0] as any)[pkCol];
         const { sql, params } = this.compiler.compileUpdate(
@@ -968,7 +1122,10 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
     // Referential actions for delete() to emulate (DuckDB cannot
     // express CASCADE / SET NULL in DDL; see the header). Rebuilt on
     // every sync, so a schema change cannot leave stale actions.
+    // This registry is exact (it comes from the declared schema), so
+    // the catalog rebuild in ensureFkRegistryLoaded must not run over it.
     this.fkChildren.clear();
+    this.fkRegistryLoaded = true;
     for (const [childTable, childDef] of Object.entries(schema)) {
       for (const [childCol, builder] of Object.entries(childDef)) {
         const ref = builder.def.references;
@@ -1084,25 +1241,7 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
   }
 
   async listColumns(table: string): Promise<IntrospectedColumn[]> {
-    const rows = (await this.run(
-      `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = 'main' AND table_name = $1 ORDER BY ordinal_position;`,
-      [table],
-      "all",
-    )) as { column_name: string; data_type: string; is_nullable: string }[];
-    const pkRows = (await this.run(
-      `SELECT kcu.column_name FROM information_schema.table_constraints tc ` +
-        `JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_name = tc.table_name ` +
-        `WHERE tc.table_schema = 'main' AND tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY';`,
-      [table],
-      "all",
-    )) as { column_name: string }[];
-    const pk = new Set(pkRows.map((r) => r.column_name));
-    return rows.map((c) => ({
-      name: c.column_name as string,
-      type: c.data_type as string,
-      nullable: c.is_nullable === "YES",
-      primaryKey: pk.has(c.column_name),
-    }));
+    return this.introspectColumns(table);
   }
 
   /**
@@ -1252,6 +1391,11 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
       this.readyPromise = this.initConnection();
     }
     await this.readyPromise;
+    // The restored file may carry a different schema: the FK registry
+    // built from the old file must not survive the swap. The next
+    // delete() rebuilds it from the restored file's catalog.
+    this.fkChildren.clear();
+    this.fkRegistryLoaded = false;
   }
 
   /** Closes the DuckDB connection and instance. */

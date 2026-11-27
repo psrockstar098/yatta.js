@@ -172,6 +172,9 @@ export const SURREALDB_CAPABILITIES: AdapterCapabilities = {
   // the session builds SurrealQL directly, so Table must use the
   // session methods instead of the compiler.
   compilerSql: false,
+  // No enforced foreign keys, so there is no action to emulate; Table
+  // never takes the compiled-SQL delete path here anyway.
+  referentialActions: "native",
 };
 
 /** Connection options for the SurrealDB adapter (Phase 2). */
@@ -441,6 +444,10 @@ class SurrealDialect implements SqlDialect {
       }
       return value;
     }
+    // Bytes come back as an ArrayBuffer; the ORM's BLOB type is
+    // Uint8Array everywhere else (bun:sqlite returns Buffer, Turso
+    // converts), so convert here instead of leaking the ArrayBuffer.
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
     if (!def && typeof value === "string" && (value.startsWith("{") || value.startsWith("["))) {
       try {
         return JSON.parse(value);
@@ -825,13 +832,17 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
         // Text matching is case-insensitive (SQLite LIKE is ASCII
         // case-insensitive): lowercase the field in the query, the
         // pattern in JS. A `like` pattern reduces to one of these four
-        // shapes or is refused (see translateLike).
+        // shapes or is refused (see translateLike). Every string
+        // function is guarded by IS NOT NONE: string::lowercase(NONE)
+        // is a server error, so an unguarded text filter throws
+        // whenever any row holds null in the column — the null rows
+        // simply do not match, as on the SQL drivers.
         const textOp = (fn: string, text: string): string =>
-          `string::${fn}(string::lowercase(${safeField}), ${alloc.alloc(text.toLowerCase())})`;
+          `(${safeField} IS NOT NONE AND string::${fn}(string::lowercase(${safeField}), ${alloc.alloc(text.toLowerCase())}))`;
         if (op.like !== undefined) {
           const translated = translateLike(String(op.like));
           if (translated.kind === "exact") {
-            clauses.push(`string::lowercase(${safeField}) = ${alloc.alloc(translated.text.toLowerCase())}`);
+            clauses.push(`(${safeField} IS NOT NONE AND string::lowercase(${safeField}) = ${alloc.alloc(translated.text.toLowerCase())})`);
           } else if (translated.kind === "contains") {
             clauses.push(textOp("contains", translated.text));
           } else if (translated.kind === "startsWith") {
@@ -1028,8 +1039,40 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     if (!first) {
       throw new YattaError(`Insert into "${table}" returned no row.`);
     }
+    // On CREATE, SurrealDB applies a field's DEFAULT whenever the value
+    // is NONE — so an explicit null on a defaulted column comes back as
+    // the default, not null. That makes the `none` fix in contentValue
+    // false for every col.json() (default "{}"), every col.boolean()
+    // (default false), and any .default() on a nullable column — and a
+    // migration copying nulls to SurrealDB would silently corrupt them
+    // into defaults. UPDATE … SET field = none stores NONE, so repair
+    // with one UPDATE over exactly the explicitly-nulled defaulted
+    // fields (omitted fields keep their default — only payload nulls
+    // are repaired, never the omit→default semantics).
+    let createdRow = first;
+    const nullDefaulted = Object.entries(row)
+      .filter(
+        ([key, value]) =>
+          value === null &&
+          key !== pkCol &&
+          columns.has(key) &&
+          columns.get(key)?.defaultValue !== undefined &&
+          columns.get(key)?.defaultValue !== null,
+      )
+      .map(([key]) => key);
+    if (nullDefaulted.length > 0) {
+      const repairAlloc = new BindingAllocator();
+      const setParts = nullDefaulted.map((key) => `${qIdent(key)} = none`);
+      const pkValue = this.dialect.decodeValue(first.id, pkDef);
+      const idBinding = repairAlloc.alloc(new RecordId(table, pkValue as string | number));
+      const repaired = await this.runQuery(
+        `UPDATE ${qIdent(table)} SET ${setParts.join(", ")} WHERE id = ${idBinding};`,
+        repairAlloc.bindings,
+      );
+      if (repaired[0]) createdRow = repaired[0];
+    }
     await this.syncIdentityAfterInsert(table, schema, row);
-    return this.decodeRow(table, schema, first);
+    return this.decodeRow(table, schema, createdRow);
   }
 
   /**

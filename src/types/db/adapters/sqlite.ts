@@ -119,6 +119,9 @@ export const SQLITE_CAPABILITIES: AdapterCapabilities = {
   maxBindParams: 999,
   // The dialect compiles runnable SQLite SQL.
   compilerSql: true,
+  // The dialect emits ON DELETE … in DDL; SQLite enforces it
+  // (PRAGMA foreign_keys is ON).
+  referentialActions: "native",
 };
 
 /**
@@ -290,6 +293,10 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     return this.transaction(() => {
       const existing = this.find(table, schema, { where: plan.where, take: 1 });
       if (existing.length > 0) {
+        // An empty update is a no-op, not an UPDATE with an empty SET
+        // list (which is a SQL syntax error). PGlite and SurrealDB
+        // already return the existing row here.
+        if (Object.keys(plan.updateRow).length === 0) return existing[0]!;
         const pkCol = pkColumnName(schema) ?? "id";
         const pk = (existing[0] as any)[pkCol];
         const { sql, params } = this.compiler.compileUpdate(
@@ -1153,6 +1160,12 @@ export class SqliteAdapter extends SqliteSession implements DatabaseAdapter<"syn
       // must not survive: the next write re-checks, and the next search
       // rebuilds if needed, instead of writing into a table that is gone.
       this.ftsReady.clear();
+      // The typo-correction vocabulary is cached per table too, and it
+      // is just as stale after a restore: the restored file's terms
+      // replace the old file's, so the cache (and the "verified" flag
+      // that trusts it) is dropped with the rest.
+      this.ftsVocabCache.clear();
+      this.ftsVerified.clear();
       this.clearStatementCache();
     }
   }

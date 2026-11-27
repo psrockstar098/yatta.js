@@ -107,7 +107,12 @@ committed id. That only leaves a gap, never a collision.
 SurrealDB stores a nullable field's null as NONE (the field absent),
 and the ORM translates both ways: an explicit `null` for a nullable
 column is written as `none` and reads back as `null`, with the key
-present on the row. A null in a non-nullable column is corrupt source
+present on the row. One wrinkle: on CREATE, SurrealDB applies a
+field's DEFAULT whenever the value is NONE, so an explicit null on a
+defaulted column (`col.json()`, `col.boolean()`, any `.default()`)
+would come back as the default — the insert repairs exactly those
+fields with one UPDATE setting them to `none`. Omitting the field
+still yields the default. A null in a non-nullable column is corrupt source
 data and fails loudly on write instead of being silently dropped.
 
 ## The target must be empty
