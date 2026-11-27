@@ -132,3 +132,26 @@ describe("ORM round-trip (Turso) insertMany", () => {
     }
   }, 60000);
 });
+
+describe("ORM round-trip (Turso) pk update follows the native sequence", () => {
+  it("update id 45 -> 500, then the next auto id is 501 and many inserts succeed", async () => {
+    const fresh = await createDatabase({ driver: "turso", url: ":memory:", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "A", bio: "a", age: 20, active: true });
+      await fresh.users.insert({ name: "B", bio: "b", age: 21, active: true });
+      await fresh.users.insert({ name: "C", bio: "c", age: 22, active: true });
+      await fresh.users.insert({ id: 45, name: "X", bio: "x", age: 23, active: true });
+      // Turso (libSQL AUTOINCREMENT) follows a pk move natively — no ORM
+      // hook needed, but pin it: the next auto id must be past the moved pk.
+      const moved = await fresh.users.updateById(45, { id: 500 });
+      expect(moved!.id).toBe(500);
+      expect((await fresh.users.insert({ name: "D", bio: "d", age: 24, active: true })).id).toBe(501);
+      for (let i = 0; i < 460; i++) {
+        await fresh.users.insert({ name: `u${i}`, bio: "bulk", age: 20, active: true });
+      }
+      expect(await fresh.users.count()).toBe(465);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});

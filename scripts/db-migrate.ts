@@ -20,18 +20,19 @@
  *
  * Safety (see docs/db-migration.md for the full story):
  *   - The target must be empty. Without --force the tool refuses a
- *     non-empty target; with --force it wipes the target tables first.
+ *     non-empty target; with --force it wipes each target table inside
+ *     that table's own copy transaction (so a failed table rolls its
+ *     wipe back). A source or target holding vector collections is
+ *     refused outright — vectors live in side tables the portable ORM cannot see.
  *   - The source is never written to. (Opening it with the schema may
  *     sync missing tables/indexes, the same as opening it in the app.)
- *   - A source holding vector collections is refused outright — vectors
- *     live in side tables the portable ORM cannot see.
  *   - The run is verified per table (target count equals source count,
- *     plus a field-by-field sample). Any mismatch fails loudly.
+ *     plus a field-by-field sample compared as a multiset). Any mismatch fails loudly.
  *
  * Exit code is 0 on a verified copy, 1 on any failure.
  */
-import { resolve } from "node:path";
-import { createDatabase, col, migrateDatabase, type DatabaseSchema } from "../src/types/db";
+import { resolve, extname, join } from "node:path";
+import { createDatabase, col, migrateDatabase, resolveDatabasePath, type DatabaseSchema } from "../src/types/db";
 
 const DEMO_SCHEMA = {
   users: {
@@ -61,6 +62,8 @@ function usage(): string {
     "  --batch <n>               rows per batch (default 500)",
     "  --tables users,posts      copy only these tables (default: all)",
     "  --help                    this text",
+    "",
+    "Flags also accept --flag=value form (e.g. --from=sqlite:./app.db).",
   ].join("\n");
 }
 
@@ -87,6 +90,43 @@ function optionsFor(driver: string, location: string, schema: DatabaseSchema): a
   }
 }
 
+/**
+ * Resolved absolute path of a persistent local location, or null for
+ * in-memory / remote locations (distinct per connection, never the same
+ * database). Compared BEFORE opening anything, so a same-file pair is
+ * refused before any handle exists that could wipe the source. Mirrors
+ * each adapter's own resolution (extensionless sqlite/duckdb paths gain
+ * `app.db` / `app.duckdb`); migrateDatabase re-checks the adapter's
+ * resolved path as the authoritative guard.
+ */
+function canonicalLocation(driver: string, location: string): string | null {
+  switch (driver) {
+    case "sqlite":
+      if (location === ":memory:") return null;
+      return resolveDatabasePath(location);
+    case "duckdb": {
+      if (location === ":memory:") return null;
+      const hasExtension = extname(location) !== "";
+      const file = !hasExtension || location.endsWith("/") || location.endsWith("\\")
+        ? join(location, "app.duckdb")
+        : location;
+      return resolve(file);
+    }
+    case "pglite":
+      if (location === ":memory:") return null;
+      return resolve(location);
+    case "turso": {
+      if (location === ":memory:" || location === "file::memory:" || location.startsWith("file::memory:?")) return null;
+      if (location.startsWith("file:")) {
+        return resolve(location.slice("file:".length).replace(/^\/+/, "/"));
+      }
+      return null; // remote libsql URL — migrateDatabase checks the adapter path.
+    }
+    default:
+      return null;
+  }
+}
+
 async function loadSchema(path: string | null): Promise<DatabaseSchema> {
   if (!path) {
     console.log("No --schema given — using the demo schema (users + posts). Pass --schema for a real migration.");
@@ -107,6 +147,8 @@ async function main(): Promise<number> {
     return 0;
   }
   const get = (flag: string): string | null => {
+    const eq = args.find((a) => a.startsWith(`${flag}=`));
+    if (eq !== undefined) return eq.slice(flag.length + 1);
     const i = args.indexOf(flag);
     return i >= 0 && i + 1 < args.length ? args[i + 1]! : null;
   };
@@ -126,14 +168,24 @@ async function main(): Promise<number> {
   const tablesRaw = get("--tables");
   const tables = tablesRaw === null ? undefined : tablesRaw.split(",").map((t) => t.trim()).filter(Boolean);
 
-  const schema = await loadSchema(get("--schema"));
-  const fromSide = parseSide(from);
-  const toSide = parseSide(to);
-  console.log(`Migrating ${fromSide.driver} -> ${toSide.driver} (${Object.keys(schema).join(", ")})${force ? " [force: target tables will be wiped first]" : ""}`);
-
   let source: Db = null;
   let target: Db = null;
   try {
+    // Parsing and schema loading live inside the try: a bad --from, a
+    // missing schema export, or a same-location pair fails cleanly with
+    // FAILED + exit 1 instead of an uncaught stack trace.
+    const schema = await loadSchema(get("--schema"));
+    const fromSide = parseSide(from);
+    const toSide = parseSide(to);
+    const fromLoc = canonicalLocation(fromSide.driver, fromSide.location);
+    const toLoc = canonicalLocation(toSide.driver, toSide.location);
+    if (fromLoc !== null && fromLoc === toLoc && fromSide.driver === toSide.driver) {
+      throw new Error(
+        `source and target are the same ${fromSide.driver} database at "${fromLoc}" (same location) — refusing to copy a database onto itself.`,
+      );
+    }
+    console.log(`Migrating ${fromSide.driver} -> ${toSide.driver} (${Object.keys(schema).join(", ")})${force ? " [force: target tables will be wiped first]" : ""}`);
+
     source = await createDatabase(optionsFor(fromSide.driver, fromSide.location, schema));
     target = await createDatabase(optionsFor(toSide.driver, toSide.location, schema));
     const report = await migrateDatabase(source, target, schema, {

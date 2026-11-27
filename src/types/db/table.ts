@@ -694,30 +694,44 @@ export class Table<
         // FTS error must not leave updated rows behind a failed update.
         return this.db.transaction(() => {
           return chainResult(this.db.mode, this.db.run(sql, params, "run"), (res) => {
-            if (!searchable) return { changes: (res as { changes: number }).changes };
-            // A primary-key change moves the row's index entry: reindex under the
-            // new key and drop the old one, or the old entry would point at a row
-            // that no longer exists under that key.
-            const resolved = this.resolveAliases(options.data as Record<string, any>);
-            const pkChanged = resolved[this.primaryKeyColumn] !== undefined;
+            const changes = (res as { changes: number }).changes;
+            // A primary-key change must advance the id sequence past the
+            // new pk (PGlite/DuckDB sequences do not follow updates on
+            // their own — the same gap explicit-id inserts had). The hook
+            // is MAX-based and idempotent, and a no-op on drivers whose
+            // sequence follows natively (SQLite, Turso). It runs only
+            // when the patch carries the pk AND rows actually moved.
+            const needsSync = payload[this.primaryKeyColumn] !== undefined && changes > 0;
             return chainResult(
               this.db.mode,
-              runSequential(
-                this.db.mode,
-                affectedPks.map((oldPk) => () => {
-                  const newPk = pkChanged ? resolved[this.primaryKeyColumn] : oldPk;
-                  return chainResult(this.db.mode, this.findById(newPk), (row) => {
-                    if (row) {
-                      return chainResult(this.db.mode, this.syncFtsRow(row), () => {
-                        if (String(newPk) !== String(oldPk)) return this.syncFtsDelete(oldPk);
-                        return modeValue(this.db.mode, undefined);
+              needsSync ? this.syncIdentityAfterInsert(payload) : modeValue(this.db.mode, undefined),
+              () => {
+                if (!searchable) return { changes };
+                // A primary-key change moves the row's index entry: reindex under the
+                // new key and drop the old one, or the old entry would point at a row
+                // that no longer exists under that key.
+                const resolved = this.resolveAliases(options.data as Record<string, any>);
+                const pkChanged = resolved[this.primaryKeyColumn] !== undefined;
+                return chainResult(
+                  this.db.mode,
+                  runSequential(
+                    this.db.mode,
+                    affectedPks.map((oldPk) => () => {
+                      const newPk = pkChanged ? resolved[this.primaryKeyColumn] : oldPk;
+                      return chainResult(this.db.mode, this.findById(newPk), (row) => {
+                        if (row) {
+                          return chainResult(this.db.mode, this.syncFtsRow(row), () => {
+                            if (String(newPk) !== String(oldPk)) return this.syncFtsDelete(oldPk);
+                            return modeValue(this.db.mode, undefined);
+                          });
+                        }
+                        return this.syncFtsDelete(oldPk);
                       });
-                    }
-                    return this.syncFtsDelete(oldPk);
-                  });
-                }),
-              ),
-              () => ({ changes: (res as { changes: number }).changes }),
+                    }),
+                  ),
+                  () => ({ changes }),
+                );
+              },
             );
           });
         });
@@ -775,12 +789,23 @@ export class Table<
       return chainResult(this.db.mode, this.db.run(sql, params, "get"), (raw) => {
         const row = raw ? this.deserializeRow(raw as any) : null;
         if (row) {
-          return chainResult(this.db.mode, this.syncFtsRow(row), () => {
-            if (String((row as any)[this.primaryKeyColumn]) !== String(id)) {
-              return chainResult(this.db.mode, this.syncFtsDelete(id), () => row);
-            }
-            return row;
-          });
+          const newPk = (row as any)[this.primaryKeyColumn];
+          // A primary-key change must advance the id sequence past the
+          // new pk (see update()): only when the patch carries the pk,
+          // the row exists, and the pk actually moved.
+          const needsSync =
+            payload[this.primaryKeyColumn] !== undefined && String(newPk) !== String(id);
+          return chainResult(
+            this.db.mode,
+            needsSync ? this.syncIdentityAfterInsert(payload) : modeValue(this.db.mode, undefined),
+            () =>
+              chainResult(this.db.mode, this.syncFtsRow(row), () => {
+                if (String(newPk) !== String(id)) {
+                  return chainResult(this.db.mode, this.syncFtsDelete(id), () => row);
+                }
+                return row;
+              }),
+          );
         }
         return chainResult(this.db.mode, this.syncFtsDelete(id), () => null);
       });

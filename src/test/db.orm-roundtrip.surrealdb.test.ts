@@ -171,3 +171,31 @@ describe("SurrealDB ORM round-trip: explicit ids and explicit nulls", () => {
     }
   }, 60000);
 });
+
+describe("SurrealDB ORM round-trip: pk update is refused", () => {
+  it("updateById / Table.update moving a pk throws and leaves rows and sequence alone", async () => {
+    const db = await createDatabase({ driver: "surrealdb", url: "mem://", schema, forceNew: true });
+    try {
+      await db.users.insert({ name: "Ada", bio: "writes code", age: 36, active: true });
+      await db.users.insert({ name: "Bob", bio: "builds laptops", age: 41, active: false });
+      await db.users.insert({ name: "Cid", bio: "writes tests", age: 20, active: true });
+      // A SurrealDB record id is immutable: the session refuses a pk
+      // change before any write, so the sequence gap cannot occur here.
+      await expect(db.users.updateById(1, { id: 100 })).rejects.toThrow(/Cannot update the primary key/);
+      await expect(db.users.update({ where: { id: 2 }, data: { id: 200 } })).rejects.toThrow(
+        /Cannot update the primary key/,
+      );
+      expect(await db.users.count()).toBe(3);
+      expect((await db.users.findFirst({ where: { id: 1 } }))?.name).toBe("Ada");
+      expect((await db.users.findFirst({ where: { id: 2 } }))?.name).toBe("Bob");
+      // The sequence is untouched: the next auto id is still 4.
+      const next = await db.users.insert({ name: "Dee", bio: "fourth", age: 25, active: true });
+      expect(next.id).toBe(4);
+      // A non-pk update still works.
+      await db.users.update({ where: { id: 1 }, data: { name: "Renamed" } });
+      expect((await db.users.findFirst({ where: { id: 1 } }))?.name).toBe("Renamed");
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+});

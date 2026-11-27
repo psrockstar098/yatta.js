@@ -500,6 +500,15 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     if (Object.keys(patch).length === 0) return [];
     const { sql, params } = this.compiler.compileUpdate(table, columnsOf(schema), patch, where, { returning: true });
     const rows = (await this.run(sql, params, "all")) as Record<string, unknown>[];
+    // A primary-key change must advance the sequence past the new pk
+    // (same gap as explicit-id inserts): the hook is MAX-based and
+    // idempotent, and no-ops when the patch carries no pk — so the
+    // SET NULL cascade in delete(), which updates an FK column, is
+    // unaffected.
+    const pkCol = pkColumnName(schema);
+    if (rows.length > 0 && pkCol !== null && patch[pkCol] !== undefined) {
+      await this.syncIdentityAfterInsert(table, schema, patch);
+    }
     return rows.map((r) => this.compiler.decodeRow(columnsOf(schema), r));
   }
 
@@ -564,7 +573,12 @@ export class DuckDBSession implements DatabaseSession<"async"> {
           { [pkCol]: pk } as any,
           { returning: true },
         );
-        return this.compiler.decodeRow(columnsOf(schema), await this.run(sql, params, "get"));
+        const updatedRow = (await this.run(sql, params, "get")) as Record<string, unknown> | null;
+        // A pk change in the update branch advances the sequence too.
+        if (updatedRow !== null && plan.updateRow[pkCol] !== undefined) {
+          await this.syncIdentityAfterInsert(table, schema, plan.updateRow);
+        }
+        return this.compiler.decodeRow(columnsOf(schema), updatedRow);
       }
       const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), plan.createRow);
       const created = (await this.run(sql, params, "get")) as Record<string, unknown> | null;

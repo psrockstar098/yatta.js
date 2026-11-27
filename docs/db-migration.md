@@ -30,7 +30,7 @@ Each side is `driver:location`: `sqlite:<path>`, `pglite:<dataDir>`,
 module exporting `schema`; without `--schema` the script uses a demo
 users+posts schema. `--tables users,posts` copies only those tables,
 `--batch <n>` sets the batch size (default 500), `--force` is covered
-below. Exit code is 0 on a verified copy, 1 on any failure.
+below. Flags also accept `--flag=value` form. Exit code is 0 on a verified copy, 1 on any failure.
 
 ## What it guarantees
 
@@ -38,19 +38,33 @@ below. Exit code is 0 on a verified copy, 1 on any failure.
   every table their foreign keys reference, so foreign keys resolve on
   insert. A foreign-key cycle cannot be ordered and fails loudly
   naming the tables in the cycle.
+- **Self-referencing tables are ordered parents-first.** A table whose
+  foreign key points at itself (e.g. `employees.managerId` →
+  `employees.id`) is buffered and topologically sorted by that key, so
+  a child whose pk sorts before its parent's still inserts after the
+  parent. A 2+-row cycle (A → B → A) cannot be ordered in any way and
+  fails loudly naming the table. All other tables keep streaming.
 - **One transaction per table.** A failed table rolls back whole
   instead of leaving half-copied data. Async targets stream batches
   inside the transaction; a sync target (SQLite) buffers one whole
   table in memory first (it cannot await source reads inside a sync
-  callback) and writes it in one sync transaction. Same atomicity per
+  callback) and writes it in one sync transaction, chunked by
+  `batchSize` so the reported batch counts match the async path. Same atomicity per
   table, different memory profile — keep the source quiet while a
   migration runs, or a concurrent write can fail the count check.
 - **Verification per table.** After copying, the target count must
   equal the source count, and the first 10 rows are compared field by
-  field. Any mismatch fails loudly with the numbers (and the differing
+  field — as a multiset, ordered by every column, so a pk-less table
+  (or any tied `ORDER BY`) cannot fail spuriously on row order or on
+  the two sides returning different subsets. Any mismatch fails loudly with the numbers (and the differing
   row for the sample check). Counts and sample comparison treat NULL
   and absent as the same value, and normalize BigInt/Date spellings,
   so a difference that survives is a real difference in the data.
+- **A throwing `onProgress` is a warning, not a failure.** Progress
+  callbacks fire inside the copy transaction on async targets and
+  after commit on sync targets; a callback that throws is recorded in
+  the report's `warnings` and the copy still succeeds, so a listener
+  can never break a table's atomicity.
 - **The source is never written to.** Reads only. (Opening it with
   the schema may sync missing tables/indexes, the same as opening it
   in the app.)
@@ -75,6 +89,19 @@ inserted without an id continue past the copied rows instead of
 colliding with them. SQLite and Turso always did this natively. No
 manual sequence step is needed after a migration.
 
+The same holds for a primary-key change: `Table.update` /
+`updateById` (and the session `update` / upsert paths) moving a pk
+advances the sequence past the new pk on PGlite and DuckDB, so
+auto-inserts past the moved pk never collide with it. A pk-unchanged
+update, a non-pk update, and an update matching 0 rows leave the
+sequence alone. SurrealDB refuses pk changes outright (a record id is
+immutable), so the gap cannot occur there; SQLite and Turso follow a
+pk move natively. One honest limit: sequences are non-transactional —
+a pk move inside a transaction that then rolls back leaves the
+sequence advanced (rows roll back, the sequence does not), so the next
+auto id after the rollback is past the moved pk, never below a
+committed id. That only leaves a gap, never a collision.
+
 ## SurrealDB nulls
 
 SurrealDB stores a nullable field's null as NONE (the field absent),
@@ -87,15 +114,31 @@ data and fails loudly on write instead of being silently dropped.
 
 A non-empty target is refused, naming each table and its row count.
 Pass `force: true` (CLI `--force`) to wipe the target tables first —
-children first, so foreign keys never complain on delete — with the
-wipe logged per table in the report. Force never merges: the target
+with the wipe logged per table in the report. Force never merges: the target
 ends up an exact copy of the source.
+
+The wipe for a table happens inside that table's own copy transaction,
+immediately before its rows are written — never up front. So a failed
+force run rolls the failed table's wipe back with it, and pre-existing
+target rows in tables not yet copied survive. One residual caveat:
+wiping a parent table can cascade-delete pre-existing rows in a child
+table that has not been copied yet, on drivers whose DDL carries
+`ON DELETE CASCADE` — a failed run can still lose those child rows.
+(A wipe of the whole target in one transaction would avoid that, but
+it would change the per-table atomicity the tool promises.)
+
+An empty `tables` list is refused, not a silent success: `tables: []`
+(and CLI `--tables ""`) throws instead of reporting `ok: true` for a
+run that copied nothing. Omit `tables` to copy every table.
 
 ## Vectors are refused, never silently dropped
 
 Vectors live in side tables (`_yatta_vector_collections`) the portable
 ORM cannot see, so a source holding vector collections is refused
-outright, before anything is copied. The migrator copies portable
+outright, before anything is copied. The same check runs on the
+target: a force wipe does not remove vector collections, so a target
+holding them could never end up an exact copy of the source, and it is
+refused outright too — force or not. The migrator copies portable
 tables only. Move vectors separately with the vectors module, or
 migrate a database with no vector collections.
 
@@ -108,6 +151,16 @@ migrate a database with no vector collections.
   and the copy assumes the tables already exist on the target (opening
   the target with the schema creates them).
 - It does not copy a database onto itself: passing the same database
-  as source and target is refused.
+  as source and target is refused — and so is passing two handles on
+  the same persistent location (same driver, same file / dataDir /
+  URL, however it is spelled: relative vs absolute, `file:./x` vs
+  `file:x`). Registry keys normalize spellings to the same location,
+  `migrateDatabase` compares driver + the adapter's resolved path, and
+  the CLI refuses a same-location pair before opening anything. Two
+  in-memory databases (`:memory:` / `mem://`) are distinct per
+  connection and are never refused as the same location; a same path
+  under different drivers is a different store and stays allowed.
+- An empty `tables` list (`tables: []`, CLI `--tables ""`) is refused
+  instead of reporting a silent no-op success.
 - ScyllaDB has no adapter and is outside the portable API, so it
   cannot be a migration source or target.

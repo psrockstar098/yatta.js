@@ -16,8 +16,9 @@
 // Honest limits, stated here because they shape what the tool promises:
 //
 // - The target must be empty. A non-empty target is refused unless
-//   `force: true`, and force wipes the target tables first (logged per
-//   table) — it never merges or overwrites row by row.
+//   `force: true`, and force wipes each target table inside that
+//   table's own copy transaction (logged per table) — it never merges
+//   or overwrites row by row, and a failed table rolls its wipe back.
 // - Vectors are NOT copied. They live in side tables the portable ORM
 //   cannot see (`_yatta_vector_collections`), so a source that holds
 //   vector collections is refused outright — never silently left behind.
@@ -92,7 +93,7 @@ export interface MigrationReport {
 /** A database proxy as the migrator sees it: tables as properties, plus the YattaDB fields it reads. */
 type AnyDb = Record<string, any> & {
   mode?: unknown;
-  adapter?: { driver?: unknown; listTables?: () => unknown };
+  adapter?: { driver?: unknown; listTables?: () => unknown; path?: unknown };
   transaction?: (fn: (tx: AnyDb) => unknown) => unknown;
 };
 
@@ -106,6 +107,26 @@ function dbMode(db: AnyDb): ExecutionMode {
 function dbDriver(db: AnyDb): string {
   const driver = db.adapter?.driver;
   return typeof driver === "string" ? driver : "unknown";
+}
+
+/**
+ * The adapter's resolved location: absolute file path, data directory,
+ * or `":memory:"` / `"mem://"`. Every adapter resolves it the same way
+ * (see `DatabaseAdapter.path`), so two spellings of one file compare
+ * equal here even when the registry keys were built from raw options.
+ */
+function dbLocation(db: AnyDb): string | null {
+  const p = db.adapter?.path;
+  return typeof p === "string" ? p : null;
+}
+
+/**
+ * In-memory locations are per-connection: two `:memory:` / `mem://`
+ * databases are never the same database, so they are never refused
+ * as a same-location pair.
+ */
+function isMemoryLocation(location: string): boolean {
+  return location === ":memory:" || location === "mem://" || location.startsWith("mem://");
 }
 
 function primaryKeyColumn(tableSchema: TableSchema): string {
@@ -187,6 +208,71 @@ function rowsEqual(a: Record<string, unknown>, b: Record<string, unknown>): bool
   return true;
 }
 
+/** Columns of `table` that reference `table` itself. */
+function selfRefColumns(tableSchema: TableSchema, table: string): string[] {
+  const cols: string[] = [];
+  for (const [name, builder] of Object.entries(tableSchema)) {
+    if (builder.def.references?.table === table) cols.push(name);
+  }
+  return cols;
+}
+
+/**
+ * Order rows parents-first by their self-FK (Kahn's algorithm, stable
+ * in the input order). A row depends on the row its self-FK points at,
+ * when that row is in the set and is not itself — a self-pointing row
+ * (managerId == its own id) has no dependency, and a reference to a row
+ * outside the set is not a dependency (it fails loudly on insert, as a
+ * missing cross-table reference does). A 2+-row cycle cannot be ordered
+ * in any way and throws naming the table.
+ */
+function orderSelfRefRows(
+  rows: Record<string, unknown>[],
+  pk: string,
+  selfCols: string[],
+  table: string,
+): Record<string, unknown>[] {
+  const byPk = new Map<unknown, Record<string, unknown>>();
+  for (const row of rows) byPk.set(row[pk], row);
+  const indegree = new Map<unknown, number>();
+  const children = new Map<unknown, unknown[]>();
+  for (const row of rows) {
+    const parents = new Set<unknown>();
+    for (const col of selfCols) {
+      const parent = row[col];
+      if (parent !== null && parent !== undefined && parent !== row[pk] && byPk.has(parent)) {
+        parents.add(parent);
+      }
+    }
+    indegree.set(row[pk], parents.size);
+    for (const parent of parents) {
+      const list = children.get(parent) ?? [];
+      list.push(row[pk]);
+      children.set(parent, list);
+    }
+  }
+  const ready: unknown[] = [];
+  for (const row of rows) {
+    if (indegree.get(row[pk]) === 0) ready.push(row[pk]);
+  }
+  const out: Record<string, unknown>[] = [];
+  for (let i = 0; i < ready.length; i++) {
+    const key = ready[i]!;
+    out.push(byPk.get(key)!);
+    for (const child of children.get(key) ?? []) {
+      const remaining = indegree.get(child)! - 1;
+      indegree.set(child, remaining);
+      if (remaining === 0) ready.push(child);
+    }
+  }
+  if (out.length !== rows.length) {
+    throw new YattaError(
+      `migrateDatabase: table "${table}" has a self-referencing foreign-key cycle — rows reference each other, so no insert order can satisfy the foreign key. Copy the rows by hand.`,
+    );
+  }
+  return out;
+}
+
 /**
  * Copy one table's rows from `source` to `target`, inside a single
  * transaction on the target. Async targets stream batches inside the
@@ -199,6 +285,17 @@ function rowsEqual(a: Record<string, unknown>, b: Record<string, unknown>): bool
  * `__yatta_tsv` before returning rows) and explicit nulls round-trip as
  * null on every driver, so there is no projection and no null-stripping
  * here — the copy used to need both, and the ORM fixes removed them.
+ *
+ * A self-referencing table is buffered and ordered parents-first by its
+ * self-FK instead of pure pk order, so a child whose pk sorts before its
+ * parent's still inserts after the parent. All other tables keep
+ * streaming / plain buffering.
+ *
+ * `wipeFirst` (force runs only) deletes the target table's existing rows
+ * inside this same transaction, immediately before copying — so a failed
+ * table rolls its wipe back with it instead of destroying pre-existing
+ * target data up front. The wipe runs after the self-ref sort, so a
+ * cycle failure never reaches it.
  */
 async function copyTable(
   source: AnyDb,
@@ -207,8 +304,10 @@ async function copyTable(
   tableSchema: TableSchema,
   batchSize: number,
   onProgress?: MigrationOptions["onProgress"],
+  wipeFirst?: boolean,
 ): Promise<{ copied: number; batches: number }> {
   const pk = primaryKeyColumn(tableSchema);
+  const selfCols = selfRefColumns(tableSchema, table);
   const sourceCount = (await source[table].count()) as number;
   let copied = 0;
   let batches = 0;
@@ -218,32 +317,64 @@ async function copyTable(
   };
 
   if (dbMode(target) === "sync") {
-    const rows = (await source[table].findMany({ orderBy: [{ [pk]: "asc" }] })) as Record<string, unknown>[];
+    let rows = (await source[table].findMany({ orderBy: [{ [pk]: "asc" }] })) as Record<string, unknown>[];
+    if (selfCols.length > 0) rows = orderSelfRefRows(rows, pk, selfCols, table);
     (target.transaction as (fn: (tx: AnyDb) => unknown) => unknown)((tx) => {
-      for (const row of rows) {
-        // Sync path: no await inside a sync transaction — the row is
-        // written by the call itself, and the loop is the batch.
-        void (tx[table].insert(row) as unknown);
+      if (wipeFirst) {
+        void (tx[table].delete({ where: {}, allowAll: true }) as unknown);
+      }
+      // Chunk the buffered rows inside the single transaction so
+      // `batches` and per-batch progress match the batchSize, exactly
+      // like the async path — the loop is the batch, one chunk at a time.
+      let done = 0;
+      for (let i = 0; i < rows.length; i += batchSize) {
+        const chunk = rows.slice(i, i + batchSize);
+        for (const row of chunk) {
+          void (tx[table].insert(row) as unknown);
+        }
+        done += chunk.length;
+        batches += 1;
+        onProgress?.({ phase: "batch", table, copied: done, sourceCount });
       }
     });
     copied = rows.length;
-    batches = rows.length === 0 ? 0 : 1;
-    onProgress?.({ phase: "batch", table, copied, sourceCount });
   } else {
     await (target.transaction as (fn: (tx: AnyDb) => Promise<void>) => Promise<void>)(async (tx) => {
-      let skip = 0;
-      for (;;) {
-        const rows = (await source[table].findMany({
+      if (selfCols.length > 0) {
+        // Self-referencing tables cannot stream in pk order: buffer the
+        // table, order parents-first, then write in batches in the tx.
+        const all = (await source[table].findMany({
           orderBy: [{ [pk]: "asc" }],
-          take: batchSize,
-          skip,
         })) as Record<string, unknown>[];
-        if (rows.length === 0) break;
-        for (const row of rows) await writeRow(tx, row);
-        skip += rows.length;
-        copied += rows.length;
-        batches += 1;
-        onProgress?.({ phase: "batch", table, copied, sourceCount });
+        const ordered = orderSelfRefRows(all, pk, selfCols, table);
+        if (wipeFirst) {
+          await tx[table].delete({ where: {}, allowAll: true });
+        }
+        for (let i = 0; i < ordered.length; i += batchSize) {
+          const chunk = ordered.slice(i, i + batchSize);
+          for (const row of chunk) await writeRow(tx, row);
+          copied += chunk.length;
+          batches += 1;
+          onProgress?.({ phase: "batch", table, copied, sourceCount });
+        }
+      } else {
+        if (wipeFirst) {
+          await tx[table].delete({ where: {}, allowAll: true });
+        }
+        let skip = 0;
+        for (;;) {
+          const rows = (await source[table].findMany({
+            orderBy: [{ [pk]: "asc" }],
+            take: batchSize,
+            skip,
+          })) as Record<string, unknown>[];
+          if (rows.length === 0) break;
+          for (const row of rows) await writeRow(tx, row);
+          skip += rows.length;
+          copied += rows.length;
+          batches += 1;
+          onProgress?.({ phase: "batch", table, copied, sourceCount });
+        }
       }
     });
   }
@@ -281,13 +412,53 @@ export async function migrateDatabase<S extends DatabaseSchema>(
   }
   const sourceDriver = dbDriver(src);
   const targetDriver = dbDriver(tgt);
+  // Same persistent location, two handles: object identity cannot see
+  // it (forceNew bypasses the registry cache, and spellings differ), so
+  // compare driver + resolved location. A force run onto the same file
+  // used to wipe the source's own rows and report ok=true. Cross-driver
+  // pairs at one path are different stores and stay allowed; two
+  // in-memory databases are distinct per connection and stay allowed.
+  if (sourceDriver === targetDriver) {
+    const srcLoc = dbLocation(src);
+    const tgtLoc = dbLocation(tgt);
+    if (srcLoc !== null && srcLoc === tgtLoc && !isMemoryLocation(srcLoc)) {
+      throw new YattaError(
+        `migrateDatabase: source and target are the same ${sourceDriver} database at "${srcLoc}" (same location) — refusing to copy a database onto itself. Open a different ${sourceDriver} location for the target.`,
+      );
+    }
+  }
   const batchSize = options.batchSize ?? DEFAULT_MIGRATE_BATCH_SIZE;
   if (!Number.isInteger(batchSize) || batchSize < 1) {
     throw new YattaError(`migrateDatabase: batchSize must be a positive integer, got ${String(batchSize)}.`);
   }
+  // An empty table list used to succeed silently (ok=true, 0 tables).
+  // That is never what a caller meant — refuse it instead of reporting
+  // a copy that copied nothing.
+  if (options.tables !== undefined && options.tables.length === 0) {
+    throw new YattaError(
+      "migrateDatabase: tables: [] names no tables — refusing a silent no-op success. Omit `tables` to copy every table, or name at least one table.",
+    );
+  }
 
   const order = migrationOrder(schema, options.tables);
   const warnings: string[] = [];
+
+  // A throwing progress callback is a warning, never a failure: the copy
+  // already happened (or sits inside a transaction that must not roll
+  // back for a listener's sake). Wrap every invocation — batch events
+  // fire inside the copy transaction on async targets and after commit
+  // on sync targets, so an unwrapped throw used to break atomicity on
+  // sync targets only.
+  const progressWarnings: string[] = [];
+  const safeProgress: MigrationOptions["onProgress"] = (event) => {
+    try {
+      options.onProgress?.(event);
+    } catch (err) {
+      progressWarnings.push(
+        `onProgress threw (${event.phase} for "${event.table}"): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
 
   // Tables the user selected that reference tables they did not select:
   // the copy will fail on the foreign key, loudly — warn up front so the
@@ -318,6 +489,19 @@ export async function migrateDatabase<S extends DatabaseSchema>(
     );
   }
 
+  // Pre-flight 1b: vectors on the TARGET, symmetric with the source
+  // check. A force wipe does not remove vector collections (they live
+  // outside the portable tables), so a target holding them could never
+  // end up an exact copy of the source — refuse outright, force or not.
+  const targetTables = (await tgt.adapter?.listTables?.()) as string[] | undefined;
+  if (Array.isArray(targetTables) && targetTables.includes(VECTOR_REGISTRY_TABLE)) {
+    throw new YattaError(
+      `migrateDatabase: target database holds vector collections (table "${VECTOR_REGISTRY_TABLE}" is present). ` +
+        `The migrator copies portable tables only, and a force wipe does not remove vectors, ` +
+        `so the target would not end up an exact copy of the source. Move vectors separately (see docs/db-migration.md) or migrate into a database with no vector collections.`,
+    );
+  }
+
   // Pre-flight 2: the target must be empty, unless force was given.
   const nonEmpty: Array<{ table: string; count: number }> = [];
   for (const table of order) {
@@ -330,13 +514,18 @@ export async function migrateDatabase<S extends DatabaseSchema>(
         `Refusing to copy onto existing data. Pass force: true to wipe the target tables first, or point at an empty database.`,
     );
   }
-  if (nonEmpty.length > 0) {
-    // Wipe children first so foreign keys never complain on delete.
-    for (const table of [...order].reverse()) {
-      const entry = nonEmpty.find((n) => n.table === table);
-      if (!entry) continue;
-      const res = (await tgt[table].delete({ where: {}, allowAll: true })) as { changes: number };
-      warnings.push(`force: wiped ${res.changes} existing rows from target table "${table}" before copying.`);
+  // The wipe itself happens per table inside that table's own copy
+  // transaction (see copyTable): a failed table rolls its wipe back
+  // with it, so a failed force run cannot destroy pre-existing target
+  // data in tables not yet copied. The warning is logged up front from
+  // the pre-flight counts — the wipe removes exactly that many rows.
+  // (Residual caveat, documented in docs/db-migration.md: wiping a
+  // parent table can cascade-delete pre-existing rows in a child table
+  // that has not been copied yet, on drivers with DDL ON DELETE CASCADE.)
+  const wipeTables = new Set(nonEmpty.map((n) => n.table));
+  if (options.force) {
+    for (const entry of nonEmpty) {
+      warnings.push(`force: wiped ${entry.count} existing row${entry.count === 1 ? "" : "s"} from target table "${entry.table}" before copying.`);
     }
   }
 
@@ -344,32 +533,52 @@ export async function migrateDatabase<S extends DatabaseSchema>(
   for (const table of order) {
     const tableSchema = schema[table]!;
     const sourceCount = (await src[table].count()) as number;
-    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, batchSize, options.onProgress);
+    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, batchSize, safeProgress, wipeTables.has(table));
     const targetCount = (await tgt[table].count()) as number;
     if (targetCount !== sourceCount) {
       throw new YattaError(
         `migrateDatabase: table "${table}" failed verification — source has ${sourceCount} rows, target has ${targetCount} after copying ${copied}.`,
       );
     }
-    // Field-by-field sample: the first rows by primary key, compared after
+    // Field-by-field sample: rows compared as a MULTISET after
     // canonicalization (NULL vs absent, BigInt vs number all disappear).
-    const tableWarnings: string[] = [];
+    // The sample is ordered by EVERY column, not just the pk: on a
+    // pk-less table — or any tied ORDER BY — the two sides may otherwise
+    // return different subsets of the first N rows (take: 10 of 12 with
+    // all keys tied), and no comparison can fix a subset difference.
+    // BLOB columns are left out of the tiebreak (not orderable
+    // everywhere); the multiset compare below then only has to survive
+    // row-order differences, not subset differences.
     const sampleSize = Math.min(MIGRATE_SAMPLE_ROWS, sourceCount);
     if (sampleSize > 0) {
       const pk = primaryKeyColumn(tableSchema);
+      const orderBy = [
+        { [pk]: "asc" as const },
+        ...Object.keys(tableSchema)
+          .filter((c) => c !== pk && tableSchema[c]!.def.type !== "BLOB")
+          .map((c) => ({ [c]: "asc" as const })),
+      ];
       const [srcRows, tgtRows] = await Promise.all([
-        src[table].findMany({ orderBy: [{ [pk]: "asc" }], take: sampleSize }) as Promise<Record<string, unknown>[]>,
-        tgt[table].findMany({ orderBy: [{ [pk]: "asc" }], take: sampleSize }) as Promise<Record<string, unknown>[]>,
+        src[table].findMany({ orderBy, take: sampleSize }) as Promise<Record<string, unknown>[]>,
+        tgt[table].findMany({ orderBy, take: sampleSize }) as Promise<Record<string, unknown>[]>,
       ]);
+      const byCanonical = (r: Record<string, unknown>): string => JSON.stringify(canonicalRowValue(r));
+      const cmp = (a: Record<string, unknown>, b: Record<string, unknown>): number => {
+        const ca = byCanonical(a);
+        const cb = byCanonical(b);
+        return ca < cb ? -1 : ca > cb ? 1 : 0;
+      };
+      const srcSorted = [...srcRows].sort(cmp);
+      const tgtSorted = [...tgtRows].sort(cmp);
       for (let i = 0; i < sampleSize; i++) {
         // Rows are compared as returned: findMany yields only schema
         // columns on every driver, and rowsEqual treats NULL and absent
         // as the same value, so no projection is needed here.
-        if (!rowsEqual(srcRows[i]!, tgtRows[i]!)) {
+        if (!rowsEqual(srcSorted[i]!, tgtSorted[i]!)) {
           throw new YattaError(
             `migrateDatabase: table "${table}" failed verification — row ${i} differs after copying.\n` +
-              `source: ${JSON.stringify(canonicalRowValue(srcRows[i])).slice(0, 500)}\n` +
-              `target: ${JSON.stringify(canonicalRowValue(tgtRows[i])).slice(0, 500)}`,
+              `source: ${JSON.stringify(canonicalRowValue(srcSorted[i])).slice(0, 500)}\n` +
+              `target: ${JSON.stringify(canonicalRowValue(tgtSorted[i])).slice(0, 500)}`,
           );
         }
       }
@@ -387,8 +596,8 @@ export async function migrateDatabase<S extends DatabaseSchema>(
       warnings: [],
     };
     tableReports.push(report);
-    options.onProgress?.({ phase: "table-done", table, copied, sourceCount });
+    safeProgress({ phase: "table-done", table, copied, sourceCount });
   }
 
-  return { sourceDriver, targetDriver, tables: tableReports, warnings, ok: true };
+  return { sourceDriver, targetDriver, tables: tableReports, warnings: [...warnings, ...progressWarnings], ok: true };
 }

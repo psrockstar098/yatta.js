@@ -484,6 +484,13 @@ export class PGliteSession implements DatabaseSession<"async"> {
       { returning: true },
     );
     const rows = (await this.run(sql, params, "all")) as Record<string, unknown>[];
+    // A primary-key change must advance the identity sequence past the
+    // new pk (same gap as explicit-id inserts): the hook is MAX-based
+    // and idempotent, and no-ops when the patch carries no pk.
+    const pkCol = pkColumnName(schema);
+    if (rows.length > 0 && pkCol !== null && patch[pkCol] !== undefined) {
+      await this.syncIdentityAfterInsert(table, schema, patch);
+    }
     return rows.map((r) => this.decodeRow(columnsOf(schema), r));
   }
 
@@ -519,6 +526,10 @@ export class PGliteSession implements DatabaseSession<"async"> {
           { returning: true },
         );
         const updated = (await tx.run(sql, params, "get")) as Record<string, unknown> | null;
+        // A pk change in the update branch advances the sequence too.
+        if (updated !== null && plan.updateRow[pkCol] !== undefined) {
+          await tx.syncIdentityAfterInsert?.(table, schema, plan.updateRow);
+        }
         return this.decodeRow(columnsOf(schema), updated);
       }
       const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), plan.createRow);

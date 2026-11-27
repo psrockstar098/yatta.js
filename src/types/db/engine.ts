@@ -7,6 +7,7 @@
 // over a session, generic over the execution mode: sync for SQLite, async
 // for PGlite, Turso, DuckDB, and SurrealDB (Phase 2).
 
+import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { OutboxEntry, OutboxStore, RecordOutboxInput } from "../outbox";
 import type { VectorStore } from "../vectors";
@@ -227,6 +228,12 @@ function createAdapterForOptions(options: DatabaseOptions): DatabaseAdapter<Exec
  * `createDatabase` threw for pglite before the registry lookup for
  * exactly this reason). Async drivers key on their own location
  * (dataDir / URL / path) so two drivers at the same path stay distinct.
+ *
+ * Spellings of the SAME location must produce the same key, or the
+ * registry hands out two live handles on one file: every path is
+ * resolved to absolute form first (mirroring each adapter's own
+ * resolution), and `file:` URLs are stripped to the resolved path
+ * before comparing. `:memory:` stays `:memory:` on every driver.
  */
 export function registryKeyForOptions(options: DatabaseOptions): string {
   switch (options.driver) {
@@ -234,14 +241,50 @@ export function registryKeyForOptions(options: DatabaseOptions): string {
     case undefined:
       return resolveDatabasePath(options.path);
     case "pglite":
-      return `pglite:${options.dataDir ?? ":memory:"}`;
+      return `pglite:${normalizePGliteDataDir(options.dataDir)}`;
     case "turso":
-      return `turso:${options.url ?? `file:${resolveDatabasePath(options.path)}`}`;
+      return `turso:${normalizeTursoLocation(options.url, options.path)}`;
     case "duckdb":
-      return `duckdb:${options.path ?? ":memory:"}`;
+      return `duckdb:${normalizeDuckDBPath(options.path)}`;
     case "surrealdb":
       return `surrealdb:${options.url ?? "mem://"}:${options.namespace ?? "yatta"}:${options.database ?? "yatta"}`;
   }
+}
+
+/** Absolute PGlite dataDir, or `":memory:"` for an in-memory database. */
+function normalizePGliteDataDir(dataDir: string | undefined): string {
+  if (dataDir === undefined || dataDir === ":memory:") return ":memory:";
+  return path.resolve(process.cwd(), dataDir);
+}
+
+/**
+ * A Turso location as one comparable string: a `file:` URL becomes the
+ * resolved absolute path (so `file:./t.db` and `file:t.db` match), a
+ * remote URL stays itself, and a bare `path` resolves like SQLite's.
+ */
+function normalizeTursoLocation(url: string | undefined, filePath: string | undefined): string {
+  if (url !== undefined) {
+    if (url === ":memory:" || url === "file::memory:" || url.startsWith("file::memory:?")) return ":memory:";
+    if (url.startsWith("file:")) {
+      const filePart = url.slice("file:".length).replace(/^\/+/, "/");
+      return path.resolve(process.cwd(), filePart);
+    }
+    return url;
+  }
+  return resolveDatabasePath(filePath);
+}
+
+/**
+ * Absolute DuckDB path, mirroring the adapter's own resolution: an
+ * extensionless path is a directory holding `app.duckdb`.
+ */
+function normalizeDuckDBPath(targetPath: string | undefined): string {
+  if (targetPath === undefined || targetPath === ":memory:") return ":memory:";
+  const hasExtension = path.extname(targetPath) !== "";
+  const file = !hasExtension || targetPath.endsWith("/") || targetPath.endsWith("\\")
+    ? path.join(targetPath, "app.duckdb")
+    : targetPath;
+  return path.resolve(process.cwd(), file);
 }
 
 /**

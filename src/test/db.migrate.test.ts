@@ -7,13 +7,14 @@
 import { describe, it, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   createDatabase,
   col,
   canonicalRowValue,
   migrateDatabase,
 } from "../types/db";
+import { registryKeyForOptions } from "../types/db/engine";
 
 const schema = {
   users: {
@@ -249,6 +250,164 @@ describe("db.migrate", () => {
     await expect(migrateDatabase(source, target, schema, { tables: ["nope"] })).rejects.toThrow(/unknown table "nope"/);
   });
 
+  it("refuses tables: [] instead of reporting a silent no-op success", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target = await openDriver("sqlite", dir, "target");
+    await expect(migrateDatabase(source, target, schema, { tables: [] })).rejects.toThrow(/tables: \[\]/);
+    expect(await target.users.count()).toBe(0);
+  });
+
+  it("copies a self-referencing table whose child pk sorts before its parent's", async () => {
+    const selfRefSchema = {
+      employees: {
+        id: col.id(),
+        name: col.text(),
+        managerId: col.integer().nullable().references("employees.id", { onDelete: "SET NULL" }),
+      },
+    };
+    for (const targetDriver of ["sqlite", "duckdb"] as const) {
+      const dir = freshDir();
+      const source: Db = createDatabase({ path: join(dir, "s.db"), schema: selfRefSchema, forceNew: true });
+      openDbs.push(source);
+      await source.employees.insert({ id: 10, name: "Boss", managerId: null });
+      await source.employees.insert({ id: 5, name: "Worker", managerId: 10 });
+      await source.employees.insert({ id: 7, name: "Mid", managerId: 10 });
+      await source.employees.insert({ id: 3, name: "Junior", managerId: 5 });
+      const target: Db =
+        targetDriver === "sqlite"
+          ? createDatabase({ path: join(dir, "t.db"), schema: selfRefSchema, forceNew: true })
+          : await createDatabase({ driver: "duckdb", path: join(dir, "t.duckdb"), schema: selfRefSchema, forceNew: true });
+      openDbs.push(target);
+      const report = await migrateDatabase(source, target, selfRefSchema);
+      expect(report.ok).toBe(true);
+      const rows = await target.employees.findMany({ orderBy: [{ id: "asc" }] });
+      expect(rows).toEqual([
+        { id: 3, name: "Junior", managerId: 5 },
+        { id: 5, name: "Worker", managerId: 10 },
+        { id: 7, name: "Mid", managerId: 10 },
+        { id: 10, name: "Boss", managerId: null },
+      ]);
+    }
+  });
+
+  it("verifies pk-less tables as a multiset, not by tied row order", async () => {
+    const noPkSchema = {
+      items: { code: col.text(), val: col.text(), n: col.integer() },
+    };
+    for (const targetDriver of ["duckdb", "surrealdb"] as const) {
+      for (let trial = 0; trial < 3; trial++) {
+        const dir = freshDir();
+        const source: Db = createDatabase({ path: join(dir, "s.db"), schema: noPkSchema, forceNew: true });
+        openDbs.push(source);
+        for (let i = 0; i < 12; i++) await source.items.insert({ code: "X", val: `v${i}`, n: i });
+        const target: Db =
+          targetDriver === "duckdb"
+            ? await createDatabase({ driver: "duckdb", path: join(dir, "t.duckdb"), schema: noPkSchema, forceNew: true })
+            : await createDatabase({ driver: "surrealdb", url: "mem://", schema: noPkSchema, forceNew: true });
+        openDbs.push(target);
+        const report = await migrateDatabase(source, target, noPkSchema, { batchSize: 5 });
+        expect(report.ok).toBe(true);
+        expect(await target.items.count()).toBe(12);
+      }
+    }
+  });
+
+  it("refuses a force run when the TARGET holds vector collections", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target = await openDriver("sqlite", dir, "target");
+    await target.users.insert({ ...userRow(99), name: "Pre-existing" });
+    target.vectors.ensureCollection("docs", 3);
+    target.vectors.upsert("docs", { id: "a", embedding: [1, 0, 0] });
+    await expect(migrateDatabase(source, target, schema, { force: true })).rejects.toThrow(/vector collections/);
+    // The refused run copied nothing and wiped nothing.
+    expect(await target.users.count()).toBe(1);
+    expect(target.vectors.listCollections().map((c: any) => c.name)).toContain("docs");
+  });
+
+  it("a failed force run preserves pre-existing target rows in tables not yet copied", async () => {
+    const selfRefSchema = {
+      departments: {
+        id: col.id(),
+        name: col.text(),
+      },
+      employees: {
+        id: col.id(),
+        name: col.text(),
+        managerId: col.integer().nullable().references("employees.id", { onDelete: "SET NULL" }),
+      },
+    };
+    const dir = freshDir();
+    const source: Db = createDatabase({ path: join(dir, "s.db"), schema: selfRefSchema, forceNew: true });
+    openDbs.push(source);
+    await source.departments.insert({ id: 1, name: "Eng" });
+    // A self-referencing cycle (A -> B -> A) cannot be ordered in any
+    // way, so the employees copy fails after departments copied. The
+    // cycle has to be built in legal steps — the source enforces its own
+    // FK, so B starts parentless, A points at B, then B points at A.
+    await source.employees.insert({ id: 2, name: "B", managerId: null });
+    await source.employees.insert({ id: 1, name: "A", managerId: 2 });
+    await source.employees.updateById(2, { managerId: 1 });
+    const target: Db = createDatabase({ path: join(dir, "t.db"), schema: selfRefSchema, forceNew: true });
+    openDbs.push(target);
+    await target.departments.insert({ id: 9, name: "Old dept" });
+    await target.employees.insert({ id: 9, name: "Precious", managerId: null });
+    await expect(migrateDatabase(source, target, selfRefSchema, { force: true })).rejects.toThrow(/cycle/);
+    // departments copied fine (its old row was legitimately replaced)…
+    expect(await target.departments.count()).toBe(1);
+    expect((await target.departments.findFirst({ where: { id: 1 } }))?.name).toBe("Eng");
+    // …but the failed employees table keeps its pre-existing row: the
+    // wipe for a table happens inside that table's own transaction, so
+    // a failed table rolls its wipe back with it.
+    expect(await target.employees.count()).toBe(1);
+    expect((await target.employees.findFirst({ where: { id: 9 } }))?.name).toBe("Precious");
+  });
+
+  it("a throwing onProgress is a warning, not a failure — sync and async targets", async () => {
+    for (const targetDriver of ["sqlite", "turso"] as const) {
+      const dir = freshDir();
+      const source = await openDriver("sqlite", dir, "source");
+      await seedSource(source);
+      const target = await openDriver(targetDriver, dir, "target");
+      const report = await migrateDatabase(source, target, schema, {
+        onProgress: (e) => {
+          if (e.phase === "batch") throw new Error("boom from onProgress");
+        },
+      });
+      expect(report.ok).toBe(true);
+      expect(report.warnings.some((w) => /onProgress threw/.test(w))).toBe(true);
+      expect(await target.users.count()).toBe(25);
+      expect(await target.posts.count()).toBe(10);
+      await assertFullCopy(source, target);
+    }
+  });
+
+  it("sync target honors batchSize in its batch accounting", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target = await openDriver("sqlite", dir, "target");
+    const batchEvents: Array<{ table: string; copied: number }> = [];
+    const report = await migrateDatabase(source, target, schema, {
+      batchSize: 3,
+      onProgress: (e) => {
+        if (e.phase === "batch") batchEvents.push({ table: e.table, copied: e.copied });
+      },
+    });
+    expect(report.ok).toBe(true);
+    const users = report.tables.find((t) => t.table === "users")!;
+    const posts = report.tables.find((t) => t.table === "posts")!;
+    expect(users.batches).toBe(9); // ceil(25 / 3)
+    expect(posts.batches).toBe(4); // ceil(10 / 3)
+    expect(batchEvents.filter((e) => e.table === "users").map((e) => e.copied)).toEqual(
+      [3, 6, 9, 12, 15, 18, 21, 24, 25],
+    );
+    expect(batchEvents.filter((e) => e.table === "posts").map((e) => e.copied)).toEqual([3, 6, 9, 10]);
+  });
+
   it("copies a single table when asked", async () => {
     const dir = freshDir();
     const source = await openDriver("sqlite", dir, "source");
@@ -259,5 +418,75 @@ describe("db.migrate", () => {
     expect(report.tables.map((t) => t.table)).toEqual(["users"]);
     expect(await target.users.count()).toBe(25);
     expect(await target.posts.count()).toBe(0);
+  });
+
+  it("refuses two handles on the same sqlite file, even with force — no wipe", async () => {
+    const dir = freshDir();
+    const file = join(dir, "app.db");
+    // forceNew bypasses the registry cache, so these are two distinct
+    // objects on one file — the old object-identity guard could not see it.
+    const source: Db = createDatabase({ path: file, schema, forceNew: true });
+    openDbs.push(source);
+    source.users.insert(userRow(1));
+    source.users.insert(userRow(2));
+    const target: Db = createDatabase({ path: file, schema, forceNew: true });
+    openDbs.push(target);
+    await expect(migrateDatabase(source, target, schema, { force: true })).rejects.toThrow(/same location/);
+    // The refused run wiped nothing: the source rows survive.
+    expect(source.users.count()).toBe(2);
+  });
+
+  it("refuses the same location spelled differently (relative vs absolute, file: variants)", async () => {
+    const dir = freshDir();
+    // sqlite: relative spelling vs absolute spelling of one file.
+    const file = join(dir, "app.db");
+    const source: Db = createDatabase({ path: relative(process.cwd(), file), schema, forceNew: true });
+    openDbs.push(source);
+    source.users.insert(userRow(1));
+    const target: Db = createDatabase({ path: file, schema, forceNew: true });
+    openDbs.push(target);
+    await expect(migrateDatabase(source, target, schema, { force: true })).rejects.toThrow(/same location/);
+    expect(source.users.count()).toBe(1);
+
+    // turso: `file:./t.db` vs `file:t.db` are the same file.
+    const tfile = join(dir, "t.db");
+    const tsrc: Db = await createDatabase({ driver: "turso", url: `file:${join(dir, "./t.db")}`, schema, forceNew: true });
+    openDbs.push(tsrc);
+    await tsrc.users.insert(userRow(1));
+    const ttgt: Db = await createDatabase({ driver: "turso", url: `file:${tfile}`, schema, forceNew: true });
+    openDbs.push(ttgt);
+    await expect(migrateDatabase(tsrc, ttgt, schema, { force: true })).rejects.toThrow(/same location/);
+    expect(await tsrc.users.count()).toBe(1);
+  });
+
+  it("two in-memory databases are distinct locations, not the same database", async () => {
+    const source: Db = createDatabase({ path: ":memory:", schema, forceNew: true });
+    openDbs.push(source);
+    await seedSource(source);
+    const target: Db = createDatabase({ path: ":memory:", schema, forceNew: true });
+    openDbs.push(target);
+    const report = await migrateDatabase(source, target, schema);
+    expect(report.ok).toBe(true);
+    expect(await target.users.count()).toBe(25);
+  });
+
+  it("registry keys normalize spellings of the same location", () => {
+    const cwd = process.cwd();
+    expect(registryKeyForOptions({ driver: "pglite", dataDir: "./pgdata" })).toBe(
+      registryKeyForOptions({ driver: "pglite", dataDir: join(cwd, "pgdata") }),
+    );
+    expect(registryKeyForOptions({ driver: "turso", url: "file:./t.db" })).toBe(
+      registryKeyForOptions({ driver: "turso", url: "file:t.db" }),
+    );
+    expect(registryKeyForOptions({ driver: "duckdb", path: "./x.duckdb" })).toBe(
+      registryKeyForOptions({ driver: "duckdb", path: join(cwd, "x.duckdb") }),
+    );
+    expect(registryKeyForOptions({ path: "./app.db" })).toBe(
+      registryKeyForOptions({ path: join(cwd, "app.db") }),
+    );
+    // Cross-driver, same path: still distinct keys.
+    expect(registryKeyForOptions({ path: join(cwd, "app.db") })).not.toBe(
+      registryKeyForOptions({ driver: "duckdb", path: join(cwd, "app.db") }),
+    );
   });
 });

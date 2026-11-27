@@ -176,3 +176,98 @@ describe("ORM round-trip (pglite) insertMany", () => {
     }
   }, 60000);
 });
+
+describe("ORM round-trip (pglite) pk update advances the sequence", () => {
+  it("updateById / Table.update moving a pk advances the identity sequence; a 0-row update does not", async () => {
+    const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "A", bio: "a", age: 20, active: true });
+      await fresh.users.insert({ name: "B", bio: "b", age: 21, active: true });
+      await fresh.users.insert({ name: "C", bio: "c", age: 22, active: true });
+      // updateById moves the pk: the next auto id must follow the moved pk.
+      const moved = await fresh.users.updateById(1, { id: 100 });
+      expect(moved!.id).toBe(100);
+      expect((await fresh.users.insert({ name: "D", bio: "d", age: 23, active: true })).id).toBe(101);
+      // Same via Table.update.
+      const { changes } = await fresh.users.update({ where: { id: 2 }, data: { id: 200 } });
+      expect(changes).toBe(1);
+      expect((await fresh.users.insert({ name: "E", bio: "e", age: 24, active: true })).id).toBe(201);
+      // A low backfill must not rewind the sequence.
+      await fresh.users.updateById(200, { id: 5 });
+      expect((await fresh.users.insert({ name: "F", bio: "f", age: 25, active: true })).id).toBe(202);
+      // A non-pk update leaves the sequence alone.
+      await fresh.users.update({ where: { id: 5 }, data: { name: "Renamed" } });
+      expect((await fresh.users.insert({ name: "G", bio: "g", age: 26, active: true })).id).toBe(203);
+      // Moving a pk onto its own current value leaves the sequence alone.
+      await fresh.users.updateById(101, { id: 101 });
+      expect((await fresh.users.insert({ name: "H", bio: "h", age: 27, active: true })).id).toBe(204);
+      // An update matching 0 rows must not advance the sequence.
+      const none = await fresh.users.update({ where: { id: 9999 }, data: { id: 500 } });
+      expect(none.changes).toBe(0);
+      expect((await fresh.users.insert({ name: "I", bio: "i", age: 28, active: true })).id).toBe(205);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+
+  it("session upsert's update branch moving a pk advances the sequence", async () => {
+    const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "Ada", bio: "a", age: 20, active: true });
+      const updated = await (fresh as any).session.upsert("users", schema.users, {
+        where: { name: "Ada" },
+        conflictColumns: [],
+        createRow: { name: "Ada", bio: "a", age: 20, active: true },
+        updateRow: { id: 500 },
+      });
+      expect(updated.id).toBe(500);
+      expect((await fresh.users.insert({ name: "Next", bio: "n", age: 21, active: true })).id).toBe(501);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+
+  it("delayed collision: auto-inserts past a moved pk all succeed", async () => {
+    const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "A", bio: "a", age: 20, active: true });
+      await fresh.users.updateById(1, { id: 100 });
+      for (let i = 0; i < 100; i++) {
+        await fresh.users.insert({ name: `u${i}`, bio: "bulk", age: 20, active: true });
+      }
+      expect(await fresh.users.count()).toBe(101);
+      const last = await fresh.users.findFirst({ orderBy: [{ id: "desc" }] });
+      expect(last!.id).toBe(200);
+    } finally {
+      await fresh.close();
+    }
+  }, 120000);
+
+  it("pk move inside a rolled-back transaction: rows roll back, the sequence does not", async () => {
+    const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "A", bio: "a", age: 20, active: true });
+      await fresh.users.insert({ name: "B", bio: "b", age: 21, active: true });
+      await fresh.users.insert({ name: "C", bio: "c", age: 22, active: true });
+      await expect(
+        fresh.transaction(async (tx) => {
+          await tx.users.updateById(1, { id: 100 });
+          // The sync ran inside the tx: the next auto id is already 101.
+          const inside = await tx.users.insert({ name: "Inside", bio: "i", age: 23, active: true });
+          expect(inside.id).toBe(101);
+          throw new Error("rollback-please");
+        }),
+      ).rejects.toThrow("rollback-please");
+      // Rows roll back: id 1 is back, the in-tx row is gone.
+      const ids = (await fresh.users.findMany({ orderBy: [{ id: "asc" }] })).map((r) => r.id);
+      expect(ids).toEqual([1, 2, 3]);
+      // Sequences are non-transactional by design (Postgres semantics):
+      // the setval AND the consumed 101 both survive the rollback, so
+      // the next auto id is 102, not 4. That only leaves a gap — the
+      // sequence never rewinds below a committed id, so no collision.
+      expect((await fresh.users.insert({ name: "After", bio: "a", age: 24, active: true })).id).toBe(102);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
