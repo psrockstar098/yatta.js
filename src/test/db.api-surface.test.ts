@@ -72,6 +72,20 @@ import {
   type SqliteAdapterOptions,
   type TransactionOptions,
 } from "../types/db";
+// Migration (2026-11-27, deliberate addition): the cross-adapter data
+// migration tool is public API. These names are pinned here so the
+// addition is explicit, not accidental drift.
+import {
+  migrateDatabase,
+  migrationOrder,
+  canonicalRowValue,
+  DEFAULT_MIGRATE_BATCH_SIZE,
+  MIGRATE_SAMPLE_ROWS,
+  type MigrationOptions,
+  type MigrationProgressEvent,
+  type MigrationReport,
+  type MigrationTableReport,
+} from "../types/db";
 
 describe("db API surface (refactor guard)", () => {
   it("exports every value name from docs/api-surface.md", () => {
@@ -93,6 +107,12 @@ describe("db API surface (refactor guard)", () => {
     expect(typeof createAdapter).toBe("function");
     expect(typeof SqliteAdapter).toBe("function");
     expect(typeof SqliteSession).toBe("function");
+    // Migration (2026-11-27): the cross-adapter migration tool.
+    expect(typeof migrateDatabase).toBe("function");
+    expect(typeof migrationOrder).toBe("function");
+    expect(typeof canonicalRowValue).toBe("function");
+    expect(typeof DEFAULT_MIGRATE_BATCH_SIZE).toBe("number");
+    expect(typeof MIGRATE_SAMPLE_ROWS).toBe("number");
   });
 
   it("exports every type name from docs/api-surface.md (compile-time)", () => {

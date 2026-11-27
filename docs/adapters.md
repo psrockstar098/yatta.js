@@ -135,6 +135,21 @@ reaching for a handle that does not exist: `db.sqlite`, `db.exec()`,
 `db.checkIntegrity()` (PRAGMA `quick_check`), `db.recordOutbox()`, and
 `db.vectors`.
 
+## Swapping databases (with data)
+
+Changing the driver points the app at a different, empty database — it
+does not move the rows. `migrateDatabase` (from `yatta.js/db`, CLI:
+`bun scripts/db-migrate.ts --from sqlite:./app.db --to pglite:./pgdata`)
+copies every table through the portable ORM, one transaction per table,
+and verifies each table afterwards. The target must be empty (or pass
+`force: true` to wipe it first); a source holding vector collections is
+refused outright, since vectors live in side tables the portable ORM
+cannot see. One honest limit: on PGlite, DuckDB and SurrealDB the id
+sequence does not follow copied explicit ids (verified: next auto id
+restarts at 1 after copying ids 40–42), so the report warns loudly per
+table — advance the sequence past `MAX(id)` before inserting new rows.
+Full story, including the SurrealDB null handling: `docs/db-migration.md`.
+
 ## Per-driver limits
 
 - **PGlite.** `syncSchema` does not rewrite an existing `__yatta_tsv`

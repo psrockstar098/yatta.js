@@ -19,6 +19,13 @@ query shapes, and the per-driver options types (17 names, 43 → 60).
 (`SqliteDatabaseOptions | PgliteDatabaseOptions`); the members are NOT
 exported — users write `DatabaseOptions` only.
 
+## Migration additions (2026-11-27)
+
+Cross-adapter data migration is public API: `migrateDatabase` (plus
+`migrationOrder` and the canonical row comparator), the migration
+options/report types, and the batch/sample-size constants (9 names,
+60 → 69). See `docs/db-migration.md` and `src/types/db/migrate.ts`.
+
 ## Names (43 unique, 45 export lines — `connect` has 3 overloads)
 
 | Name | Kind | Line |
@@ -84,8 +91,17 @@ exported — users write `DatabaseOptions` only.
 | DatabaseAdapter | interface | src/types/db/adapter.ts |
 | SqliteAdapterOptions | interface | src/types/db/adapter.ts |
 | PgliteAdapterOptions | interface | src/types/db/adapter.ts |
+| migrateDatabase | function | src/types/db/migrate.ts |
+| migrationOrder | function | src/types/db/migrate.ts |
+| canonicalRowValue | function | src/types/db/migrate.ts |
+| DEFAULT_MIGRATE_BATCH_SIZE | const | src/types/db/migrate.ts |
+| MIGRATE_SAMPLE_ROWS | const | src/types/db/migrate.ts |
+| MigrationOptions | interface | src/types/db/migrate.ts |
+| MigrationProgressEvent | interface | src/types/db/migrate.ts |
+| MigrationReport | interface | src/types/db/migrate.ts |
+| MigrationTableReport | interface | src/types/db/migrate.ts |
 
-## Names (60 unique — 43 frozen at Step 0 + 17 added at Step 3)
+## Names (69 unique — 43 frozen at Step 0 + 17 added at Step 3 + 9 added for migration 2026-11-27)
 
 ## Notes
 

@@ -165,3 +165,14 @@ export {
   type TransactionOptions,
   type TursoAdapterOptions,
 } from "./db/adapter";
+export {
+  DEFAULT_MIGRATE_BATCH_SIZE,
+  MIGRATE_SAMPLE_ROWS,
+  canonicalRowValue,
+  migrateDatabase,
+  migrationOrder,
+  type MigrationOptions,
+  type MigrationProgressEvent,
+  type MigrationReport,
+  type MigrationTableReport,
+} from "./db/migrate";
