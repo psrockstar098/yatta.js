@@ -896,11 +896,19 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     return parts.length > 0 ? `ORDER BY ${parts.join(", ")}` : "";
   }
 
-  /** Decodes one raw SurrealDB record into an ORM row (pk from the record id, values via the dialect). */
+  /**
+   * Decodes one raw SurrealDB record into an ORM row (pk from the record id, values via the dialect).
+   * A field stored as NONE — an explicit null, or a field never set — comes back absent from the
+   * record, but the row must still carry the column as null, not leave the key out: `row.nick`
+   * reads null, and a row fed back into an insert carries the null explicitly. Only for full-row
+   * reads: a select projection must not gain columns it did not ask for (`find` passes false
+   * when a select list is present).
+   */
   protected decodeRow(
     table: string,
     schema: TableSchema,
     raw: Record<string, unknown>,
+    fillAbsent = true,
   ): Record<string, unknown> {
     void table;
     const columns = columnsOf(schema);
@@ -916,6 +924,11 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
         continue;
       }
       out[key] = this.dialect.decodeValue(value, columns.get(key));
+    }
+    if (fillAbsent) {
+      for (const colName of Object.keys(schema)) {
+        if (!(colName in out)) out[colName] = null;
+      }
     }
     return out;
   }
@@ -976,8 +989,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
       if (!columns.has(key)) {
         throw new YattaError(`Column "${key}" does not exist on table "${table}".`);
       }
-      const encoded = this.compiler.serializeValue(table, key, columns.get(key), value);
-      contentParts.push(`${qIdent(key)}: ${alloc.alloc(encoded)}`);
+      contentParts.push(`${qIdent(key)}: ${this.contentValue(table, key, columns.get(key), value, alloc)}`);
     }
 
     // The record id: supplied, sequenced, generated, or left to the server.
@@ -1016,7 +1028,67 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     if (!first) {
       throw new YattaError(`Insert into "${table}" returned no row.`);
     }
+    await this.syncIdentityAfterInsert(table, schema, row);
     return this.decodeRow(table, schema, first);
+  }
+
+  /**
+   * One field's value in a CREATE CONTENT / UPDATE SET clause: an explicit
+   * null for a nullable column is NONE, not JSON null — SurrealDB rejects a
+   * bound JSON null for an `option<...>` field ("Expected none | string but
+   * found NULL"), while `none` stores as NONE and reads back as the same
+   * logical null (decodeRow fills the absent key with null). A null on a
+   * non-nullable column never reaches the `none` branch: serializeValue
+   * throws for it first, so corrupt data still fails loudly.
+   */
+  private contentValue(
+    table: string,
+    key: string,
+    def: ColumnDefinition | undefined,
+    value: unknown,
+    alloc: BindingAllocator,
+  ): string {
+    const encoded = this.compiler.serializeValue(table, key, def, value);
+    if (value === null && def?.notNull === false) return "none";
+    return alloc.alloc(encoded);
+  }
+
+  /**
+   * The session half of the identity sync (see DatabaseSession).
+   * SurrealDB sequences do not follow explicit inserts either: after
+   * CREATE t:42 the next sequence::nextval is still the low value it had
+   * reached. There is no setval: the sequence is re-defined past MAX(id)
+   * with DEFINE SEQUENCE OVERWRITE (a plain re-DEFINE fails with "the
+   * sequence already exists"; OVERWRITE is probe-verified against the
+   * embedded engine). START n is the next value issued, so START
+   * (MAX(id) + 1) continues exactly past the copied rows — and it can
+   * never rewind into live ids, because no existing row holds an id
+   * above MAX(id). The pk is the record id, not a field, so MAX is taken
+   * over the numeric part of the record id (record::id(id)); math::max
+   * over the RecordId itself returns null. Runs on this session, so it
+   * is transactional. A gap is left when the sequence was already past
+   * MAX(id) — the same as a rolled-back transaction leaves anywhere.
+   */
+  async syncIdentityAfterInsert(
+    table: string,
+    schema: TableSchema,
+    row: Record<string, unknown>,
+  ): Promise<void> {
+    const columns = columnsOf(schema);
+    const pkCol = pkColumnName(schema);
+    if (pkCol === null) return;
+    const pkDef = columns.get(pkCol);
+    if (!pkDef?.autoIncrement) return;
+    if (row[pkCol] === undefined) return;
+    await this.ensureSequence(table);
+    const rows = await this.runQuery(
+      `SELECT math::max(record::id(id)) AS m FROM ${qIdent(table)} GROUP ALL;`,
+    );
+    const max = (rows[0] as { m?: unknown } | undefined)?.m;
+    if (typeof max !== "number" || !Number.isFinite(max)) return;
+    await this.runQuery(
+      `DEFINE SEQUENCE OVERWRITE ${qIdent(sequenceName(table))} START ${Math.trunc(max) + 1};`,
+    );
   }
 
   async insertMany(
@@ -1068,7 +1140,9 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
       .join(" ")
       .concat(";");
     const rows = await this.runQuery(surql, alloc.bindings);
-    return rows.map((r) => this.decodeRow(table, schema, r));
+    // A select projection returns only the asked-for columns; a full-row
+    // read fills absent (NONE) columns with null (see decodeRow).
+    return rows.map((r) => this.decodeRow(table, schema, r, query.select === undefined));
   }
 
   async count(table: string, schema: TableSchema, where?: WhereClause<any>): Promise<number> {
@@ -1107,8 +1181,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
       if (!columns.has(key)) {
         throw new YattaError(`Column "${key}" does not exist on table "${table}".`);
       }
-      const encoded = this.compiler.serializeValue(table, key, columns.get(key), value);
-      setParts.push(`${qIdent(key)} = ${alloc.alloc(encoded)}`);
+      setParts.push(`${qIdent(key)} = ${this.contentValue(table, key, columns.get(key), value, alloc)}`);
     }
     const whereSql = this.buildWhere(table, columns, where, pkCol, alloc);
     // UPDATE returns the updated records (no RETURNING clause in SurrealQL).

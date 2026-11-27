@@ -94,14 +94,34 @@ export class SqlCompiler {
     return this.dialect.encodeParam(v, def);
   }
 
-  /** Driver half of the old Table.deserializeRow, applied per key. */
+  /**
+   * Driver half of the old Table.deserializeRow, applied per key. Keys
+   * outside the schema are dropped, not decoded: a driver may return
+   * internal columns alongside the row (PGlite's generated `__yatta_tsv`
+   * search column rides along on `SELECT *`), and those are index, not
+   * data — a caller must never see them, and feeding one back into an
+   * insert fails as "no such column". A schemaless table (empty columns
+   * map) keeps every key: there is no schema to project onto.
+   */
   decodeRow(columns: Map<string, ColumnDefinition>, row: any): any {
     if (!row) return row;
-    const out: any = { ...row };
-    for (const key of Object.keys(out)) {
-      out[key] = this.dialect.decodeValue(out[key], columns.get(key));
+    const out: any = {};
+    for (const key of Object.keys(row)) {
+      if (columns.size > 0 && !columns.has(key)) continue;
+      out[key] = this.dialect.decodeValue(row[key], columns.get(key));
     }
     return out;
+  }
+
+  /**
+   * Columns a read or a RETURNING clause asks for: the schema's columns
+   * in schema order, never `*`. `*` is what leaked driver-internal
+   * columns (PGlite's `__yatta_tsv`) into returned rows. A schemaless
+   * table falls back to `*` — there is nothing else to list.
+   */
+  private returningColumns(columns: Map<string, ColumnDefinition>): string {
+    if (columns.size === 0) return "*";
+    return [...columns.keys()].map((c) => this.dialect.quoteIdent(c)).join(", ");
   }
 
   // ── WHERE ──────────────────────────────────────────────────────────────
@@ -321,7 +341,7 @@ export class SqlCompiler {
     const limitOffsetSql = this.dialect.compileLimitOffset(options.take, options.skip);
 
     const selectedCols = options.select === undefined
-      ? "*"
+      ? this.returningColumns(columns)
       : options.select.map((c) => this.dialect.quoteIdent(c)).join(", ");
 
     const sql = [
@@ -352,7 +372,7 @@ export class SqlCompiler {
       // A row with no explicit columns is legitimate when every column has a
       // default — a pure audit row with a timestamp, for instance.
       return {
-        sql: `INSERT INTO ${qt} DEFAULT VALUES${this.dialect.supportsReturning ? " RETURNING *" : ""};`,
+        sql: `INSERT INTO ${qt} DEFAULT VALUES${this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : ""};`,
         params: [],
         nextParam: startAt,
       };
@@ -364,7 +384,7 @@ export class SqlCompiler {
     const values = keys.map((k) => this.serializeValue(tableName, k, columns.get(k), payload[k]));
 
     return {
-      sql: `INSERT INTO ${qt} (${cols}) VALUES (${placeholders})${this.dialect.supportsReturning ? " RETURNING *" : ""};`,
+      sql: `INSERT INTO ${qt} (${cols}) VALUES (${placeholders})${this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : ""};`,
       params: values,
       nextParam,
     };
@@ -410,7 +430,7 @@ export class SqlCompiler {
     const { setSql, params: setParams, nextParam } = this.compileSet(tableName, columns, setPayload, startAt);
     const { clause, params: whereParams } = this.compileWhere(tableName, columns, where, nextParam);
     const qt = this.dialect.quoteIdent(tableName);
-    const returning = opts.returning && this.dialect.supportsReturning ? " RETURNING *" : "";
+    const returning = opts.returning && this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : "";
     const sql = `UPDATE ${qt} SET ${setSql}${clause ? ` WHERE ${clause}` : ""}${returning};`;
     return { sql, params: [...setParams, ...whereParams] };
   }

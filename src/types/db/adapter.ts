@@ -266,6 +266,26 @@ export interface DatabaseSession<M extends ExecutionMode = ExecutionMode> {
     row: Record<string, unknown>,
   ): ModeResult<M, Record<string, unknown>>;
 
+  /**
+   * After an insert that supplied an explicit value for an auto-increment
+   * column, advances the driver's id sequence past the largest id in the
+   * table — Postgres sequences, DuckDB sequences and SurrealDB sequences
+   * do not follow explicit inserts on their own, so without this the
+   * next auto id restarts low and collides with the explicit one. Runs
+   * on this session, so it is transactional, and is a no-op when the row
+   * carries no explicit auto-increment value. Only drivers that need it
+   * implement it (PGlite, DuckDB, SurrealDB); the rest leave it absent
+   * and `Table.insert` skips the call. `Table` calls it after its own
+   * compiled-SQL insert, which otherwise bypasses the session's
+   * `insert` (and its sync); the session's `insert` calls it itself.
+   * Idempotent: calling it twice advances to the same MAX(id) both times.
+   */
+  syncIdentityAfterInsert?(
+    table: string,
+    schema: TableSchema,
+    row: Record<string, unknown>,
+  ): ModeResult<M, void>;
+
   insertMany(
     table: string,
     schema: TableSchema,

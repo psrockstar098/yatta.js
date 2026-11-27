@@ -144,11 +144,10 @@ copies every table through the portable ORM, one transaction per table,
 and verifies each table afterwards. The target must be empty (or pass
 `force: true` to wipe it first); a source holding vector collections is
 refused outright, since vectors live in side tables the portable ORM
-cannot see. One honest limit: on PGlite, DuckDB and SurrealDB the id
-sequence does not follow copied explicit ids (verified: next auto id
-restarts at 1 after copying ids 40–42), so the report warns loudly per
-table — advance the sequence past `MAX(id)` before inserting new rows.
-Full story, including the SurrealDB null handling: `docs/db-migration.md`.
+cannot see. The id sequence follows the copy on every driver: after
+copying explicit ids 40–42 the next auto-generated id is 43, so no
+manual sequence step is needed after a migration. Full story,
+including the SurrealDB null handling: `docs/db-migration.md`.
 
 ## Per-driver limits
 

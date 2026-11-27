@@ -128,3 +128,46 @@ describe("SurrealDB ORM round-trip (public surface) insertMany", () => {
     }
   }, 60000);
 });
+
+const nullableSchema = {
+  users: {
+    id: col.id(),
+    name: col.text().searchable(),
+    nick: col.text().nullable(),
+    age: col.integer(),
+  },
+};
+
+describe("SurrealDB ORM round-trip: explicit ids and explicit nulls", () => {
+  it("an explicit-id insert advances the sequence; explicit nulls round-trip as null", async () => {
+    const db = await createDatabase({ driver: "surrealdb", url: "mem://", schema: nullableSchema, forceNew: true });
+    try {
+      // Gap 1: sequence::nextval never advanced past explicit ids, so
+      // the next auto id restarted at 1 after an explicit insert.
+      for (const id of [40, 41, 42]) {
+        const row = await db.users.insert({ id, name: `User ${id}`, nick: null, age: 20 + id });
+        expect(row.id).toBe(id);
+      }
+      const next = await db.users.insert({ name: "Next", nick: "next", age: 30 });
+      expect(next.id).toBe(43);
+
+      // Gap 3: an explicit null for a nullable column used to fail with
+      // "Expected none | string but found NULL".
+      const rows = await db.users.findMany({ orderBy: [{ id: "asc" }] });
+      expect(rows).toHaveLength(4);
+      for (const row of rows.slice(0, 3)) {
+        expect("nick" in row).toBe(true);
+        expect(row.nick).toBeNull();
+      }
+      expect(rows[3]!.nick).toBe("next");
+      // Nulls are findable, and an update to null works too.
+      const nullNick = await db.users.findMany({ where: { nick: null } });
+      expect(nullNick.map((r) => r.id)).toEqual([40, 41, 42]);
+      await db.users.update({ where: { id: 43 }, data: { nick: null } });
+      expect((await db.users.findFirst({ where: { id: 43 } }))?.nick).toBeNull();
+      expect((await db.users.findMany({ where: { nick: null } })).length).toBe(4);
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+});

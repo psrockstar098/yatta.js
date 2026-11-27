@@ -119,6 +119,46 @@ describe("ORM round-trip (pglite)", () => {
   }, 60000);
 });
 
+describe("ORM round-trip (pglite) explicit ids and row shape", () => {
+  it("an explicit-id insert advances the identity sequence; findMany returns only schema columns", async () => {
+    const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });
+    try {
+      // Gap 1: Table.insert used to bypass the session's identity sync,
+      // so the next auto id restarted at 1 after an explicit id.
+      const explicit = await fresh.users.insert({
+        id: 40,
+        name: "Explicit",
+        bio: "id set by hand",
+        age: 30,
+        active: true,
+      });
+      expect(explicit.id).toBe(40);
+      const next = await fresh.users.insert({ name: "Next", bio: "auto id follows", age: 31, active: true });
+      expect(next.id).toBe(41);
+      const third = await fresh.users.insert({ name: "Third", bio: "still following", age: 32, active: false });
+      expect(third.id).toBe(42);
+
+      // Gap 2: findMany used to leak the generated __yatta_tsv search
+      // column into returned rows (SELECT *), which then failed an
+      // insert on another driver as "no such column".
+      const rows = await fresh.users.findMany({ orderBy: [{ id: "asc" }] });
+      expect(rows).toHaveLength(3);
+      for (const row of rows) {
+        expect(Object.keys(row).sort()).toEqual(["active", "age", "bio", "createdAt", "id", "name"]);
+      }
+      expect("__yatta_tsv" in explicit).toBe(false);
+      expect("__yatta_tsv" in next).toBe(false);
+      // A leaked column fed back into an insert must not fail: the row
+      // round-trips through insert as-is.
+      const copy = await fresh.users.insert({ ...rows[0]!, id: 100, name: "Copy" });
+      expect(copy.id).toBe(100);
+      expect(await fresh.users.count()).toBe(4);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
+
 describe("ORM round-trip (pglite) insertMany", () => {
   it("insertMany inserts rows through the ORM", async () => {
     const fresh: DB = await createDatabase({ driver: "pglite", schema, forceNew: true });

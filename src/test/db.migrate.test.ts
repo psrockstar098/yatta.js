@@ -85,7 +85,8 @@ function userRow(i: number): Record<string, unknown> {
 
 async function seedSource(db: Db): Promise<void> {
   // Mix of auto ids and explicit high ids (100, 101) — the copy must
-  // preserve both, and the explicit ones exercise the sequence warning.
+  // preserve both, and the explicit ones exercise the sequence follow
+  // (the next auto id after the copy must continue past MAX(id)).
   for (let i = 1; i <= 20; i++) await db.users.insert(userRow(i));
   await db.users.insert({ id: 100, ...userRow(21) });
   await db.users.insert({ id: 101, ...userRow(22) });
@@ -102,10 +103,8 @@ async function readAll(db: Db, table: string): Promise<Record<string, unknown>[]
 }
 
 async function assertFullCopy(source: Db, target: Db): Promise<void> {
-  // Project to schema columns and normalize null-vs-absent first: a
-  // SurrealDB target stores a null nullable field as NONE (the key comes
-  // back absent), and a PGlite target hands back its internal __yatta_tsv
-  // column — neither is a difference in the data.
+  // Normalize to schema columns and null-vs-absent first: the comparison
+  // is about the data, not about which driver spells a null which way.
   const normalize = (rows: Record<string, unknown>[], table: keyof typeof schema): unknown => {
     const keys = Object.keys(schema[table]);
     return rows.map((r) => {
@@ -154,11 +153,9 @@ async function migratePair(sourceDriver: Driver, targetDriver: Driver) {
 }
 
 describe("db.migrate", () => {
-  it("sqlite -> pglite copies everything and warns about the id sequence", async () => {
+  it("sqlite -> pglite copies everything with no sequence warning", async () => {
     const { report } = await migratePair("sqlite", "pglite");
-    const usersReport = report.tables.find((t) => t.table === "users")!;
-    expect(usersReport.warnings.some((w) => /sequence/i.test(w) && /users/.test(w))).toBe(true);
-    expect(report.warnings.length).toBeGreaterThan(0);
+    expect(report.warnings).toEqual([]);
   });
 
   it("sqlite -> turso copies everything with no sequence warning", async () => {
@@ -170,18 +167,40 @@ describe("db.migrate", () => {
     await migratePair("pglite", "sqlite");
   });
 
-  it("sqlite -> duckdb copies everything and warns about the id sequence", async () => {
+  it("sqlite -> duckdb copies everything with no sequence warning", async () => {
     const { report } = await migratePair("sqlite", "duckdb");
-    expect(report.tables.find((t) => t.table === "users")!.warnings.some((w) => /sequence/i.test(w))).toBe(true);
+    expect(report.warnings).toEqual([]);
   });
 
   it("sqlite -> surrealdb copies everything, nulls included", async () => {
     const { target, report } = await migratePair("sqlite", "surrealdb");
-    // The null-nick rows survived the SurrealDB null quirk (stripped to
-    // NONE on write, read back as the same logical null).
+    // The null-nick rows survived as real nulls: the key is present and
+    // reads back null, not stripped to NONE and not rejected on write.
     const nullNick = await target.users.findMany({ where: { nick: null } });
     expect(nullNick.length).toBeGreaterThan(0);
-    expect(report.tables.find((t) => t.table === "users")!.warnings.some((w) => /sequence/i.test(w))).toBe(true);
+    expect("nick" in nullNick[0]!).toBe(true);
+    expect(nullNick[0]!.nick).toBeNull();
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("after copying explicit ids 40-42, the next auto id is 43 on every affected driver", async () => {
+    // The sequence limit is gone: Table.insert with an explicit id
+    // advances the target's sequence, so a fresh row after the copy
+    // continues past MAX(id) instead of restarting at 1.
+    for (const targetDriver of ["pglite", "duckdb", "surrealdb"] as const) {
+      const dir = freshDir();
+      const source = await openDriver("sqlite", dir, "source");
+      for (const id of [40, 41, 42]) {
+        await source.users.insert({ id, ...userRow(id) });
+      }
+      const target = await openDriver(targetDriver, dir, "target");
+      const report = await migrateDatabase(source, target, schema);
+      expect(report.ok).toBe(true);
+      expect(report.warnings).toEqual([]);
+      const next = await target.users.insert(userRow(43));
+      expect(next.id).toBe(43);
+      expect(await target.users.count()).toBe(4);
+    }
   });
 
   it("refuses a non-empty target, and force wipes then copies", async () => {

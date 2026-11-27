@@ -58,11 +58,30 @@ below. Exit code is 0 on a verified copy, 1 on any failure.
   unicode, JSON columns, booleans, reals, enums and nullable columns
   all round-trip through the ORM. The full-text index comes along too:
   `Table.insert` maintains it per row, so search works on the target
-  immediately. Rows are projected to the schema's columns on read and
-  write — a driver may hand back internal columns (PGlite's generated
-  `__yatta_tsv` search column leaks into `findMany` results) that the
-  other side never has and that would fail an insert as "no such
-  column".
+  immediately. `findMany` returns only the schema's columns on every
+  driver — no driver-internal column (such as PGlite's generated
+  `__yatta_tsv` search column) leaks into a returned row — and explicit
+  nulls in nullable columns read back as null, so rows pass through the
+  copy untouched.
+
+## The id sequence follows the copy
+
+After copying rows with explicit ids 40–42, the next auto-generated id
+is 43 on every driver — PGlite, DuckDB and SurrealDB included, verified
+per driver in `src/test/db.migrate.test.ts`. `Table.insert` with an
+explicit id advances the target's id sequence past `MAX(id)` (Postgres
+and DuckDB `setval`, SurrealDB `DEFINE SEQUENCE OVERWRITE`), so new rows
+inserted without an id continue past the copied rows instead of
+colliding with them. SQLite and Turso always did this natively. No
+manual sequence step is needed after a migration.
+
+## SurrealDB nulls
+
+SurrealDB stores a nullable field's null as NONE (the field absent),
+and the ORM translates both ways: an explicit `null` for a nullable
+column is written as `none` and reads back as `null`, with the key
+present on the row. A null in a non-nullable column is corrupt source
+data and fails loudly on write instead of being silently dropped.
 
 ## The target must be empty
 
@@ -79,28 +98,6 @@ ORM cannot see, so a source holding vector collections is refused
 outright, before anything is copied. The migrator copies portable
 tables only. Move vectors separately with the vectors module, or
 migrate a database with no vector collections.
-
-## The id sequence does not follow the copy (PGlite, DuckDB, SurrealDB)
-
-Verified live: after copying rows with explicit ids 40–42, the next
-auto-generated id was 1 on PGlite, DuckDB and SurrealDB, while SQLite
-and Turso continued at 43. `Table.insert` with an explicit id bypasses
-the session's identity sync on those drivers, and the migrator has no
-portable way to advance a sequence — so the report warns loudly per
-affected table. New rows inserted without an id will take the low ids
-first and will collide with copied ids once the sequence reaches them.
-Before inserting new rows, advance the target's id sequence past
-`MAX(id)` with the driver's own tooling. SQLite and Turso need no
-warning: their sequences follow explicit inserts.
-
-## SurrealDB nulls
-
-SurrealDB rejects an explicit JSON `null` for a nullable column
-(`Expected none | string but found NULL`): its nullable fields want
-NONE, i.e. the field absent. Rows written to a SurrealDB target have
-null-valued nullable columns stripped; the field reads back as the same
-logical null. A null in a non-nullable column is corrupt source data
-and is left in place so the target fails loudly.
 
 ## What it does not do
 

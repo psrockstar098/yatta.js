@@ -142,6 +142,32 @@ describe("DuckDB ORM round-trip (public surface)", () => {
   }, 60_000);
 });
 
+describe("DuckDB ORM round-trip (public surface) explicit ids", () => {
+  it("an explicit-id insert advances the sequence; the next auto id continues past it", async () => {
+    const fresh: DB = await createDatabase({ driver: "duckdb", path: ":memory:", schema, forceNew: true });
+    try {
+      // Gap 1: Table.insert used to bypass the session's sequence sync,
+      // so the next auto id restarted at 1 after an explicit id.
+      const explicit = await fresh.users.insert({
+        id: 40,
+        name: "Explicit",
+        bio: "id set by hand",
+        age: 30,
+        active: true,
+      });
+      expect(explicit.id).toBe(40);
+      const next = await fresh.users.insert({ name: "Next", bio: "auto id follows", age: 31, active: true });
+      expect(next.id).toBe(41);
+      // An explicit id below the current max must not rewind the sequence.
+      await fresh.users.insert({ id: 5, name: "Backfill", bio: "low id, late arrival", age: 32, active: false });
+      const after = await fresh.users.insert({ name: "After", bio: "still past the max", age: 33, active: true });
+      expect(after.id).toBe(42);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
+
 describe("DuckDB ORM round-trip (public surface) insertMany", () => {
   it("insertMany inserts rows through the ORM", async () => {
     const fresh: DB = await createDatabase({ driver: "duckdb", path: ":memory:", schema, forceNew: true });

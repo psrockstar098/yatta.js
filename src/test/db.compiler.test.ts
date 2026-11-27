@@ -7,6 +7,13 @@
 // expected string to match new behaviour. (The one deliberate quirk
 // pinned here is select: ["*"] compiling to `"*"` — the old code quoted
 // it too, so the compiler reproduces it.)
+//
+// Deliberate exception, 2026-11-27 (ORM gap fixes): bare selects and
+// RETURNING clauses list the schema's columns explicitly instead of `*`.
+// `SELECT *` leaked PGlite's generated `__yatta_tsv` column into returned
+// rows, and `RETURNING *` did the same for inserted rows — so the pinned
+// strings below changed on purpose, and decodeRow now drops keys outside
+// the schema instead of decoding them through.
 
 import { describe, expect, test } from "bun:test";
 import { SqliteDialect } from "../types/db/adapters/sqlite_dialect";
@@ -161,9 +168,11 @@ describe("compileOrderBy", () => {
 });
 
 describe("compileSelect", () => {
-  test("bare select", () => {
+  test("bare select lists the schema columns, never *", () => {
     const r = compiler.compileSelect("users", usersCols);
-    expect(r.sql).toBe('SELECT * FROM "users";');
+    expect(r.sql).toBe(
+      'SELECT "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob" FROM "users";',
+    );
     expect(r.params).toEqual([]);
   });
 
@@ -174,13 +183,17 @@ describe("compileSelect", () => {
       take: 10,
       skip: 5,
     });
-    expect(r.sql).toBe('SELECT * FROM "users" WHERE "age" > ? ORDER BY "name" ASC LIMIT 10 OFFSET 5;');
+    expect(r.sql).toBe(
+      'SELECT "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob" FROM "users" WHERE "age" > ? ORDER BY "name" ASC LIMIT 10 OFFSET 5;',
+    );
     expect(r.params).toEqual([17]);
   });
 
   test("bare skip gets LIMIT -1", () => {
     const r = compiler.compileSelect("users", usersCols, { skip: 3 });
-    expect(r.sql).toBe('SELECT * FROM "users" LIMIT -1 OFFSET 3;');
+    expect(r.sql).toBe(
+      'SELECT "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob" FROM "users" LIMIT -1 OFFSET 3;',
+    );
   });
 
   test("explicit column list, including the quoted-star quirk", () => {
@@ -194,22 +207,30 @@ describe("compileSelect", () => {
 describe("compileInsert", () => {
   test("single row with RETURNING", () => {
     const r = compiler.compileInsert("users", usersCols, { name: "Bob", age: 30 });
-    expect(r.sql).toBe('INSERT INTO "users" ("name", "age") VALUES (?, ?) RETURNING *;');
+    expect(r.sql).toBe(
+      'INSERT INTO "users" ("name", "age") VALUES (?, ?) RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
+    );
     expect(r.params).toEqual(["Bob", 30]);
   });
 
   test("empty payload is DEFAULT VALUES", () => {
     const r = compiler.compileInsert("users", usersCols, {});
-    expect(r.sql).toBe('INSERT INTO "users" DEFAULT VALUES RETURNING *;');
+    expect(r.sql).toBe(
+      'INSERT INTO "users" DEFAULT VALUES RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
+    );
     expect(r.params).toEqual([]);
   });
 
   test("insertMany is one single-row statement per item", () => {
     const rs = compiler.compileInsertMany("users", usersCols, [{ name: "A" }, { name: "B" }]);
     expect(rs).toHaveLength(2);
-    expect(rs[0]!.sql).toBe('INSERT INTO "users" ("name") VALUES (?) RETURNING *;');
+    expect(rs[0]!.sql).toBe(
+      'INSERT INTO "users" ("name") VALUES (?) RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
+    );
     expect(rs[0]!.params).toEqual(["A"]);
-    expect(rs[1]!.sql).toBe('INSERT INTO "users" ("name") VALUES (?) RETURNING *;');
+    expect(rs[1]!.sql).toBe(
+      'INSERT INTO "users" ("name") VALUES (?) RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
+    );
     expect(rs[1]!.params).toEqual(["B"]);
   });
 });
@@ -223,7 +244,9 @@ describe("compileUpdate / compileDelete / compileCount / compileExists / compile
 
   test("updateById shape: WHERE on the pk plus RETURNING", () => {
     const r = compiler.compileUpdate("users", usersCols, { role: "member" }, { id: 1 }, { returning: true });
-    expect(r.sql).toBe('UPDATE "users" SET "role" = ? WHERE "id" = ? RETURNING *;');
+    expect(r.sql).toBe(
+      'UPDATE "users" SET "role" = ? WHERE "id" = ? RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
+    );
     expect(r.params).toEqual(["member", 1]);
   });
 
@@ -268,9 +291,12 @@ describe("serializeValue / decodeRow", () => {
     expect(compiler.serializeValue("users", "nope", undefined, { a: 1 })).toBe('{"a":1}');
   });
 
-  test("decodeRow reverses the dialect encoding", () => {
+  test("decodeRow reverses the dialect encoding and drops keys outside the schema", () => {
     const row = compiler.decodeRow(usersCols, { active: 1, meta: '{"a":1}', name: "Bob", extra: '{"x":1}' });
-    expect(row).toEqual({ active: true, meta: { a: 1 }, name: "Bob", extra: { x: 1 } });
+    expect(row).toEqual({ active: true, meta: { a: 1 }, name: "Bob" });
+    // `extra` is not a schema column: a driver-internal column riding
+    // along (PGlite's __yatta_tsv) must never reach the caller.
+    expect("extra" in row).toBe(false);
     expect(compiler.decodeRow(usersCols, { active: null }).active).toBeNull();
   });
 });
@@ -389,7 +415,7 @@ describe("placeholder numbering (Postgres-shaped stub dialect)", () => {
       { returning: true },
     );
     expect(r.sql).toBe(
-      'UPDATE "users" SET "role" = $1, "age" = $2 WHERE ("age" > $3 AND "active" = $4) RETURNING *;',
+      'UPDATE "users" SET "role" = $1, "age" = $2 WHERE ("age" > $3 AND "active" = $4) RETURNING "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob";',
     );
     expect(r.params).toEqual(["member", 31, 17, 1]);
   });
@@ -400,7 +426,7 @@ describe("placeholder numbering (Postgres-shaped stub dialect)", () => {
       orderBy: { age: "desc" },
     });
     expect(r.sql).toBe(
-      'SELECT * FROM "users" WHERE "age" IN ($1, $2) AND "name" ILIKE $3 ORDER BY "age" DESC NULLS LAST;',
+      'SELECT "id", "name", "email", "age", "role", "score", "active", "meta", "createdAt", "blob" FROM "users" WHERE "age" IN ($1, $2) AND "name" ILIKE $3 ORDER BY "age" DESC NULLS LAST;',
     );
     expect(r.params).toEqual([1, 2, "%bo%"]);
   });

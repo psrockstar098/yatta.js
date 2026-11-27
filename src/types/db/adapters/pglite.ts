@@ -285,7 +285,9 @@ function topologicalSortTables(schema: DatabaseSchema): string[] {
  * column, moves the identity sequence past the largest id in the table.
  * Postgres sequences do not follow explicit inserts on their own (SQLite's
  * AUTOINCREMENT does); without this, the next auto id collides with the
- * explicit one. Runs on the same session, so it is transactional.
+ * explicit one. Runs on the same session, so it is transactional. Kept
+ * as a module function (not a method) because the session method below
+ * is a thin delegate over it — the logic stays in one place.
  */
 async function syncIdentityIfExplicitPk(
   session: DatabaseSession<"async">,
@@ -413,8 +415,21 @@ export class PGliteSession implements DatabaseSession<"async"> {
   ): Promise<Record<string, unknown>> {
     const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), row);
     const inserted = (await this.run(sql, params, "get")) as Record<string, unknown> | null;
-    await syncIdentityIfExplicitPk(this, table, schema, row);
+    await this.syncIdentityAfterInsert(table, schema, row);
     return this.decodeRow(columnsOf(schema), inserted);
+  }
+
+  /**
+   * The session half of the identity sync (see DatabaseSession):
+   * `Table.insert` compiles its own SQL and never reaches `insert`, so
+   * it calls this after its own write; `insert` calls it itself.
+   */
+  async syncIdentityAfterInsert(
+    table: string,
+    schema: TableSchema,
+    row: Record<string, unknown>,
+  ): Promise<void> {
+    await syncIdentityIfExplicitPk(this, table, schema, row);
   }
 
   async insertMany(
@@ -508,7 +523,7 @@ export class PGliteSession implements DatabaseSession<"async"> {
       }
       const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), plan.createRow);
       const inserted = (await tx.run(sql, params, "get")) as Record<string, unknown> | null;
-      await syncIdentityIfExplicitPk(tx, table, schema, plan.createRow);
+      await tx.syncIdentityAfterInsert?.(table, schema, plan.createRow);
       return this.decodeRow(columnsOf(schema), inserted);
     });
   }

@@ -177,7 +177,9 @@ function topologicalSortTables(schema: DatabaseSchema): string[] {
  * the next auto id collides with the explicit one. Runs on the same
  * session, so it is transactional. setval(seq, MAX(id)) never rewinds:
  * the sequence is always at or past MAX(id) except right after an
- * explicit insert raised it.
+ * explicit insert raised it. Kept as a module function (not a method)
+ * because the session method below is a thin delegate over it — the
+ * logic stays in one place.
  */
 async function syncSequenceIfExplicitPk(
   session: DatabaseSession<"async">,
@@ -434,8 +436,21 @@ export class DuckDBSession implements DatabaseSession<"async"> {
   ): Promise<Record<string, unknown>> {
     const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), row);
     const inserted = (await this.run(sql, params, "get")) as Record<string, unknown> | null;
-    await syncSequenceIfExplicitPk(this, table, schema, row);
+    await this.syncIdentityAfterInsert(table, schema, row);
     return this.compiler.decodeRow(columnsOf(schema), inserted);
+  }
+
+  /**
+   * The session half of the identity sync (see DatabaseSession):
+   * `Table.insert` compiles its own SQL and never reaches `insert`, so
+   * it calls this after its own write; `insert` calls it itself.
+   */
+  async syncIdentityAfterInsert(
+    table: string,
+    schema: TableSchema,
+    row: Record<string, unknown>,
+  ): Promise<void> {
+    await syncSequenceIfExplicitPk(this, table, schema, row);
   }
 
   async insertMany(
@@ -552,7 +567,11 @@ export class DuckDBSession implements DatabaseSession<"async"> {
         return this.compiler.decodeRow(columnsOf(schema), await this.run(sql, params, "get"));
       }
       const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), plan.createRow);
-      return this.compiler.decodeRow(columnsOf(schema), await this.run(sql, params, "get"));
+      const created = (await this.run(sql, params, "get")) as Record<string, unknown> | null;
+      // The create path builds its own INSERT, like Table.insert — it
+      // never reaches insert(), so the sequence sync runs here too.
+      await this.syncIdentityAfterInsert(table, schema, plan.createRow);
+      return this.compiler.decodeRow(columnsOf(schema), created);
     });
   }
 

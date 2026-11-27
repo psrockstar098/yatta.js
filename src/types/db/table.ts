@@ -202,9 +202,30 @@ export class Table<
     return this.db.transaction(() => {
       return chainResult(this.db.mode, this.db.run(sql, params, "get"), (raw) => {
         const row = this.deserializeRow(raw as any);
-        return chainResult(this.db.mode, this.syncFtsInsert(row), () => row);
+        // The compiled-SQL insert above bypasses the session's insert —
+        // and with it the session's identity sync — so an explicit id
+        // would leave the driver's sequence behind. Drivers whose
+        // sequence does not follow explicit inserts (PGlite, DuckDB)
+        // advance it here, on the transaction session, before the FTS
+        // sync; drivers that need none (SQLite, Turso) leave the hook
+        // unimplemented and this is a no-op. SurrealDB needs none here:
+        // its path above goes through session.insert, which syncs itself.
+        return chainResult(this.db.mode, this.syncIdentityAfterInsert(payload), () => {
+          return chainResult(this.db.mode, this.syncFtsInsert(row), () => row);
+        });
       });
     });
+  }
+
+  /**
+   * Advances the id sequence past an explicit auto-increment id just
+   * inserted by the compiled-SQL path (see insert()). No schema, no
+   * hook on the session — nothing to sync, nothing to call.
+   */
+  private syncIdentityAfterInsert(payload: Record<string, any>): ModeResult<M, void> {
+    const sync = this.db.session.syncIdentityAfterInsert;
+    if (!sync || !this.schema) return modeValue(this.db.mode, undefined);
+    return sync.call(this.db.session, this.name, this.schema, payload);
   }
 
   /**

@@ -21,19 +21,15 @@
 // - Vectors are NOT copied. They live in side tables the portable ORM
 //   cannot see (`_yatta_vector_collections`), so a source that holds
 //   vector collections is refused outright — never silently left behind.
-// - The id sequence is not advanced on PGlite, DuckDB or SurrealDB.
-//   `Table.insert` with an explicit id bypasses the session's identity
-//   sync on those drivers (verified: next auto id restarts at 1 after
-//   copying ids 40–42, while SQLite and Turso continue at 43), so the
-//   report warns loudly per table and the doc explains the fix. The
-//   migrator itself has no portable way to advance a sequence.
-// - Rows are projected to the schema's columns on read and write: a
-//   driver may hand back internal columns (PGlite's generated
-//   `__yatta_tsv` search column leaks into `findMany` results) that the
-//   other side never has and that fail an insert as "no such column".
-//   (`Expected none | string but found NULL`), so rows written to a
-//   SurrealDB target have null-valued nullable columns stripped (the
-//   field is stored as NONE, which reads back as the same logical null).
+// - The id sequence follows the copy on every driver. `Table.insert`
+//   with an explicit id advances the session's identity sync (PGlite,
+//   DuckDB, SurrealDB), so after copying ids 40–42 the next
+//   auto-generated id is 43 — verified per driver in db.migrate.test.ts.
+//   SQLite and Turso always did this natively.
+// - Rows arrive as they were. `findMany` returns only schema columns
+//   (no driver-internal columns leak into rows), and explicit nulls in
+//   nullable columns round-trip as null on every driver, so the copy
+//   passes rows through untouched — no projection, no null-stripping.
 // - A sync target (SQLite) buffers one whole table in memory before its
 //   single transaction; an async target streams in batches inside the
 //   transaction. Same atomicity per table, different memory profile.
@@ -49,8 +45,6 @@ export const DEFAULT_MIGRATE_BATCH_SIZE = 500;
 export const MIGRATE_SAMPLE_ROWS = 10;
 /** The vectors module's registry table: its presence means the source holds vector collections. */
 const VECTOR_REGISTRY_TABLE = "_yatta_vector_collections";
-/** Drivers whose id sequence does not follow explicit inserts through `Table.insert`. */
-const SEQUENCE_STALL_DRIVERS: ReadonlySet<string> = new Set(["pglite", "duckdb", "surrealdb"]);
 
 export interface MigrationProgressEvent {
   /** `batch` fires per batch written; `table-done` fires after a table verifies. */
@@ -90,7 +84,7 @@ export interface MigrationReport {
   sourceDriver: string;
   targetDriver: string;
   tables: MigrationTableReport[];
-  /** Warnings across all tables (sequence stalls, skipped references). */
+  /** Warnings across all tables (force wipes, skipped references). */
   warnings: string[];
   ok: boolean;
 }
@@ -194,54 +188,23 @@ function rowsEqual(a: Record<string, unknown>, b: Record<string, unknown>): bool
 }
 
 /**
- * A row is the schema's columns. A driver may hand back internal columns
- * that are not in the schema — PGlite's `findMany` leaks its generated
- * `__yatta_tsv` search column into returned rows, for example — and
- * feeding one back into an insert fails on the target ("no such column").
- * Drop anything the schema does not declare, on read and on write alike.
- */
-function projectRow(row: Record<string, unknown>, tableSchema: TableSchema): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const colName of Object.keys(tableSchema)) {
-    if (colName in row) out[colName] = row[colName];
-  }
-  return out;
-}
-
-/**
- * SurrealDB rejects an explicit JSON null for a nullable column
- * (`Expected none | string but found NULL`): its nullable fields want
- * NONE, i.e. the field absent. Strip null-valued nullable columns on
- * SurrealDB targets only; every other driver stores the null as-is.
- * A null in a non-nullable column is corrupt source data — it is left in
- * place so the target fails loudly instead of being silently dropped.
- */
-function adaptRowForTarget(
-  row: Record<string, unknown>,
-  tableSchema: TableSchema,
-  targetDriver: string,
-): Record<string, unknown> {
-  const out = projectRow(row, tableSchema);
-  if (targetDriver !== "surrealdb") return out;
-  for (const [colName, builder] of Object.entries(tableSchema)) {
-    if (builder.def.notNull === false && out[colName] === null) delete out[colName];
-  }
-  return out;
-}
-
-/**
  * Copy one table's rows from `source` to `target`, inside a single
  * transaction on the target. Async targets stream batches inside the
  * transaction; sync targets (SQLite) cannot await source reads inside a
  * sync callback, so the whole table is buffered first and written in
  * one sync transaction. Either way a failed table rolls back whole.
+ *
+ * Rows pass through untouched: `findMany` returns only schema columns
+ * (the ORM strips driver-internal columns such as PGlite's generated
+ * `__yatta_tsv` before returning rows) and explicit nulls round-trip as
+ * null on every driver, so there is no projection and no null-stripping
+ * here — the copy used to need both, and the ORM fixes removed them.
  */
 async function copyTable(
   source: AnyDb,
   target: AnyDb,
   table: string,
   tableSchema: TableSchema,
-  targetDriver: string,
   batchSize: number,
   onProgress?: MigrationOptions["onProgress"],
 ): Promise<{ copied: number; batches: number }> {
@@ -251,7 +214,7 @@ async function copyTable(
   let batches = 0;
 
   const writeRow = async (tx: AnyDb, row: Record<string, unknown>): Promise<void> => {
-    await tx[table].insert(adaptRowForTarget(row, tableSchema, targetDriver));
+    await tx[table].insert(row);
   };
 
   if (dbMode(target) === "sync") {
@@ -260,7 +223,7 @@ async function copyTable(
       for (const row of rows) {
         // Sync path: no await inside a sync transaction — the row is
         // written by the call itself, and the loop is the batch.
-        void (tx[table].insert(adaptRowForTarget(row, tableSchema, targetDriver)) as unknown);
+        void (tx[table].insert(row) as unknown);
       }
     });
     copied = rows.length;
@@ -381,7 +344,7 @@ export async function migrateDatabase<S extends DatabaseSchema>(
   for (const table of order) {
     const tableSchema = schema[table]!;
     const sourceCount = (await src[table].count()) as number;
-    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, targetDriver, batchSize, options.onProgress);
+    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, batchSize, options.onProgress);
     const targetCount = (await tgt[table].count()) as number;
     if (targetCount !== sourceCount) {
       throw new YattaError(
@@ -399,9 +362,10 @@ export async function migrateDatabase<S extends DatabaseSchema>(
         tgt[table].findMany({ orderBy: [{ [pk]: "asc" }], take: sampleSize }) as Promise<Record<string, unknown>[]>,
       ]);
       for (let i = 0; i < sampleSize; i++) {
-        // Project to schema columns first: a driver may hand back internal
-        // columns (PGlite's __yatta_tsv) that the other side never has.
-        if (!rowsEqual(projectRow(srcRows[i]!, tableSchema), projectRow(tgtRows[i]!, tableSchema))) {
+        // Rows are compared as returned: findMany yields only schema
+        // columns on every driver, and rowsEqual treats NULL and absent
+        // as the same value, so no projection is needed here.
+        if (!rowsEqual(srcRows[i]!, tgtRows[i]!)) {
           throw new YattaError(
             `migrateDatabase: table "${table}" failed verification — row ${i} differs after copying.\n` +
               `source: ${JSON.stringify(canonicalRowValue(srcRows[i])).slice(0, 500)}\n` +
@@ -410,19 +374,9 @@ export async function migrateDatabase<S extends DatabaseSchema>(
         }
       }
     }
-    // The id sequence does not follow explicit inserts through Table.insert
-    // on these drivers (verified live), so warn loudly: new rows will take
-    // low ids first and collide with copied ids once the sequence reaches
-    // them. SQLite and Turso continue past the copied max and need no warning.
-    const hasAutoPk = Object.values(tableSchema).some((b) => b.def.autoIncrement);
-    if (hasAutoPk && copied > 0 && SEQUENCE_STALL_DRIVERS.has(targetDriver)) {
-      tableWarnings.push(
-        `Table "${table}": target "${targetDriver}" does not advance its id sequence past copied explicit ids — ` +
-          `the next auto-generated id restarts low and will collide with copied ids once it reaches them. ` +
-          `Advance the sequence past MAX(id) with the driver's own tooling before inserting new rows (see docs/db-migration.md).`,
-      );
-    }
-    warnings.push(...tableWarnings);
+    // The id sequence follows the copy on every driver now (Table.insert
+    // advances it past copied explicit ids), so there is no sequence
+    // warning: the next auto-generated id continues past MAX(id).
     const report: MigrationTableReport = {
       table,
       sourceCount,
@@ -430,7 +384,7 @@ export async function migrateDatabase<S extends DatabaseSchema>(
       targetCount,
       verified: true,
       batches,
-      warnings: tableWarnings,
+      warnings: [],
     };
     tableReports.push(report);
     options.onProgress?.({ phase: "table-done", table, copied, sourceCount });
