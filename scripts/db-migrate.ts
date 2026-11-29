@@ -20,10 +20,12 @@
  *
  * Safety (see docs/db-migration.md for the full story):
  *   - The target must be empty. Without --force the tool refuses a
- *     non-empty target; with --force it wipes each target table inside
- *     that table's own copy transaction (so a failed table rolls its
- *     wipe back). A source or target holding vector collections is
- *     refused outright — vectors live in side tables the portable ORM cannot see.
+ *     non-empty target; with --force it wipes the target tables first
+ *     in a separate pre-flight pass, children-first (one transaction
+ *     on native drivers, outside any transaction on emulated ones),
+ *     and a failed run restores the wiped rows from an undo buffer.
+ *     A source or target holding vector collections is refused
+ *     outright — vectors live in side tables the portable ORM cannot see.
  *   - The source is never written to. (Opening it with the schema may
  *     sync missing tables/indexes, the same as opening it in the app.)
  *   - The run is verified per table (target count equals source count,
@@ -179,7 +181,11 @@ async function main(): Promise<number> {
     const toSide = parseSide(to);
     const fromLoc = canonicalLocation(fromSide.driver, fromSide.location);
     const toLoc = canonicalLocation(toSide.driver, toSide.location);
-    if (fromLoc !== null && fromLoc === toLoc && fromSide.driver === toSide.driver) {
+    // No driver comparison here: sqlite and turso resolve the same file
+    // to the same path (both are libSQL/SQLite files), so a cross-driver
+    // pair on one file is the same store and is refused before opening
+    // anything, exactly like a same-driver pair.
+    if (fromLoc !== null && fromLoc === toLoc) {
       throw new Error(
         `source and target are the same ${fromSide.driver} database at "${fromLoc}" (same location) — refusing to copy a database onto itself.`,
       );
