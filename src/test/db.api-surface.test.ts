@@ -80,6 +80,7 @@ import {
   migrationOrder,
   canonicalRowValue,
   DEFAULT_MIGRATE_BATCH_SIZE,
+  MAX_MIGRATE_UNDO_ROWS,
   MIGRATE_SAMPLE_ROWS,
   type MigrationOptions,
   type MigrationProgressEvent,
@@ -112,6 +113,7 @@ describe("db API surface (refactor guard)", () => {
     expect(typeof migrationOrder).toBe("function");
     expect(typeof canonicalRowValue).toBe("function");
     expect(typeof DEFAULT_MIGRATE_BATCH_SIZE).toBe("number");
+    expect(typeof MAX_MIGRATE_UNDO_ROWS).toBe("number");
     expect(typeof MIGRATE_SAMPLE_ROWS).toBe("number");
   });
 

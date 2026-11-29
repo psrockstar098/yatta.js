@@ -122,15 +122,37 @@ Pass `force: true` (CLI `--force`) to wipe the target tables first —
 with the wipe logged per table in the report. Force never merges: the target
 ends up an exact copy of the source.
 
-The wipe for a table happens inside that table's own copy transaction,
-immediately before its rows are written — never up front. So a failed
-force run rolls the failed table's wipe back with it, and pre-existing
-target rows in tables not yet copied survive. One residual caveat:
-wiping a parent table can cascade-delete pre-existing rows in a child
-table that has not been copied yet, on drivers whose DDL carries
-`ON DELETE CASCADE` — a failed run can still lose those child rows.
-(A wipe of the whole target in one transaction would avoid that, but
-it would change the per-table atomicity the tool promises.)
+The wipe runs as a separate pre-flight pass, children-first (tables are
+wiped in reverse dependency order), before any copying starts — never
+inside a table's copy transaction. Children first means no foreign key
+can fire while wiping: a RESTRICT parent deletes cleanly once its
+children are gone, and a CASCADE child is already empty when its parent
+is wiped, so no cascade fires. On native drivers the whole pass runs in
+a single transaction (an all-or-nothing wipe); on drivers whose delete
+cannot run inside a transaction (DuckDB, whose referential actions are
+emulated in `session.delete()`) each table is deleted outside any
+transaction, exactly as a direct session delete runs.
+
+A partial run (`tables: [...]`) refuses rather than destroying data it
+was not asked to copy: if a selected parent table has CASCADE or SET
+NULL children outside the run, force is refused outright — wiping the
+parent would delete or null out rows that are never copied. Copy the
+child in the same run, or migrate without force. (A RESTRICT child
+outside the run needs no refusal: it blocks the wipe loudly instead of
+losing data.)
+
+A failed force run restores the target's pre-existing rows from an undo
+buffer: before wiping, the migrator reads the target's rows (at most
+10,000 in total — a force run holding more is refused rather than
+wiping unrestorably) and, if any later step fails, clears the current
+rows children-first and re-inserts the buffered rows parents-first with
+explicit ids. The target ends up as it was before the run. Honest
+limits: restore is itself non-atomic — one transaction per table, so a
+failure mid-restore leaves a partial restore, reported loudly in the
+thrown error; the id sequence is restored only approximately (the
+MAX-based sync leaves no collisions, but gaps are possible); and the
+closure check covers schema tables only — a table outside the schema
+that cascade-references a wiped table is not visible to the migrator.
 
 An empty `tables` list is refused, not a silent success: `tables: []`
 (and CLI `--tables ""`) throws instead of reporting `ok: true` for a
@@ -157,14 +179,16 @@ migrate a database with no vector collections.
   the target with the schema creates them).
 - It does not copy a database onto itself: passing the same database
   as source and target is refused — and so is passing two handles on
-  the same persistent location (same driver, same file / dataDir /
-  URL, however it is spelled: relative vs absolute, `file:./x` vs
-  `file:x`). Registry keys normalize spellings to the same location,
-  `migrateDatabase` compares driver + the adapter's resolved path, and
-  the CLI refuses a same-location pair before opening anything. Two
+  the same persistent location (same file / dataDir / URL, however it
+  is spelled: relative vs absolute, `file:./x` vs `file:x`), whatever
+  the drivers are. sqlite and turso resolve the same file to the same
+  path (both are libSQL/SQLite files), so a sqlite→turso pair on one
+  file is the same store and is refused too — different drivers are
+  not different stores. Registry keys normalize spellings to the same
+  location, `migrateDatabase` compares the adapters' resolved paths,
+  and the CLI refuses a same-location pair before opening anything. Two
   in-memory databases (`:memory:` / `mem://`) are distinct per
-  connection and are never refused as the same location; a same path
-  under different drivers is a different store and stays allowed.
+  connection and are never refused as the same location.
 - An empty `tables` list (`tables: []`, CLI `--tables ""`) is refused
   instead of reporting a silent no-op success.
 - ScyllaDB has no adapter and is outside the portable API, so it

@@ -95,6 +95,7 @@ options/report types, and the batch/sample-size constants (9 names,
 | migrationOrder | function | src/types/db/migrate.ts |
 | canonicalRowValue | function | src/types/db/migrate.ts |
 | DEFAULT_MIGRATE_BATCH_SIZE | const | src/types/db/migrate.ts |
+| MAX_MIGRATE_UNDO_ROWS | const | src/types/db/migrate.ts |
 | MIGRATE_SAMPLE_ROWS | const | src/types/db/migrate.ts |
 | MigrationOptions | interface | src/types/db/migrate.ts |
 | MigrationProgressEvent | interface | src/types/db/migrate.ts |

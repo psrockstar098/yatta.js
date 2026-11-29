@@ -167,6 +167,7 @@ export {
 } from "./db/adapter";
 export {
   DEFAULT_MIGRATE_BATCH_SIZE,
+  MAX_MIGRATE_UNDO_ROWS,
   MIGRATE_SAMPLE_ROWS,
   canonicalRowValue,
   migrateDatabase,
