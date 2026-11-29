@@ -199,3 +199,99 @@ describe("SurrealDB ORM round-trip: pk update is refused", () => {
     }
   }, 60000);
 });
+
+// ── 1.0.7 DB fix round (F4) ──────────────────────────────────────────────
+describe("SurrealDB ORM round-trip: syncSchema adds columns to a populated table (V5#3)", () => {
+  it("a new non-nullable column with a default does not throw, and old rows read the default", async () => {
+    const db = await createDatabase({ driver: "surrealdb", url: "mem://", schema, forceNew: true });
+    try {
+      await db.users.insert({ name: "Ada", bio: "writes code", age: 36, active: true });
+      await db.users.insert({ name: "Bob", bio: "builds laptops", age: 41, active: false });
+
+      // Evolve the schema behind the ORM's back, the way a reopened
+      // database with a newer schema does: the adapter is the same one
+      // the ORM writes through (reached via the proxy).
+      const evolved = {
+        users: {
+          ...schema.users,
+          level: col.text().default("basic"),
+          tag: col.text().nullable().default("none"),
+        },
+        posts: schema.posts,
+      };
+      const adapter = (db as any).adapter;
+      await adapter.syncSchema(evolved as any);
+
+      // Old rows read the default (SQLite parity: SQLite backfills a
+      // new column with its default on ALTER TABLE ADD COLUMN).
+      const oldRows = await adapter.find("users", evolved.users as any, {
+        orderBy: [{ id: "asc" }] as any,
+      });
+      expect(oldRows.map((r: any) => r.level)).toEqual(["basic", "basic"]);
+      expect(oldRows.map((r: any) => r.tag)).toEqual(["none", "none"]);
+
+      // A fresh row gets the default too, through the ORM path.
+      await db.users.insert({ name: "Cid", bio: "writes tests", age: 20, active: true });
+      const fresh = await adapter.find("users", evolved.users as any, {
+        where: { name: "Cid" } as any,
+      });
+      expect(fresh[0]!.level).toBe("basic");
+      expect(fresh[0]!.tag).toBe("none");
+
+      // Re-running the same evolved schema is a no-op.
+      await adapter.syncSchema(evolved as any);
+      expect(await db.users.count()).toBe(3);
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+});
+
+describe("SurrealDB ORM round-trip: take -1 / limit -1 is unlimited (V5#6)", () => {
+  it("findMany({take:-1}) and search({limit:-1}) return all matches, like the other drivers", async () => {
+    const db = await createDatabase({ driver: "surrealdb", url: "mem://", schema, forceNew: true });
+    try {
+      await db.users.insert({ name: "Ada", bio: "writes code", age: 36, active: true });
+      await db.users.insert({ name: "Bob", bio: "builds laptop computers", age: 41, active: false });
+      await db.users.insert({ name: "Cid", bio: "writes tests", age: 20, active: true });
+
+      expect((await db.users.findMany({ take: -1 })).length).toBe(3);
+      expect((await db.users.findMany({ skip: 1, take: -1 })).length).toBe(2);
+      expect((await db.users.findMany({ skip: 1, take: -1 })).map((r) => r.name)).toEqual([
+        "Bob",
+        "Cid",
+      ]);
+
+      const hits = await db.users.search("writes", { limit: -1 });
+      expect(hits.map((h) => h.row.name).sort()).toEqual(["Ada", "Cid"]);
+
+      // Other negatives are still refused (by Table.rowCount, which
+      // throws synchronously, before the session ever sees them).
+      expect(() => db.users.findMany({ take: -2 })).toThrow(/must be an integer of 0 or more/);
+      expect(() => db.users.search("writes", { limit: -2 })).toThrow(/must be an integer of 0 or more/);
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+
+  it("search where still filters before limit (no #6 two-phase bug here)", async () => {
+    const db = await createDatabase({ driver: "surrealdb", url: "mem://", schema, forceNew: true });
+    try {
+      for (const [i, active] of [false, false, true, true, true].entries()) {
+        await db.users.insert({
+          name: `User ${i}`,
+          bio: `laptop ${["one", "two", "three", "four", "five"][i]}`,
+          age: 20 + i,
+          active,
+        });
+      }
+      // If where were applied after limit, the first 2 hits (both
+      // inactive) would be filtered out and this would return 0.
+      const hits = await db.users.search("laptop", { where: { active: true }, limit: 2 });
+      expect(hits.length).toBe(2);
+      expect(hits.every((h) => h.row.active)).toBe(true);
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+});

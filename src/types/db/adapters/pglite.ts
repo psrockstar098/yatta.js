@@ -25,6 +25,10 @@
 //   a Date. No custom parsers are needed.
 // - Errors carry `code` = Postgres SQLSTATE; `e.name` prints "error".
 //   Error mapping reads `code`, never `name`.
+// - Table names are case-sensitive (quoted identifiers everywhere):
+//   `pg_get_serial_sequence` parses its first argument as a regclass,
+//   so it needs the already-quoted form (`'"BlogPost"'`) — a bare
+//   'BlogPost' folds to lowercase and fails with 42P01.
 // - PGlite is single-connection: pool.min > 1 is refused at construction,
 //   pool.max is clamped to 1, and every statement is serialized through
 //   PGliteConnectionGate (see ./pglite_gate).
@@ -302,9 +306,15 @@ async function syncIdentityIfExplicitPk(
   for (const [colName, builder] of Object.entries(schema)) {
     if (!builder.def.autoIncrement) continue;
     if (row[colName] === undefined) continue;
+    // The table name is a bound parameter, so it must arrive already
+    // quoted: pg_get_serial_sequence parses $1 as a regclass, and a
+    // bare 'BlogPost' folds to lowercase 'blogpost' (42P01), while the
+    // MAX(...) subquery in the same statement uses the quoted
+    // identifier and sees the real table. quoteIdent doubles any
+    // embedded quote, so '"BlogPost"' is the correct regclass spelling.
     await session.executeRaw(
       `SELECT setval(pg_get_serial_sequence($1, $2), GREATEST(COALESCE((SELECT MAX(${q(colName)}) FROM ${q(table)}), 1), 1));`,
-      [table, colName],
+      [q(table), colName],
     );
   }
 }
@@ -417,6 +427,14 @@ export class PGliteSession implements DatabaseSession<"async"> {
     row: Record<string, unknown>,
     internal?: { skipIdentitySync?: boolean },
   ): Promise<Record<string, unknown>> {
+    // The write and the identity sync are one transaction: the sync
+    // runs after the row is written, so a sync failure used to leave
+    // a phantom row behind (the insert threw, the row stayed). Inside
+    // a transaction already, run directly — the outer transaction owns
+    // the atomicity.
+    if (!this.inTransaction) {
+      return this.transaction((tx) => tx.insert(table, schema, row, internal));
+    }
     const { sql, params } = this.compiler.compileInsert(table, columnsOf(schema), row);
     const inserted = (await this.run(sql, params, "get")) as Record<string, unknown> | null;
     // The internal skip flag (insertMany only) defers the identity sync
@@ -628,11 +646,15 @@ export class PGliteSession implements DatabaseSession<"async"> {
       .map(([colName]) => colName);
   }
 
-  /** Shared tail of both search paths: map pk+rank hits back to rows, in hit order, honouring query.where. */
+  /**
+   * Shared tail of both search paths: map pk+rank hits back to rows, in
+   * hit order. The hit query already applied `query.where` (before
+   * LIMIT/OFFSET — filtering here would page the wrong rows), so this
+   * only needs the PK lookup, no re-filtering.
+   */
   private async mapSearchHits(
     table: string,
     schema: TableSchema,
-    query: CompiledSearchQuery,
     pkCol: string,
     hits: Array<{ pk: unknown; rank: number }>,
   ): Promise<Array<{ row: Record<string, unknown>; rank: number }>> {
@@ -647,11 +669,7 @@ export class PGliteSession implements DatabaseSession<"async"> {
     };
     const pks = hits.map((h) => coercePk(h.pk));
     const pkFilter = { [pkCol]: { in: pks } } as WhereClause<any>;
-    const where =
-      query.where && Object.keys(query.where).length > 0
-        ? ({ AND: [query.where, pkFilter] } as WhereClause<any>)
-        : pkFilter;
-    const rows = await this.find(table, schema, { where });
+    const rows = await this.find(table, schema, { where: pkFilter });
     const byPk = new Map(rows.map((r) => [String((r as Record<string, unknown>)[pkCol]), r]));
     const out: Array<{ row: Record<string, unknown>; rank: number }> = [];
     for (const h of hits) {
@@ -678,17 +696,30 @@ export class PGliteSession implements DatabaseSession<"async"> {
     const vectorExpr = restricted
       ? searchVectorExpression(restricted)
       : `"${PGLITE_SEARCH_VECTOR_COLUMN}"`;
+    // `query.where` is compiled into the hit query (before LIMIT/OFFSET)
+    // with the shared where-compiler — the tsquery holds $1, so the
+    // where params start at $2. Filtering after the limit instead
+    // returned too few rows and misaligned pages.
+    const whereCompiled =
+      query.where && Object.keys(query.where).length > 0
+        ? pgCompiler.compileWhere(table, columnsOf(schema), query.where, 2)
+        : null;
     const limitOffset = postgresDialect.compileLimitOffset(query.limit, query.offset);
     const sql = [
       `SELECT ${q(pkCol)} AS pk, -ts_rank(${vectorExpr}, to_tsquery('simple', $1)) AS rank FROM ${q(table)}`,
-      `WHERE ${vectorExpr} @@ to_tsquery('simple', $1) ORDER BY rank ASC`,
+      `WHERE ${vectorExpr} @@ to_tsquery('simple', $1)` +
+        (whereCompiled ? ` AND (${whereCompiled.clause})` : "") +
+        ` ORDER BY rank ASC, ${q(pkCol)} ASC`,
       limitOffset,
     ]
       .filter(Boolean)
       .join(" ")
       .concat(";");
-    const hits = (await this.run(sql, [tsquery], "all")) as Array<{ pk: unknown; rank: number }>;
-    return this.mapSearchHits(table, schema, query, pkCol, hits);
+    const hits = (await this.run(sql, [tsquery, ...(whereCompiled?.params ?? [])], "all")) as Array<{
+      pk: unknown;
+      rank: number;
+    }>;
+    return this.mapSearchHits(table, schema, pkCol, hits);
   }
 
   private async searchIlike(
@@ -713,18 +744,27 @@ export class PGliteSession implements DatabaseSession<"async"> {
         rankTerms.push(`(CASE WHEN ${q(c)} ILIKE $${i + 1} ESCAPE '\\' THEN 1 ELSE 0 END)`);
       }
     }
+    // As in searchTsvector: `query.where` is compiled into the hit
+    // query before LIMIT/OFFSET, with the token params holding
+    // $1..$n, so the where params start at $n+1.
+    const whereCompiled =
+      query.where && Object.keys(query.where).length > 0
+        ? pgCompiler.compileWhere(table, columnsOf(schema), query.where, tokens.length + 1)
+        : null;
     const limitOffset = postgresDialect.compileLimitOffset(query.limit, query.offset);
     const sql = [
       `SELECT ${q(pkCol)} AS pk, -(${rankTerms.join(" + ")}) AS rank FROM ${q(table)}`,
-      `WHERE ${whereParts.join(" AND ")} ORDER BY rank ASC, ${q(pkCol)} ASC`,
+      `WHERE ${whereParts.join(" AND ")}` +
+        (whereCompiled ? ` AND (${whereCompiled.clause})` : "") +
+        ` ORDER BY rank ASC, ${q(pkCol)} ASC`,
       limitOffset,
     ]
       .filter(Boolean)
       .join(" ")
       .concat(";");
-    const params = tokens.map((t) => `%${escapeLike(t)}%`);
+    const params = [...tokens.map((t) => `%${escapeLike(t)}%`), ...(whereCompiled?.params ?? [])];
     const hits = (await this.run(sql, params, "all")) as Array<{ pk: unknown; rank: number }>;
-    return this.mapSearchHits(table, schema, query, pkCol, hits);
+    return this.mapSearchHits(table, schema, pkCol, hits);
   }
 
   /**

@@ -39,7 +39,12 @@
 // A pk column named anything other than `id` (e.g. `userId`) is still the
 // record id: no separate field is defined for it, and the adapter maps
 // between the column name and SurrealDB's `id` in every statement it
-// builds (WHERE, ORDER BY, SELECT list, decode).
+// builds (WHERE, ORDER BY, SELECT list, decode). syncSchema records each
+// table's pk (name + type) in the `_yatta_pk_meta` table, so listColumns
+// reports it after a reopen without syncSchema — INFO FOR TABLE never
+// defines a non-"id" pk column. A pk UPDATE is refused (the record id
+// is immutable): a deliberate portability gap against the SQL drivers,
+// documented in docs/adapters.md — delete + recreate is not attempted.
 //
 // ── Type mapping ──────────────────────────────────────────────────────────
 // INTEGER -> int, TEXT -> string, REAL -> float, BLOB -> bytes, boolean ->
@@ -198,6 +203,13 @@ export interface SurrealDBAdapterOptions {
 const FTS_ANALYZER = "_yatta_fts";
 /** Prefix for the per-table auto-increment sequences. */
 const SEQ_PREFIX = "_yatta_seq_";
+/**
+ * Durable pk record table (see syncSchema/listColumns): one record per
+ * table, `{ table_name, pk_column, pk_type }`, written at syncSchema
+ * time so listColumns can report the pk after a reopen without
+ * syncSchema. Hidden from listTables(), like _yatta_migrations.
+ */
+const PK_META_TABLE = "_yatta_pk_meta";
 
 /** Full-text index name for one searchable column (one field per index). */
 function ftsIndexName(table: string, column: string): string {
@@ -395,7 +407,10 @@ class SurrealDialect implements SqlDialect {
   }
 
   compileLimitOffset(take: number | undefined, skip: number | undefined): string {
-    const limitSql = take !== undefined ? `LIMIT ${take}` : "";
+    // take -1 is the documented unlimited idiom on every other driver
+    // (SQLite's own "no upper bound"): omit LIMIT, exactly like an
+    // absent take. Any other negative is refused upstream.
+    const limitSql = take !== undefined && take !== -1 ? `LIMIT ${take}` : "";
     const startSql = skip !== undefined ? `START ${skip}` : "";
     return [limitSql, startSql].filter(Boolean).join(" ");
   }
@@ -557,6 +572,12 @@ function translateLike(pattern: string): LikeTranslation {
         `Use contains / startsWith / endsWith, or an exact match.`,
     );
   }
+  // A pattern of only % wildcards ("%"/"%%") matches every non-null
+  // row, like SQLite: it reduces to contains "". (An empty pattern
+  // has one segment, not several, so it still means exact "" below.)
+  if (segments.length > 1 && segments.every((s) => s === "")) {
+    return { kind: "contains", text: "" };
+  }
   // segments.length - 1 is the number of unescaped % wildcards.
   if (segments.length === 1) return { kind: "exact", text: segments[0]! };
   if (segments.length === 2 && segments[0] === "" && segments[1] !== "") {
@@ -572,6 +593,42 @@ function translateLike(pattern: string): LikeTranslation {
     `LIKE pattern "${pattern}" has interior "%" wildcards, which have no equivalent in SurrealQL. ` +
       `Use contains / startsWith / endsWith, or an exact match.`,
   );
+}
+
+/**
+ * The FALLBACK expression for a MIGRATE EXISTING ROWS clause adding a
+ * required field: the column's constant default when it has one, else
+ * a type-appropriate zero (the engine's own documented pattern for a
+ * new required field — e.g. FALLBACK '' for a title). A FALLBACK must
+ * be a constant, so a CURRENT_TIMESTAMP default cannot be used here
+ * (syncSchema takes the define-optional → backfill → narrow path for
+ * it instead). An enum without a default falls back to its first
+ * value, the only value the ASSERT accepts; a JSON column falls back
+ * to '{}', the empty JSON text.
+ */
+function migrateFallbackSql(def: ColumnDefinition, baseType: string): string {
+  if (
+    def.defaultValue !== undefined &&
+    def.defaultValue !== null &&
+    def.defaultValue !== "CURRENT_TIMESTAMP"
+  ) {
+    return surrealDialect.compileColumnDefault(def);
+  }
+  if (def.checkValues?.length) return surqlStringLiteral(def.checkValues[0]!);
+  if (def.isJson) return surqlStringLiteral("{}");
+  switch (baseType) {
+    case "int":
+    case "float":
+      return "0";
+    case "bool":
+      return "false";
+    case "datetime":
+      return "d'1970-01-01T00:00:00Z'";
+    case "bytes":
+      return "b''";
+    default:
+      return "''";
+  }
 }
 
 // ── SurrealDBSession ─────────────────────────────────────────────────────────
@@ -944,10 +1001,10 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     return out;
   }
 
-  /** Validates take/skip the way Table.rowCount does (negative counts are refused, not reinterpreted). */
+  /** Validates take/skip the way Table.rowCount does: take -1 is the documented unlimited idiom (SQLite's own "no upper bound"), not an error — every other negative is refused. */
   protected validateTakeSkip(take: number | undefined, skip: number | undefined): void {
-    if (take !== undefined && (!Number.isInteger(take) || take < 0)) {
-      throw new YattaError(`take must be a non-negative integer, got ${take}`);
+    if (take !== undefined && (!Number.isInteger(take) || take < -1)) {
+      throw new YattaError(`take must be a non-negative integer, or -1 for no limit, got ${take}`);
     }
     if (skip !== undefined && (!Number.isInteger(skip) || skip < 0)) {
       throw new YattaError(`skip must be a non-negative integer, got ${skip}`);
@@ -1213,6 +1270,15 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     return typeof count === "number" ? count : 0;
   }
 
+  /**
+   * Updates rows matching `where`. A patch that moves the primary key
+   * is refused loudly: a SurrealDB record id is immutable, so there is
+   * no in-place pk change — delete the record and create a new one
+   * instead. That is a deliberate portability gap against the SQL
+   * drivers (which allow pk updates): delete+recreate is NOT attempted
+   * here, because it would silently disturb foreign-key/FTS/sequence
+   * state. See docs/adapters.md (SurrealDB limits).
+   */
   async update(
     table: string,
     schema: TableSchema,
@@ -1360,11 +1426,13 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
 
     // One group: SQL orders by its score and pages. Several groups: the
     // total score is a JS sum, so all matches are fetched, sorted, sliced.
+    // limit -1 is unlimited (see validateTakeSkip): no LIMIT clause, and
+    // the multi-group slice below treats it as no limit.
     const singleGroup = predicates.length === 1;
     this.validateTakeSkip(query.limit, query.offset);
     const orderSql = singleGroup ? "ORDER BY __yatta_rank0 DESC" : "";
     const limitSql =
-      singleGroup && query.limit !== undefined ? `LIMIT ${query.limit}` : "";
+      singleGroup && query.limit !== undefined && query.limit !== -1 ? `LIMIT ${query.limit}` : "";
     const startSql =
       singleGroup && query.offset !== undefined ? `START ${query.offset}` : "";
     const rows = await this.runQuery(
@@ -1392,7 +1460,8 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     scored.sort((a, b) => a.rank - b.rank);
     if (singleGroup) return scored;
     const offset = query.offset ?? 0;
-    return query.limit === undefined ? scored.slice(offset) : scored.slice(offset, offset + query.limit);
+    const limit = query.limit === -1 ? undefined : query.limit;
+    return limit === undefined ? scored.slice(offset) : scored.slice(offset, offset + limit);
   }
 
   /**
@@ -1701,10 +1770,41 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
    * indexes for searchable columns. Idempotent: re-running it is a
    * no-op. References are not enforced (no foreign keys) and enum
    * values are enforced with ASSERT, not CHECK.
+   *
+   * Adding a column to a populated table: a new required column is
+   * defined with `MIGRATE EXISTING ROWS ... FALLBACK <default-or-zero>`
+   * (a SCHEMAFULL table with rows refuses it otherwise — and the
+   * clause is harmless on an empty table), and a new nullable column
+   * with a default is backfilled onto old rows with one UPDATE, so
+   * old rows read the default the way SQLite's ALTER TABLE does. A
+   * new required datetime column whose default is CURRENT_TIMESTAMP
+   * cannot use a FALLBACK (it must be a constant): it is defined
+   * optional first, backfilled with time::now(), then narrowed. The
+   * pk of every table is recorded durably in _yatta_pk_meta, so
+   * listColumns can report it after a reopen without syncSchema.
    */
   async syncSchema(schema: DatabaseSchema): Promise<void> {
     await this.ensureReady();
     await this.ensureMigrationTable();
+    // The durable pk record table (see PK_META_TABLE): created once,
+    // upserted per table below. Without it, listColumns on a reopened
+    // database could not name a pk — holder.schemas starts empty per
+    // adapter instance and INFO FOR TABLE never defines a non-"id" pk
+    // column (it IS the record id).
+    await this.runQuery(`DEFINE TABLE IF NOT EXISTS ${qIdent(PK_META_TABLE)} SCHEMAFULL TYPE NORMAL;`);
+    await this.runQuery(
+      `DEFINE FIELD IF NOT EXISTS table_name ON TABLE ${qIdent(PK_META_TABLE)} TYPE string;`,
+    );
+    await this.runQuery(
+      `DEFINE FIELD IF NOT EXISTS pk_column ON TABLE ${qIdent(PK_META_TABLE)} TYPE option<string>;`,
+    );
+    await this.runQuery(
+      `DEFINE FIELD IF NOT EXISTS pk_type ON TABLE ${qIdent(PK_META_TABLE)} TYPE option<string>;`,
+    );
+    await this.runQuery(
+      `DEFINE INDEX IF NOT EXISTS ${qIdent(`uniq_${PK_META_TABLE}_table`)} ` +
+        `ON TABLE ${qIdent(PK_META_TABLE)} FIELDS ${qIdent("table_name")} UNIQUE;`,
+    );
     for (const [tableName, tableDef] of Object.entries(schema)) {
       qIdent(tableName);
       const pkCol = pkColumnName(tableDef);
@@ -1729,6 +1829,11 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
         await this.ensureSequence(tableName);
       }
 
+      // Which fields already exist: only a NEW field needs a migration
+      // clause or a backfill — an existing field's explicit nulls are
+      // data, not absence, and must never be overwritten by a sync.
+      const preFields = (await this.tableInfo(tableName)).fields;
+
       for (const [colName, colBuilder] of Object.entries(tableDef)) {
         const def = colBuilder.def;
         // A pk column named anything other than `id` IS the record id:
@@ -1740,17 +1845,70 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
         const baseType = surrealDialect.mapColumnType(def);
         const nullable = !def.notNull && !def.primaryKey;
         const typeSql = nullable ? `option<${baseType}>` : baseType;
-        let fieldSql =
-          `DEFINE FIELD IF NOT EXISTS ${qIdent(colName)} ON TABLE ${qIdent(tableName)} ` +
-          `TYPE ${typeSql}`;
-        if (def.defaultValue !== undefined) {
-          fieldSql += ` DEFAULT ${surrealDialect.compileColumnDefault(def)}`;
+        const isNew = !(colName in preFields);
+        const defaultSql =
+          def.defaultValue !== undefined ? surrealDialect.compileColumnDefault(def) : null;
+        const assertSql = def.checkValues?.length
+          ? `ASSERT $value IN [${def.checkValues.map((v) => surqlStringLiteral(v)).join(", ")}]`
+          : "";
+        const buildFieldSql = (type: string, overwrite: boolean): string => {
+          let s =
+            `DEFINE FIELD ${overwrite ? "OVERWRITE" : "IF NOT EXISTS"} ${qIdent(colName)} ` +
+            `ON TABLE ${qIdent(tableName)} TYPE ${type}`;
+          if (defaultSql !== null) s += ` DEFAULT ${defaultSql}`;
+          if (assertSql !== "") s += ` ${assertSql}`;
+          return s;
+        };
+        // The migration name is remembered by the server, so the clause
+        // runs once however many times the statement runs. (Edge: if a
+        // field is dropped by hand and re-added, the same name is
+        // already recorded, so the re-add can fail the way it did
+        // before this fix — loudly, not silently.)
+        const migrateName = `yatta_add_${tableName}_${colName}`;
+
+        if (isNew && !nullable && def.defaultValue === "CURRENT_TIMESTAMP") {
+          // A FALLBACK must be a constant and time::now() is not one,
+          // so a new required datetime-with-default column takes three
+          // steps: define it optional (accepts NONE, so the populated
+          // table accepts it), backfill old rows with the default
+          // (SQLite evaluates the default at ALTER time), then narrow
+          // it — the narrow's FALLBACK only fires if a row still holds
+          // no datetime, which the backfill just ruled out.
+          await this.runQuery(`${buildFieldSql(`option<${baseType}>`, false)};`);
+          await this.runQuery(
+            `UPDATE ${qIdent(tableName)} SET ${qIdent(colName)} = ${defaultSql} ` +
+              `WHERE ${qIdent(colName)} IS NONE;`,
+          );
+          await this.runQuery(
+            `${buildFieldSql(typeSql, true)} ` +
+              `MIGRATE EXISTING ROWS AS yatta_narrow_${tableName}_${colName} ` +
+              `USING $value FALLBACK ${migrateFallbackSql(def, baseType)};`,
+          );
+        } else {
+          let fieldSql = buildFieldSql(typeSql, false);
+          if (isNew && !nullable && colName !== "id") {
+            // A SCHEMAFULL table that already holds rows refuses a new
+            // required field outright ("add MIGRATE EXISTING ROWS"):
+            // the clause says what existing rows hold — the default,
+            // or a type zero. Harmless on an empty table. The `id`
+            // field is exempt: it is fixed by the record's key and
+            // cannot be migrated at all (the server rejects the clause
+            // for it outright); its values already are the record ids.
+            fieldSql +=
+              ` MIGRATE EXISTING ROWS AS ${migrateName} ` +
+              `USING $value FALLBACK ${migrateFallbackSql(def, baseType)}`;
+          }
+          await this.runQuery(`${fieldSql};`);
+          if (isNew && nullable && defaultSql !== null && def.defaultValue !== null) {
+            // A new nullable column with a default succeeds at sync but
+            // the server leaves old rows NONE, while SQLite backfills
+            // the default on the same evolution — so backfill them.
+            await this.runQuery(
+              `UPDATE ${qIdent(tableName)} SET ${qIdent(colName)} = ${defaultSql} ` +
+                `WHERE ${qIdent(colName)} IS NONE;`,
+            );
+          }
         }
-        if (def.checkValues?.length) {
-          const values = def.checkValues.map((v) => surqlStringLiteral(v)).join(", ");
-          fieldSql += ` ASSERT $value IN [${values}]`;
-        }
-        await this.runQuery(`${fieldSql};`);
 
         if (def.unique) {
           await this.runQuery(
@@ -1775,6 +1933,18 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
       }
 
       this.holder.schemas.set(tableName, tableDef);
+      // Record the pk durably (UPSERT: a re-sync overwrites the row).
+      // The record id is the table name; a plain identifier goes bare,
+      // anything else as a quoted string.
+      const metaId = IDENT.test(tableName) ? tableName : surqlStringLiteral(tableName);
+      const pkType =
+        pkCol !== null ? surrealDialect.mapColumnType(columnsOf(tableDef).get(pkCol)!) : null;
+      await this.runQuery(
+        `UPSERT ${qIdent(PK_META_TABLE)}:${metaId} CONTENT { ` +
+          `table_name: ${surqlStringLiteral(tableName)}, ` +
+          `pk_column: ${pkCol === null ? "none" : surqlStringLiteral(pkCol)}, ` +
+          `pk_type: ${pkType === null ? "none" : surqlStringLiteral(pkType)} };`,
+      );
       await this.ensureSearchIndex(tableName, tableDef);
     }
   }
@@ -1784,9 +1954,12 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
     await this.ensureReady();
     const rows = await this.runQuery("INFO FOR DB;");
     const info = rows[0] as { tables?: Record<string, string> } | undefined;
-    // The migration-marker table is infrastructure, not a user table —
-    // the other adapters exclude it from listTables() the same way.
-    return Object.keys(info?.tables ?? {}).filter((t) => t !== "_yatta_migrations").sort();
+    // The migration-marker table and the pk record table are
+    // infrastructure, not user tables — the other adapters exclude
+    // theirs from listTables() the same way.
+    return Object.keys(info?.tables ?? {})
+      .filter((t) => t !== "_yatta_migrations" && t !== PK_META_TABLE)
+      .sort();
   }
 
   async listColumns(table: string): Promise<IntrospectedColumn[]> {
@@ -1798,7 +1971,16 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
     const info = await this.tableInfo(table);
     const recorded = this.holder.schemas.get(table);
     const recordedCols = recorded ? columnsOf(recorded) : new Map<string, ColumnDefinition>();
-    const pkCol = recorded ? pkColumnName(recorded) : null;
+    // The pk comes from the recorded schema when this adapter synced
+    // it, else from the durable _yatta_pk_meta record syncSchema
+    // wrote — holder.schemas starts empty per adapter instance, so a
+    // reopen without syncSchema has no recorded schema to read. When
+    // neither exists (a table created outside syncSchema, or a database
+    // that predates the meta table), an `id` field is the pk by the
+    // same rule pkColumnName applies to a schema.
+    const metaPk = recorded ? null : await this.recordedPkColumn(table);
+    let pkCol = recorded ? pkColumnName(recorded) : (metaPk?.name ?? null);
+    if (pkCol === null && "id" in info.fields) pkCol = "id";
 
     const out: IntrospectedColumn[] = [];
     const seen = new Set<string>();
@@ -1825,7 +2007,8 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
 
     // A pk column named anything other than `id` has no DEFINE FIELD
     // (it is the record id), so it is synthesized from the recorded
-    // schema, first — the way SQLite lists the pk first.
+    // schema — or, on a reopen without syncSchema, from the durable
+    // pk record (name + type) — first, the way SQLite lists the pk first.
     if (pkCol !== null && pkCol !== "id" && !seen.has(pkCol)) {
       const def = recordedCols.get(pkCol);
       if (def) {
@@ -1835,9 +2018,39 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
           nullable: false,
           primaryKey: true,
         });
+      } else if (metaPk?.type) {
+        out.unshift({
+          name: pkCol,
+          type: metaPk.type,
+          nullable: false,
+          primaryKey: true,
+        });
       }
     }
     return out;
+  }
+
+  /**
+   * The pk syncSchema recorded for a table in _yatta_pk_meta (name +
+   * SurrealDB type), or null when there is no record. A missing meta
+   * table (a database that predates it, or one syncSchema never ran
+   * on) is not an error — there is simply no durable pk to report.
+   */
+  private async recordedPkColumn(table: string): Promise<{ name: string; type: string } | null> {
+    try {
+      const rows = await this.runQuery(
+        `SELECT pk_column, pk_type FROM ${qIdent(PK_META_TABLE)} WHERE table_name = $table;`,
+        { table },
+      );
+      const row = rows[0] as { pk_column?: unknown; pk_type?: unknown } | undefined;
+      if (typeof row?.pk_column !== "string") return null;
+      return {
+        name: row.pk_column,
+        type: typeof row.pk_type === "string" ? row.pk_type : "string",
+      };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1910,6 +2123,10 @@ export class SurrealDBAdapter extends SurrealDBSession implements DatabaseAdapte
     for (const table of await this.listTables()) {
       await this.runQuery(`REMOVE TABLE ${qIdent(table)};`);
     }
+    // The pk record table is hidden from listTables, so remove it
+    // explicitly: a restore must not keep pk records for tables the
+    // backup does not hold (the import re-creates the ones it does).
+    await this.runQuery(`REMOVE TABLE IF EXISTS ${qIdent(PK_META_TABLE)};`);
     this.holder.ensuredSequences.clear();
     try {
       await this.requireDb().import(content);

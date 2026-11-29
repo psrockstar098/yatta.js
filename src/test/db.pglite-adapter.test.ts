@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { col } from "../types/db/schema";
+import { createDatabase } from "../types/db";
 import { createAdapter } from "../types/db/adapter";
 import type { DatabaseAdapter } from "../types/db/adapter";
 import { YattaError } from "../types/db/errors";
@@ -473,4 +474,107 @@ describe("adapter schema sync", () => {
     await a2.close();
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }, 60000);
+});
+
+// ── 1.0.7 DB fix round (F4) ──────────────────────────────────────────────
+// #4: pg_get_serial_sequence with a PascalCase table; #6: search `where`
+// applied after limit/offset.
+const caseSchema = {
+  BlogPost: {
+    id: col.id(),
+    title: col.text().searchable(),
+    category: col.text(),
+  },
+  // No searchable columns: search falls back to ILIKE across TEXT columns.
+  snippets: {
+    id: col.id(),
+    note: col.text(),
+    category: col.text(),
+  },
+};
+const blogPostSchema = caseSchema.BlogPost;
+const snippetSchema = caseSchema.snippets;
+
+describe("PascalCase explicit ids + search where-before-limit (#4, #6)", () => {
+  let s: DatabaseAdapter<"async">;
+  beforeAll(async () => {
+    s = createAdapter("pglite", {});
+    await s.syncSchema(caseSchema as any);
+  }, 60000);
+  afterAll(async () => {
+    await s.close();
+  });
+  beforeEach(async () => {
+    await s.executeRaw(`TRUNCATE "BlogPost", "snippets" RESTART IDENTITY CASCADE;`);
+  });
+
+  it("#4: explicit id on a PascalCase table advances the sequence (adapter.insert)", async () => {
+    const explicit = await s.insert("BlogPost", blogPostSchema as any, {
+      id: 42, title: "Hello", category: "y",
+    });
+    expect(explicit.id).toBe(42);
+    const next = await s.insert("BlogPost", blogPostSchema as any, {
+      title: "Next", category: "y",
+    });
+    expect(next.id).toBe(43);
+    expect(await s.count("BlogPost", blogPostSchema as any)).toBe(2);
+  }, 30000);
+
+  it("#4: same through Table.insert", async () => {
+    const db = await createDatabase({ driver: "pglite", schema: caseSchema, forceNew: true });
+    try {
+      const explicit = await db.BlogPost.insert({ id: 42, title: "Hello", category: "y" });
+      expect(explicit.id).toBe(42);
+      const next = await db.BlogPost.insert({ title: "Next", category: "y" });
+      expect(next.id).toBe(43);
+    } finally {
+      await db.close();
+    }
+  }, 60000);
+
+  it("#6: search where filters BEFORE limit/offset (tsvector)", async () => {
+    for (const [i, category] of ["x", "x", "y", "y", "y"].entries()) {
+      await s.insert("BlogPost", blogPostSchema as any, {
+        title: `laptop ${["one", "two", "three", "four", "five"][i]}`, category,
+      });
+    }
+    const q = (limit?: number, offset?: number) => ({
+      tokens: ["laptop"],
+      expandedGroups: [[["laptop"]]],
+      columns: [],
+      where: { category: "y" } as any,
+      limit,
+      offset,
+      typoCorrection: false,
+    });
+    const first2 = await s.search("BlogPost", blogPostSchema as any, q(2));
+    expect(first2.map((h) => h.row.title)).toEqual(["laptop three", "laptop four"]);
+    const page2 = await s.search("BlogPost", blogPostSchema as any, q(2, 1));
+    expect(page2.map((h) => h.row.title)).toEqual(["laptop four", "laptop five"]);
+    const page3 = await s.search("BlogPost", blogPostSchema as any, q(2, 2));
+    expect(page3.map((h) => h.row.title)).toEqual(["laptop five"]);
+  }, 30000);
+
+  it("#6: same through the ILIKE fallback (no searchable columns)", async () => {
+    for (const [i, category] of ["x", "x", "y", "y", "y"].entries()) {
+      await s.insert("snippets", snippetSchema as any, {
+        note: `laptop ${["one", "two", "three", "four", "five"][i]}`, category,
+      });
+    }
+    const q = (limit?: number, offset?: number) => ({
+      tokens: ["laptop"],
+      expandedGroups: [[["laptop"]]],
+      columns: [],
+      where: { category: "y" } as any,
+      limit,
+      offset,
+      typoCorrection: false,
+    });
+    const first2 = await s.search("snippets", snippetSchema as any, q(2));
+    expect(first2.map((h) => h.row.note)).toEqual(["laptop three", "laptop four"]);
+    const page2 = await s.search("snippets", snippetSchema as any, q(2, 1));
+    expect(page2.map((h) => h.row.note)).toEqual(["laptop four", "laptop five"]);
+    const page3 = await s.search("snippets", snippetSchema as any, q(2, 2));
+    expect(page3.map((h) => h.row.note)).toEqual(["laptop five"]);
+  }, 30000);
 });

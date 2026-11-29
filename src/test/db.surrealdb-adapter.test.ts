@@ -12,6 +12,8 @@
 // - Every test gets a fresh embedded mem:// database (one Surreal client
 //   per adapter), so there is no shared file to reopen: the schema-sync
 //   test adds a column to a live table instead of reopening a file.
+//   (Exception: the #7 listColumns-after-reopen test, which is the one
+//   test that opens a file-backed `surrealkv://` database twice.)
 // - createdAt comes back as an ISO string from a datetime field; the
 //   server emits nanosecond precision, so the assertion is "parses as a
 //   date", not SQLite's 3-fraction-digit regex.
@@ -596,18 +598,26 @@ describe("adapter schema sync", () => {
       tags: [],
     });
 
-    // Re-sync with an extra column: the DEFINE FIELD path adds it to
-    // the live table. (A NOT NULL column with no default cannot be
-    // added to a populated table — the server has nothing to fill
-    // existing rows with — so the new column is nullable here, matching
-    // the engine's guard.)
+    // Re-sync with extra columns: the DEFINE FIELD path adds them to
+    // the live table. A new NOT NULL column is defined with a MIGRATE
+    // EXISTING ROWS clause (FALLBACK the default, or a type zero), so
+    // it lands on the populated table instead of failing at boot; a
+    // new nullable column with a default is backfilled onto old rows.
     const extended = {
-      users: { ...usersSchema, nickname: col.text().nullable() },
+      users: {
+        ...usersSchema,
+        nickname: col.text().nullable(),
+        level: col.text().default("basic"),
+      },
     };
     await adapter.syncSchema(extended as any);
     const cols = (await adapter.listColumns("users")).map((c) => c.name);
     expect(cols).toContain("nickname");
+    expect(cols).toContain("level");
     expect(await adapter.count("users", usersSchema as any)).toBe(1);
+    expect(
+      (await adapter.find("users", extended.users as any, {}))[0]!.level,
+    ).toBe("basic");
 
     // Re-running the same schema is a no-op.
     await adapter.syncSchema(extended as any);
@@ -644,4 +654,83 @@ describe("adapter schema sync", () => {
       } as any),
     ).rejects.toThrow(/more than one time-series/);
   });
+});
+
+// ── 1.0.7 DB fix round (F4) ──────────────────────────────────────────────
+describe("listColumns after reopen without syncSchema (#7)", () => {
+  it("keeps pk flags for id pks and keeps non-id pk columns", async () => {
+    const dir = tmpDir();
+    const url = `surrealkv://${dir}/db`;
+    const reopenSchema = {
+      users: { id: col.id(), name: col.text() },
+      widgets: { sku: col.uuid(), label: col.text() },
+    };
+    const a1 = new SurrealDBAdapter({ url });
+    adapters.push(a1);
+    await a1.syncSchema(reopenSchema as any);
+    await a1.insert("users", reopenSchema.users as any, { name: "Ada" });
+    await a1.insert("widgets", reopenSchema.widgets as any, { label: "gadget" });
+    expect(await a1.count("users", reopenSchema.users as any)).toBe(1);
+    expect(await a1.count("widgets", reopenSchema.widgets as any)).toBe(1);
+    await a1.close();
+
+    // Reopen the same file with a fresh adapter and NO syncSchema: the
+    // pk facts must come from the database, not from memory.
+    const a2 = new SurrealDBAdapter({ url });
+    adapters.push(a2);
+    const userCols = await a2.listColumns("users");
+    expect(userCols.find((c) => c.name === "id")?.primaryKey).toBe(true);
+    const widgetCols = await a2.listColumns("widgets");
+    expect(widgetCols.find((c) => c.name === "sku")?.primaryKey).toBe(true);
+    expect(widgetCols.find((c) => c.name === "label")).toBeDefined();
+    // The data itself survived the reopen.
+    expect(await a2.count("users", reopenSchema.users as any)).toBe(1);
+    expect(await a2.count("widgets", reopenSchema.widgets as any)).toBe(1);
+    await a2.close();
+  }, 60000);
+});
+
+describe("nullable enum ASSERT semantics (#9, regression)", () => {
+  it("explicit null and omitted nullable enum read back null; invalid values still reject", async () => {
+    const adapter = new SurrealDBAdapter();
+    adapters.push(adapter);
+    const thingsSchema = {
+      id: col.id(),
+      role: col.enum(["admin", "user"]).nullable(),
+    };
+    await adapter.syncSchema({ things: thingsSchema } as any);
+    // NOTE: this verdict is engine-version-specific (probe-verified on
+    // surrealdb 2.2.2 / embedded engine 4.0.1): SurrealDB skips ASSERT
+    // evaluation for NONE on option<...> fields. If a future engine
+    // starts evaluating ASSERT on NONE, this test fails first — that is
+    // the point of pinning it here.
+    const explicitNull = await adapter.insert("things", thingsSchema as any, { role: null });
+    expect(explicitNull.role).toBeNull();
+    const omitted = await adapter.insert("things", thingsSchema as any, {});
+    expect(omitted.role).toBeNull();
+    const found = await adapter.find("things", thingsSchema as any, {
+      where: { role: null } as any,
+    });
+    expect(found.length).toBe(2);
+    await expect(
+      adapter.insert("things", thingsSchema as any, { role: "superuser" }),
+    ).rejects.toThrow(/superuser/);
+  }, 60000);
+});
+
+describe("like with only wildcards (M2)", () => {
+  it('like "%" / "%%" matches every non-null row instead of throwing', async () => {
+    const s = await memAdapter();
+    await s.insertMany("users", usersSchema as any, [
+      { name: "Ada Lovelace", bio: "writes code", age: 36, active: true, tags: [] },
+      { name: "Bob Builder", bio: "reads code", age: 41, active: false, tags: [] },
+      { name: "Cid", bio: "writes tests", age: 20, active: true, tags: [] },
+    ]);
+    expect(
+      (await s.find("users", usersSchema as any, { where: { name: { like: "%" } } as any })).length,
+    ).toBe(3);
+    expect(
+      (await s.find("users", usersSchema as any, { where: { name: { like: "%%" } } as any })).length,
+    ).toBe(3);
+  }, 60000);
 });

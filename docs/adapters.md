@@ -158,7 +158,16 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   `rebuildSearchIndex()` call needed. The ILIKE fallback (no searchable
   columns indexed) is a design choice; SQLite throws in that case.
   `pool.max` clamping is recorded at construction only. `mode:
-  "immediate"` is accepted and has no Postgres effect.
+  "immediate"` is accepted and has no Postgres effect. Table names
+  are case-sensitive (quoted identifiers everywhere): a `BlogPost`
+  table stays `BlogPost`, and the identity sync passes the quoted name
+  to `pg_get_serial_sequence` — a bare name folds to lowercase and
+  fails with 42P01. Search `where` is compiled into the hit query
+  before LIMIT/OFFSET (tsvector and ILIKE paths alike), so `where` +
+  `limit`/`offset` pages the filtered rows; the row lookup after the
+  hits is pk-only. A session `insert` runs its write and its identity
+  sync in one transaction, so a sync failure cannot leave a phantom
+  row behind.
 - **Turso.** Remote URLs are accepted but were not tested against a live
   server in this environment. BLOB values arrive as `ArrayBuffer` and are
   converted to `Uint8Array`; `COUNT(*)` is a number;
@@ -233,6 +242,24 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   atomic, and no retry is attempted. Multi-group search fetches all
   matches and sorts them in JS (no LIMIT pushdown), so a many-group
   search over a large table reads more rows than the limit asks for.
+  `take: -1` / search `limit: -1` is unlimited, like the other
+  drivers. `syncSchema` adding a column to a populated table no longer
+  fails at boot: a new required column is defined with `MIGRATE
+  EXISTING ROWS ... FALLBACK <default-or-zero>` (a new required
+  datetime column whose default is CURRENT_TIMESTAMP is defined
+  optional, backfilled with `time::now()`, then narrowed, because a
+  FALLBACK must be a constant), and a new nullable column with a
+  default is backfilled onto old rows with one UPDATE — old rows read
+  the default, matching SQLite. `listColumns()` reports the pk after a
+  reopen without `syncSchema`: the pk (name + type) is recorded
+  durably in the `_yatta_pk_meta` table at sync time (hidden from
+  `listTables()`); a database that predates the table falls back to
+  treating an `id` field as the pk. `like: "%"` / `"%%"` matches every
+  non-null row instead of throwing. Updating a primary key is refused
+  (`Cannot update the primary key column ... record id is immutable`)
+  — a portability gap against the SQL drivers, which allow pk updates;
+  delete the record and create a new one instead (delete+recreate is
+  not attempted by the adapter).
 
 - **Integers past 2^53 (all drivers).** There is no bigint column type:
   `col.integer()` is a JS number, so a value past
