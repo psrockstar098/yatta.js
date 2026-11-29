@@ -191,6 +191,87 @@ describe("fix 2 — DuckDB FK registry survives a reopen without syncSchema", ()
       await reopened.close();
     }
   }, 60_000);
+
+  it("reopen without syncSchema yields the EXACT registry: nullable CASCADE deletes, RESTRICT rejects", async () => {
+    // The old catalog + nullability heuristic got all three of these
+    // wrong on reopen: a nullable CASCADE column was treated as SET
+    // NULL (children survived nulled), a non-nullable RESTRICT FK as
+    // CASCADE (parent delete wrongly succeeded), and a nullable plain
+    // FK as SET NULL (delete wrongly succeeded, reference nulled).
+    // The persisted _yatta_fk_registry table records the declared
+    // action verbatim, so the reopen reads the exact registry.
+    const schema = {
+      users: { id: col.id(), name: col.text() },
+      posts: {
+        id: col.id(),
+        title: col.text(),
+        authorId: col.integer().nullable().references("users.id", { onDelete: "CASCADE" }),
+      },
+      notes: {
+        id: col.id(),
+        body: col.text(),
+        postId: col.integer().references("posts.id", { onDelete: "RESTRICT" }),
+      },
+      tags: {
+        id: col.id(),
+        label: col.text(),
+        postId: col.integer().nullable().references("posts.id"),
+      },
+    } as any;
+    const dir = tmpDir();
+    const file = path.join(dir, "app.duckdb");
+    const first = new DuckDBAdapter({ path: file });
+    await first.syncSchema(schema);
+    const userA = await first.insert("users", schema.users, { name: "A" });
+    await first.insert("posts", schema.posts, { title: "a-post", authorId: userA.id });
+    const userB = await first.insert("users", schema.users, { name: "B" });
+    const postB = await first.insert("posts", schema.posts, { title: "b-post", authorId: userB.id });
+    await first.insert("notes", schema.notes, { body: "n", postId: postB.id });
+    await first.insert("tags", schema.tags, { label: "t", postId: postB.id });
+    await first.close();
+
+    const reopened = new DuckDBAdapter({ path: file });
+    await reopened.ready();
+    try {
+      // Nullable CASCADE must delete the child, not SET NULL it.
+      await reopened.delete("users", schema.users, { id: userA.id } as any);
+      expect(await reopened.count("posts", schema.posts)).toBe(1);
+
+      // Non-nullable RESTRICT must reject the parent delete — and the
+      // nullable plain FK must reject it too, not null the reference.
+      await expect(
+        reopened.delete("posts", schema.posts, { id: postB.id } as any),
+      ).rejects.toThrow();
+      expect(await reopened.count("posts", schema.posts)).toBe(1);
+      expect(await reopened.count("notes", schema.notes)).toBe(1);
+      const tags = await reopened.find("tags", schema.tags, {});
+      expect(tags.length).toBe(1);
+      expect(tags[0]!["postId"]).toBe(postB.id);
+    } finally {
+      await reopened.close();
+    }
+  }, 60_000);
+
+  it("listTables() hides the FK registry table like the migration log", async () => {
+    const schema = {
+      users: { id: col.id(), name: col.text() },
+      posts: {
+        id: col.id(),
+        title: col.text(),
+        authorId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+    } as any;
+    const dir = tmpDir();
+    const file = path.join(dir, "app.duckdb");
+    const first = new DuckDBAdapter({ path: file });
+    await first.syncSchema(schema);
+    expect(await first.listTables()).toEqual(["posts", "users"]);
+    await first.close();
+    const reopened = new DuckDBAdapter({ path: file });
+    await reopened.ready();
+    expect(await reopened.listTables()).toEqual(["posts", "users"]);
+    await reopened.close();
+  }, 60_000);
 });
 
 // ── Fix 3: PGlite __yatta_tsv goes stale when searchable columns change ──

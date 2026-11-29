@@ -440,6 +440,35 @@ describe("session search (LIKE fallback)", () => {
     await s.close();
   });
 
+  it("a wide schema + long synonym-expanded query stays under the bind-param limit", async () => {
+    // 10 searchable columns, 10 groups x 5 alternatives x 2 tokens per
+    // phrase: the old code minted one $n per (column, token) — 10 x 10 x
+    // 5 x 2 = 1000 params for only 51 unique token values, past the
+    // 999 bind-param limit, so the search threw instead of returning
+    // rows. Dedup by pattern keeps it at 51 params.
+    const wideCols: Record<string, any> = { id: col.id() };
+    for (let i = 0; i < 10; i++) wideCols[`c${i}`] = col.text().searchable();
+    const s = new DuckDBAdapter({ path: ":memory:" });
+    await s.syncSchema({ wide: wideCols } as any);
+    const allTokens = Array.from({ length: 10 }, (_, g) =>
+      Array.from({ length: 5 }, (_, a) => `u${g}_${a}`),
+    ).flat();
+    const row: Record<string, unknown> = {};
+    for (let i = 0; i < 10; i++) row[`c${i}`] = ["common", ...allTokens].join(" ");
+    await s.insert("wide", wideCols as any, row);
+    const expandedGroups = Array.from({ length: 10 }, (_, g) =>
+      Array.from({ length: 5 }, (_, a) => [`u${g}_${a}`, "common"]),
+    );
+    const hits = await s.search("wide", wideCols as any, {
+      tokens: allTokens,
+      expandedGroups,
+      columns: [],
+      typoCorrection: false,
+    });
+    expect(hits.length).toBe(1);
+    await s.close();
+  });
+
   it("search on a table with no searchable columns throws plainly", async () => {
     const plain = new DuckDBAdapter({ path: ":memory:" });
     await plain.syncSchema({ plain: { id: col.id(), note: col.text() } } as any);
@@ -538,5 +567,189 @@ describe("adapter schema sync", () => {
     const rows = await a2.find("users", usersSchema as any, {});
     expect(rows.length).toBe(1);
     await a2.close();
+  });
+});
+
+describe("session delete with pre-flight + undo log", () => {
+  it("a RESTRICT reference from a raw-DDL table blocks the delete and nothing is lost", async () => {
+    // users -> posts CASCADE (declared); comments is raw DDL, not in
+    // the Yatta schema, with a RESTRICT FK to posts. The user has
+    // post1 (no comments) and post2 (has a comment). The delete must
+    // throw AND post1 still exists afterwards.
+    //
+    // Honest note: this shape already survived pre-fix — the cascade
+    // deletes both posts in ONE statement, so the FK violation aborts
+    // the whole statement and post1 is never lost. The shape that
+    // really lost data pre-fix is the sibling-subtree one below (two
+    // CASCADE child tables, the second one's delete throwing after
+    // the first committed). This test pins the throw + full survival.
+    const s = await memAdapter();
+    await s.executeRaw(
+      `CREATE TABLE "comments" ("id" BIGINT PRIMARY KEY, "body" TEXT, "postId" BIGINT REFERENCES "posts"("id"));`,
+    );
+    const user = await s.insert("users", usersSchema as any, { name: "Ada", bio: "", age: 36, active: true, tags: [] });
+    const post1 = await s.insert("posts", postsSchema as any, { title: "one", authorId: user.id });
+    const post2 = await s.insert("posts", postsSchema as any, { title: "two", authorId: user.id });
+    await s.executeRaw(`INSERT INTO "comments" ("id", "body", "postId") VALUES (1, 'c', ${post2.id});`);
+    await expect(s.delete("users", usersSchema as any, { id: user.id } as any)).rejects.toThrow();
+    expect(await s.count("users", usersSchema as any)).toBe(1);
+    expect(await s.count("posts", postsSchema as any)).toBe(2);
+    const posts = await s.find("posts", postsSchema as any, {});
+    expect(posts.map((p) => p["id"]).sort()).toEqual([post1.id, post2.id].sort());
+    const comments = (await s.executeRaw(`SELECT * FROM "comments";`)).rows;
+    expect(comments.length).toBe(1);
+    await s.close();
+  });
+
+  it("a RESTRICT reference in a later sibling subtree does not lose the earlier subtree", async () => {
+    // users -> posts CASCADE and users -> profiles CASCADE (declared);
+    // comments is raw DDL with a RESTRICT FK to profiles. Pre-fix the
+    // posts delete committed, then the profiles delete threw, and the
+    // user survived with the posts GONE. The pre-flight check must
+    // fail fast before anything is deleted.
+    const schema2 = {
+      users: { id: col.id(), name: col.text() },
+      posts: {
+        id: col.id(),
+        title: col.text().searchable(),
+        authorId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+      profiles: {
+        id: col.id(),
+        bio: col.text(),
+        userId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+    } as any;
+    const s = new DuckDBAdapter({ path: ":memory:" });
+    await s.syncSchema(schema2);
+    await s.executeRaw(
+      `CREATE TABLE "comments" ("id" BIGINT PRIMARY KEY, "body" TEXT, "profileId" BIGINT REFERENCES "profiles"("id"));`,
+    );
+    const user = await s.insert("users", schema2.users, { name: "Ada" });
+    await s.insert("posts", schema2.posts, { title: "one", authorId: user.id });
+    const profile = await s.insert("profiles", schema2.profiles, { bio: "b", userId: user.id });
+    await s.executeRaw(`INSERT INTO "comments" ("id", "body", "profileId") VALUES (1, 'c', ${profile.id});`);
+    await expect(s.delete("users", schema2.users, { id: user.id } as any)).rejects.toThrow();
+    expect(await s.count("users", schema2.users)).toBe(1);
+    expect(await s.count("posts", schema2.posts)).toBe(1);
+    expect(await s.count("profiles", schema2.profiles)).toBe(1);
+    await s.close();
+  });
+
+  it("SET NULL children of a deleted parent do not false-positive the pre-flight check", async () => {
+    // comments SET NULL on posts (declared); likes is raw DDL with a
+    // RESTRICT FK to comments — but the liked comment belongs to a
+    // DIFFERENT user's post, so it is never nulled or deleted. Deleting
+    // userB nulls commentB's postId and deletes postB and userB; the
+    // like still references the surviving commentA, so nothing may
+    // block the delete.
+    //
+    // The liked comment itself cannot be the nulled one: DuckDB 2.0.1
+    // rejects an UPDATE of an FK column on a row that is itself
+    // referenced by another table's FK (probe-verified), so a SET NULL
+    // step on such a row throws at the UPDATE — that residual case is
+    // what the undo-log test below covers.
+    const schema2 = {
+      users: { id: col.id(), name: col.text() },
+      posts: {
+        id: col.id(),
+        title: col.text().searchable(),
+        authorId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+      comments: {
+        id: col.id(),
+        body: col.text(),
+        postId: col.integer().nullable().references("posts.id", { onDelete: "SET NULL" }),
+      },
+    } as any;
+    const s = new DuckDBAdapter({ path: ":memory:" });
+    await s.syncSchema(schema2);
+    await s.executeRaw(
+      `CREATE TABLE "likes" ("id" BIGINT PRIMARY KEY, "commentId" BIGINT REFERENCES "comments"("id"));`,
+    );
+    const userA = await s.insert("users", schema2.users, { name: "A" });
+    const postA = await s.insert("posts", schema2.posts, { title: "a", authorId: userA.id });
+    const commentA = await s.insert("comments", schema2.comments, { body: "ca", postId: postA.id });
+    await s.executeRaw(`INSERT INTO "likes" ("id", "commentId") VALUES (1, ${commentA.id});`);
+    const userB = await s.insert("users", schema2.users, { name: "B" });
+    const postB = await s.insert("posts", schema2.posts, { title: "b", authorId: userB.id });
+    await s.insert("comments", schema2.comments, { body: "cb", postId: postB.id });
+    expect(await s.delete("users", schema2.users, { id: userB.id } as any)).toBe(1);
+    expect(await s.count("users", schema2.users)).toBe(1);
+    expect(await s.count("posts", schema2.posts)).toBe(1);
+    const comments = await s.find("comments", schema2.comments, {});
+    expect(comments.length).toBe(2);
+    expect(comments.find((c) => c["id"] === commentA.id)!["postId"]).toBe(postA.id);
+    expect(comments.find((c) => c["id"] !== commentA.id)!["postId"]).toBeNull();
+    expect((await s.executeRaw(`SELECT * FROM "likes";`)).rows.length).toBe(1);
+    await s.close();
+  });
+
+  it("a failed cascade mid-flight restores the rows already mutated (undo log)", async () => {
+    // Two SET NULL subtrees: posts -> comments and profiles -> avatars.
+    // The avatar row is referenced by a raw-DDL likes table, so its
+    // SET NULL UPDATE throws (DuckDB 2.0.1 rejects updating an FK
+    // column on a row referenced by another table's FK) — AFTER the
+    // comments SET NULL already committed. The undo log must restore
+    // the comment's postId; the posts, profiles, and user survive.
+    // Pre-fix the comment stayed nulled.
+    const schema2 = {
+      users: { id: col.id(), name: col.text() },
+      posts: {
+        id: col.id(),
+        title: col.text().searchable(),
+        authorId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+      profiles: {
+        id: col.id(),
+        bio: col.text(),
+        userId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+      comments: {
+        id: col.id(),
+        body: col.text(),
+        postId: col.integer().nullable().references("posts.id", { onDelete: "SET NULL" }),
+      },
+      avatars: {
+        id: col.id(),
+        url: col.text(),
+        profileId: col.integer().nullable().references("profiles.id", { onDelete: "SET NULL" }),
+      },
+    } as any;
+    const s = new DuckDBAdapter({ path: ":memory:" });
+    await s.syncSchema(schema2);
+    await s.executeRaw(
+      `CREATE TABLE "likes" ("id" BIGINT PRIMARY KEY, "avatarId" BIGINT REFERENCES "avatars"("id"));`,
+    );
+    const user = await s.insert("users", schema2.users, { name: "Ada" });
+    const post = await s.insert("posts", schema2.posts, { title: "hi", authorId: user.id });
+    const profile = await s.insert("profiles", schema2.profiles, { bio: "b", userId: user.id });
+    const comment = await s.insert("comments", schema2.comments, { body: "c", postId: post.id });
+    const avatar = await s.insert("avatars", schema2.avatars, { url: "u", profileId: profile.id });
+    await s.executeRaw(`INSERT INTO "likes" ("id", "avatarId") VALUES (1, ${avatar.id});`);
+    await expect(s.delete("users", schema2.users, { id: user.id } as any)).rejects.toThrow();
+    expect(await s.count("users", schema2.users)).toBe(1);
+    expect(await s.count("posts", schema2.posts)).toBe(1);
+    expect(await s.count("profiles", schema2.profiles)).toBe(1);
+    expect(await s.count("avatars", schema2.avatars)).toBe(1);
+    const comments = await s.find("comments", schema2.comments, {});
+    expect(comments.length).toBe(1);
+    expect(comments[0]!["postId"]).toBe(post.id);
+    const avatars = await s.find("avatars", schema2.avatars, {});
+    expect(avatars[0]!["profileId"]).toBe(profile.id);
+    await s.close();
+  });
+
+  it("a cascade inside a user transaction still throws the FK error as today (undo cannot help there)", async () => {
+    const s = await memAdapter();
+    const user = await s.insert("users", usersSchema as any, { name: "Ada", bio: "", age: 36, active: true, tags: [] });
+    await s.insert("posts", postsSchema as any, { title: "one", authorId: user.id });
+    await expect(
+      s.transaction(async () => s.delete("users", usersSchema as any, { id: user.id } as any)),
+    ).rejects.toThrow();
+    // The ambient transaction rolled back, so both rows survive.
+    expect(await s.count("users", usersSchema as any)).toBe(1);
+    expect(await s.count("posts", postsSchema as any)).toBe(1);
+    await s.close();
   });
 });

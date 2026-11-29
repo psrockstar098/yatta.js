@@ -82,7 +82,7 @@ methods need column definitions.
 |---|---|---|---|---|---|
 | Mode | sync | async | async | async | async |
 | Joins | no — relations are batched separate queries | no | no | no | no |
-| Foreign keys | yes | yes | yes | emulated in `delete()` — DuckDB rejects `ON DELETE CASCADE` / `SET NULL` at parse, so the dialect emits bare `REFERENCES` and the adapter cascades from an FK registry built at `syncSchema` (rebuilt from the catalog on a reopen without `syncSchema`). `Table.delete` routes through the session for this driver, in autocommit — a cascade cannot run inside a transaction on DuckDB 2.0.1 (see the DuckDB limits below) | no — not enforced |
+| Foreign keys | yes | yes | yes | emulated in `delete()` — DuckDB rejects `ON DELETE CASCADE` / `SET NULL` at parse, so the dialect emits bare `REFERENCES` and the adapter cascades from an FK registry built at `syncSchema` and persisted in the `_yatta_fk_registry` table (read verbatim on a reopen without `syncSchema`; rebuilt from the catalog only when that table is absent). `Table.delete` routes through the session for this driver, in autocommit — a cascade cannot run inside a transaction on DuckDB 2.0.1 (see the DuckDB limits below) | no — not enforced |
 | ACID transactions | yes | yes | yes | yes, but a failed statement aborts the whole transaction (Postgres-style) | yes, but nested `transaction()` throws (no savepoints) |
 | Savepoints | yes | yes (nested tx uses `SAVEPOINT`) | yes | **no** — `SAVEPOINT` is a parser error in DuckDB 2.0.1; a nested call joins the outer transaction and an inner failure rolls back everything | no |
 | RETURNING clause | yes | yes | yes | yes | yes (CREATE/UPDATE/UPSERT return records; DELETE returns nothing, so the adapter counts first) |
@@ -183,21 +183,37 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   FTS-verified flag), so typo correction reflects the restored file.
   Integers past 2^53 are rounded silently — see the integers limit below.
 - **DuckDB.** No `IDENTITY` / `AUTOINCREMENT` — `col.id()` is a sequence
-  default plus `setval` past `MAX(id)`. Session-path and ORM deletes
-  cascade / set-null from the FK registry; raw-SQL deletes do not. The
-  ORM delete runs in autocommit, not inside a transaction: DuckDB
-  2.0.1's FK check does not see rows deleted or nulled earlier in the
-  same transaction, so a cascade attempted inside `db.transaction()`
-  fails with the FK error — a childless delete inside a transaction
-  still works, and the cascade itself is not atomic (children commit
-  one by one). A database reopened without `syncSchema` rebuilds the
-  registry from `information_schema` on first delete; the catalog
-  stores no intended action, so the action is inferred from the child
-  column's nullability (nullable → SET NULL, otherwise CASCADE) — a
-  nullable CASCADE column is treated as SET NULL, and a plain /
-  RESTRICT FK as CASCADE or SET NULL the same way. A failed statement
-  aborts the whole transaction. In-memory databases cannot be backed up or
-  restored into.
+  default plus `setval` past `MAX(id)` (clamped to 1: an explicit id of
+  0 or below no longer throws a setval out-of-bounds error). Session-path
+  and ORM deletes cascade / set-null from the FK registry; raw-SQL
+  deletes do not. The ORM delete runs in autocommit, not inside a
+  transaction: DuckDB 2.0.1's FK check does not see rows deleted or
+  nulled earlier in the same transaction, so a cascade attempted inside
+  `db.transaction()` fails with the FK error — a childless delete inside
+  a transaction still works, and the cascade itself is best-effort
+  atomic via an in-memory undo log (a catalog pre-flight check fails
+  fast before mutating when a reference the plan will not remove exists,
+  including from raw-DDL tables outside the schema; a failure mid-flight
+  restores the rows already mutated, and unrestorable rows are named in
+  the error — it still cannot promise atomicity under a concurrent
+  writer, and it does not run inside a user transaction). The registry
+  is persisted in the `_yatta_fk_registry` table at `syncSchema`
+  (parent/child table + column + declared action, RESTRICT and no-action
+  included), so a database reopened without `syncSchema` reads the exact
+  registry; only a database whose first `syncSchema` predates that table
+  falls back to rebuilding it from `information_schema` on first delete,
+  and the catalog stores no intended action, so the action is inferred
+  from the child column's nullability (nullable → SET NULL, otherwise
+  CASCADE) — a nullable CASCADE column is treated as SET NULL, and a
+  plain / RESTRICT FK as CASCADE or SET NULL the same way, until the
+  next `syncSchema` backfills the table. `listTables()` hides
+  `_yatta_fk_registry` (like `_yatta_migrations`), so it never leaks
+  into user listings or the migrator. A failed statement aborts the
+  whole transaction. In-memory databases cannot be backed up or
+  restored into. Engine quirk: updating an FK column on a row that is
+  itself referenced by another table's FK throws, even though the update
+  does not touch the referenced key — a SET NULL step on such a row
+  fails at the UPDATE (the undo log restores whatever ran before it).
 - **SurrealDB.** No enforced foreign keys and no `compilerSql` — `Table`
   runs on the session methods (see above). `search()` is engine-managed
   BM25, so `syncSearchRow` is a no-op there. A direct nested

@@ -47,16 +47,33 @@
 //   - DuckDB rejects ON DELETE CASCADE / SET NULL at parse time, so
 //     the dialect emits a bare REFERENCES (RESTRICT behaviour) and the
 //     adapter emulates CASCADE/SET NULL in delete() from an FK
-//     registry built at syncSchema (rebuilt from information_schema on
-//     first delete when the database was opened without syncSchema).
-//     Session-path AND ORM deletes cascade — Table routes its deletes
-//     through the session for this driver — while raw-SQL deletes do
-//     not (the database cannot express the action). The emulated
-//     delete runs in autocommit, not inside a transaction: DuckDB
-//     2.0.1's FK check does not see rows deleted or nulled earlier in
-//     the same transaction, so a cascade inside a transaction always
-//     throws (see Table.delete). The cascade is therefore not atomic
-//     across the child deletes.
+//     registry built at syncSchema and persisted in the
+//     `_yatta_fk_registry` table (read verbatim on a reopen without
+//     syncSchema; rebuilt from information_schema only when that
+//     table is absent, inferring the action from nullability — see
+//     ensureFkRegistryLoaded). Session-path AND ORM deletes cascade
+//     — Table routes its deletes through the session for this driver
+//     — while raw-SQL deletes do not (the database cannot express
+//     the action). The emulated delete runs in autocommit, not inside
+//     a transaction: DuckDB 2.0.1's FK check does not see rows deleted
+//     or nulled earlier in the same transaction, so a cascade inside
+//     a transaction always throws (see Table.delete). The cascade is
+//     therefore best-effort atomic: delete() plans the full closure
+//     and buffers the rows, runs a catalog pre-flight check that
+//     fails fast before mutating when a reference the plan will not
+//     remove exists (including from raw-DDL tables outside the
+//     schema), and keeps an in-memory undo log that restores the rows
+//     already mutated when a failure lands mid-flight — with a loud
+//     error naming any rows it could not restore. It still cannot
+//     promise atomicity under a concurrent writer (no lock is held
+//     across the cascade), and a cascade inside a user transaction
+//     still throws as before (the ambient rollback is the atomicity
+//     there).
+//   - Updating an FK column on a row that is itself referenced by
+//     another table's FK throws in DuckDB 2.0.1, even though the
+//     update does not touch the referenced key (probe-verified): a
+//     SET NULL cascade step on such a row fails at the UPDATE, and
+//     the undo log restores whatever ran before it.
 //   - Backup is CHECKPOINT + file copy (verified: a copied file
 //     reopens with its rows). In-memory databases cannot be backed up
 //     or restored into, like SQLite's restore refusal.
@@ -237,8 +254,12 @@ async function syncSequenceIfExplicitPk(
     if (!builder.def.autoIncrement) continue;
     if (row[colName] === undefined) continue;
     const seq = duckSequenceName(table, colName).replace(/'/g, "''");
+    // Clamped to 1, as on PGlite: the sequence's MINVALUE is 1, so
+    // setval(seq, 0) throws when MAX(id) is 0 or negative (an explicit
+    // id of 0, or all ids <= 0). setval sets the last value, so the
+    // next auto id after the clamp is 2 — 1 is skipped, never collided.
     await session.executeRaw(
-      `SELECT setval('${seq}', (SELECT COALESCE(MAX(${q(colName)}), 0) FROM ${q(table)}));`,
+      `SELECT setval('${seq}', (SELECT GREATEST(COALESCE(MAX(${q(colName)}), 1), 1) FROM ${q(table)}));`,
     );
   }
 }
@@ -252,11 +273,15 @@ export const DUCKDB_CAPABILITIES: AdapterCapabilities = {
   // rejected with a foreign-key constraint error. CASCADE / SET NULL
   // cannot be expressed in DuckDB DDL (parser error), so the adapter
   // emulates them in delete() from the FK registry syncSchema builds
-  // (rebuilt from the catalog on a reopen without syncSchema) — and
-  // Table routes its deletes through the session for this driver, in
-  // autocommit, because the emulation cannot run inside a transaction
-  // on DuckDB 2.0.1. Session-path and ORM deletes cascade; raw-SQL
-  // deletes do not.
+  // and persists in `_yatta_fk_registry` (read verbatim on a reopen
+  // without syncSchema; rebuilt from the catalog only when that table
+  // is absent) — and Table routes its deletes through the session for
+  // this driver, in autocommit, because the emulation cannot run inside
+  // a transaction on DuckDB 2.0.1. Session-path and ORM deletes
+  // cascade; raw-SQL deletes do not. delete() plans the full closure,
+  // pre-flights the catalog for references the plan will not remove,
+  // and restores mutated rows from an in-memory undo log on a mid-flight
+  // failure — best-effort atomic, not a transaction (see delete()).
   foreignKeys: true,
   acidTransactions: true,
   // SAVEPOINT is a parser error in DuckDB 2.0.1: nested transactions
@@ -325,10 +350,33 @@ export class DuckDBSession implements DatabaseSession<"async"> {
    * SET NULL), keyed by parent table. Built by syncSchemaBody from the
    * full schema; delete() consults it to emulate the action on the
    * session path. RESTRICT needs no entry: the database enforces it.
+   * `parentCol` is the referenced column (usually the pk, but an FK
+   * may target another unique column); `schemaSource` records whether
+   * the child schema is the declared one or a coarse introspected
+   * rebuild — delete()'s undo log restores through a declared schema
+   * when it has one and flags an introspected-only level.
    */
   protected fkChildren = new Map<
     string,
-    Array<{ childTable: string; childCol: string; onDelete: string; childSchema: TableSchema }>
+    Array<{
+      childTable: string;
+      childCol: string;
+      parentCol: string;
+      onDelete: string;
+      childSchema: TableSchema;
+      schemaSource: "declared" | "introspected";
+    }>
+  >();
+  /**
+   * FKs known to be RESTRICT / NO ACTION, keyed by parent table: no
+   * cascade entry (the database rejects the parent delete), but
+   * recorded as known — from the persisted `_yatta_fk_registry` table
+   * — so delete()'s pre-flight check can tell a declared RESTRICT FK
+   * from an FK it has never seen (raw DDL outside the schema).
+   */
+  protected fkKnownRestrict = new Map<
+    string,
+    Array<{ childTable: string; childCol: string; parentCol: string; onDelete: string }>
   >();
   /**
    * Whether `fkChildren` is known-good for this connection. Set by
@@ -372,53 +420,113 @@ export class DuckDBSession implements DatabaseSession<"async"> {
    * SET NULL at all. Runs once per connection (the loaded flag); a
    * registry built by syncSchemaBody is exact and never rebuilt.
    *
-   * HONEST LIMIT — the intended action is not in the catalog. DuckDB
-   * stores every FK as bare `REFERENCES …` (delete_rule `NO ACTION`,
-   * constraint text with no `ON DELETE` clause) whether the schema
-   * declared CASCADE, SET NULL, RESTRICT, or nothing at all, so the
-   * action is inferred from the child column's nullability: a nullable
-   * child column is treated as SET NULL (the schema builder forces
-   * SET NULL columns nullable, so a real SET NULL is always caught)
-   * and a non-nullable one as CASCADE. That inference is wrong for
-   * two shapes: a nullable CASCADE column is treated as SET NULL
+   * First choice is the persisted `_yatta_fk_registry` table, written
+   * by syncSchemaBody: it records the declared action verbatim
+   * (CASCADE / SET NULL / RESTRICT / NO ACTION, with the referenced
+   * column), so the load is exact — a nullable CASCADE column deletes
+   * its children and a RESTRICT FK rejects the parent delete. The read
+   * path never writes: a ready()-only open must not create the table.
+   *
+   * HONEST LIMIT — when the table is absent (a pre-existing database
+   * that has not run syncSchema since the registry was added, an older
+   * Yatta version, raw DDL), the intended action is not in the catalog.
+   * DuckDB stores every FK as bare `REFERENCES …` (delete_rule
+   * `NO ACTION`, constraint text with no `ON DELETE` clause) whether
+   * the schema declared CASCADE, SET NULL, RESTRICT, or nothing at
+   * all, so the action is inferred from the child column's nullability:
+   * a nullable child column is treated as SET NULL (the schema builder
+   * forces SET NULL columns nullable, so a real SET NULL is always
+   * caught) and a non-nullable one as CASCADE. That inference is wrong
+   * for two shapes: a nullable CASCADE column is treated as SET NULL
    * (children survive with a null FK instead of being deleted), and
    * a plain / RESTRICT FK is treated as CASCADE when non-nullable or
    * SET NULL when nullable (a parent delete that should have been
    * rejected cascades instead). The normal ORM flow never hits this:
    * createDatabase with autoMigrate (the default) runs syncSchema on
-   * open and builds the exact registry. Only a direct-adapter open
-   * with ready() only, or autoMigrate off, relies on the inference.
+   * open and builds the exact registry (and persists it). Only a
+   * direct-adapter open with ready() only, or autoMigrate off, on a
+   * database whose first syncSchema predates the registry relies on
+   * the inference — until its next syncSchema backfills the table.
    */
   protected async ensureFkRegistryLoaded(): Promise<void> {
     if (this.fkRegistryLoaded) return;
-    const rows = (await this.run(
-      `SELECT kcu.table_name AS child_table, kcu.column_name AS child_col, ` +
-        `pkcu.table_name AS parent_table ` +
-        `FROM information_schema.referential_constraints rc ` +
-        `JOIN information_schema.key_column_usage kcu ` +
-        `ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = 'main' ` +
-        `JOIN information_schema.key_column_usage pkcu ` +
-        `ON pkcu.constraint_name = rc.unique_constraint_name AND pkcu.table_schema = 'main' ` +
-        `WHERE rc.constraint_schema = 'main';`,
+    // The persisted registry is exact: load it verbatim when present.
+    const registryRow = (await this.run(
+      `SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'main' AND table_name = '_yatta_fk_registry' LIMIT 1;`,
       [],
-      "all",
-    )) as Array<{ child_table: string; child_col: string; parent_table: string }>;
+      "get",
+    )) as { ok: number } | null;
+    if (registryRow) {
+      const rows = (await this.run(
+        `SELECT parent_table, parent_column, child_table, child_column, on_delete FROM _yatta_fk_registry;`,
+        [],
+        "all",
+      )) as Array<{
+        parent_table: string;
+        parent_column: string;
+        child_table: string;
+        child_column: string;
+        on_delete: string;
+      }>;
+      const childSchemas = new Map<string, TableSchema>();
+      for (const row of rows) {
+        if (row.on_delete === "CASCADE" || row.on_delete === "SET NULL") {
+          let childSchema = childSchemas.get(row.child_table);
+          if (!childSchema) {
+            childSchema = introspectedTableSchema(await this.introspectColumns(row.child_table));
+            childSchemas.set(row.child_table, childSchema);
+          }
+          const list = this.fkChildren.get(row.parent_table) ?? [];
+          list.push({
+            childTable: row.child_table,
+            childCol: row.child_column,
+            parentCol: row.parent_column,
+            onDelete: row.on_delete,
+            childSchema,
+            schemaSource: "introspected",
+          });
+          this.fkChildren.set(row.parent_table, list);
+        } else {
+          // RESTRICT / NO ACTION: no cascade entry, but known.
+          const list = this.fkKnownRestrict.get(row.parent_table) ?? [];
+          list.push({
+            childTable: row.child_table,
+            childCol: row.child_column,
+            parentCol: row.parent_column,
+            onDelete: row.on_delete,
+          });
+          this.fkKnownRestrict.set(row.parent_table, list);
+        }
+      }
+      this.fkRegistryLoaded = true;
+      return;
+    }
+    // No persisted registry: fall back to the catalog + nullability
+    // heuristic (see the HONEST LIMIT above).
+    const catalogFks = await this.listCatalogFks();
     const childSchemas = new Map<string, TableSchema>();
     const childColumns = new Map<string, IntrospectedColumn[]>();
-    for (const row of rows) {
-      let childSchema = childSchemas.get(row.child_table);
+    for (const row of catalogFks) {
+      let childSchema = childSchemas.get(row.childTable);
       if (!childSchema) {
-        const cols = await this.introspectColumns(row.child_table);
+        const cols = await this.introspectColumns(row.childTable);
         childSchema = introspectedTableSchema(cols);
-        childSchemas.set(row.child_table, childSchema);
-        childColumns.set(row.child_table, cols);
+        childSchemas.set(row.childTable, childSchema);
+        childColumns.set(row.childTable, cols);
       }
       const nullable =
-        childColumns.get(row.child_table)?.find((c) => c.name === row.child_col)?.nullable ?? false;
+        childColumns.get(row.childTable)?.find((c) => c.name === row.childCol)?.nullable ?? false;
       const onDelete = nullable ? "SET NULL" : "CASCADE";
-      const list = this.fkChildren.get(row.parent_table) ?? [];
-      list.push({ childTable: row.child_table, childCol: row.child_col, onDelete, childSchema });
-      this.fkChildren.set(row.parent_table, list);
+      const list = this.fkChildren.get(row.parentTable) ?? [];
+      list.push({
+        childTable: row.childTable,
+        childCol: row.childCol,
+        parentCol: row.parentCol,
+        onDelete,
+        childSchema,
+        schemaSource: "introspected",
+      });
+      this.fkChildren.set(row.parentTable, list);
     }
     this.fkRegistryLoaded = true;
   }
@@ -668,6 +776,51 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     return rows.map((r) => this.compiler.decodeRow(columnsOf(schema), r));
   }
 
+  /**
+   * Deletes all rows matching the `where` criteria, emulating the
+   * referential actions DuckDB cannot express in DDL.
+   *
+   * The cascade is planned first (BFS over the FK registry, buffering
+   * the FULL rows of every level), then a pre-flight check queries the
+   * catalog for any FK pointing at the doomed rows that the plan will
+   * not remove — including tables outside the schema (raw DDL) — and
+   * fails fast before mutating anything. Execution runs deepest-first
+   * in autocommit, and every mutation is recorded in an in-memory undo
+   * log owned by this one call: on any failure after the first
+   * mutation, the log restores the rows in reverse order (parents
+   * before children, so FKs stay valid) through session.insert /
+   * session.update, and a failure to restore is reported loudly —
+   * never a silent partial restore.
+   *
+   * Best-effort, not atomic — the honest limits:
+   *   - Concurrency: delete() holds no lock across the cascade (each
+   *     statement takes/releases the mutex individually), so an
+   *     interleaved writer can insert a row reusing a freed pk, create
+   *     a new child after planning, or delete a row the undo plan
+   *     still expects. Undo is per-row best-effort and reports the
+   *     rows it could not restore; it cannot promise atomicity. The
+   *     pre-flight check covers everything predictable — undo covers
+   *     only the residual race window.
+   *   - Reopen-path schema is coarse: on a reopen without syncSchema
+   *     the child schemas are introspected (TIMESTAMP -> TEXT,
+   *     DECIMAL -> REAL, defaults/searchability lost), so restoring a
+   *     level through one risks type/precision drift. Undo prefers the
+   *     declared schema (levels built by syncSchema) and flags an
+   *     introspected-only restore in the error it rethrows.
+   *   - A delete inside a user db.transaction() joins the ambient
+   *     session and hits the engine FK error as today: DuckDB 2.0.1's
+   *     FK check does not see rows deleted or nulled earlier in the
+   *     same transaction, so the parent DELETE always throws — and the
+   *     ambient transaction rolls everything back. Undo is skipped
+   *     there (a failed statement aborts the transaction, so undo
+   *     statements could not run either); the rollback is the
+   *     atomicity in that case.
+   *   - Engine quirk (probe-verified): updating an FK column on a row
+   *     that is itself referenced by another table's FK throws, even
+   *     though the update does not touch the referenced key. A SET
+   *     NULL step on such a row therefore throws at the UPDATE; the
+   *     undo log restores whatever ran before it.
+   */
   async delete(
     table: string,
     schema: TableSchema,
@@ -677,40 +830,351 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     // rebuild it from the catalog before consulting it, or the cascade
     // below never runs and the parent delete throws an FK error.
     await this.ensureFkRegistryLoaded();
-    // Referential actions the database cannot express (see the header):
-    // CASCADE deletes the referencing rows first, SET NULL nulls them.
-    // The child deletes go through delete()/update() themselves, so a
-    // multi-level chain cascades too. They must run BEFORE the parent
-    // delete, or the FK rejects the parent delete. RESTRICT needs no
-    // work here: the database enforces it.
-    const children = this.fkChildren.get(table);
-    if (children && children.length > 0) {
-      const pkCol = pkColumnName(schema);
-      if (pkCol !== null) {
-        const { sql: pkSql, params: pkParams } = this.compiler.compilePkSelect(
-          table,
-          columnsOf(schema),
-          pkCol,
-          where,
-        );
-        const pkRows = (await this.run(pkSql, pkParams, "all")) as { pk: unknown }[];
-        const pks = pkRows.map((r) => r.pk);
-        for (const fk of children) {
-          // Chunked: one IN list must stay under maxBindParams.
-          for (let i = 0; i < pks.length; i += 500) {
-            const chunk = pks.slice(i, i + 500);
-            const childWhere = { [fk.childCol]: { in: chunk } } as any;
-            if (fk.onDelete === "CASCADE") {
-              await this.delete(fk.childTable, fk.childSchema, childWhere);
-            } else if (fk.onDelete === "SET NULL") {
-              await this.update(fk.childTable, fk.childSchema, childWhere, { [fk.childCol]: null });
-            }
+    const pkCol = pkColumnName(schema);
+    if (pkCol === null) {
+      // Keyless table: no cascade is possible (as before) — the parent
+      // delete runs directly and the database enforces RESTRICT.
+      const { sql, params } = this.compiler.compileDelete(table, columnsOf(schema), where);
+      return (await this.run(sql, params, "run") as { changes: number }).changes;
+    }
+
+    // ── 1. Plan the full cascade closure (BFS over fkChildren) ──
+    // Full rows are buffered per level: the undo log needs the row
+    // contents, not just the pks (a SET NULL restore needs the
+    // original FK value; a delete restore needs the whole row).
+    type PlanLevel = {
+      table: string;
+      schema: TableSchema;
+      schemaSource: "declared" | "introspected";
+      rows: Record<string, unknown>[];
+      action: "root" | "CASCADE" | "SET NULL";
+      fkCol: string | null;
+    };
+    const levels: PlanLevel[] = [];
+    const rootRows = await this.selectRows(table, schema, where);
+    levels.push({ table, schema, schemaSource: "declared", rows: rootRows, action: "root", fkCol: null });
+    // Rows already planned, by table and pk, with the action that
+    // claims them: CASCADE beats SET NULL on a row reached both ways
+    // (it is deleted, not nulled), and a cycle (self-reference) must
+    // not loop forever. Root rows count as CASCADE-strength: they are
+    // being deleted.
+    const visited = new Map<string, Map<unknown, "CASCADE" | "SET NULL">>();
+    const markVisited = (t: string, pk: unknown, action: "CASCADE" | "SET NULL"): void => {
+      let m = visited.get(t);
+      if (!m) {
+        m = new Map();
+        visited.set(t, m);
+      }
+      m.set(pk, action);
+    };
+    for (const r of rootRows) markVisited(table, r[pkCol], "CASCADE");
+    for (let li = 0; li < levels.length; li++) {
+      const level = levels[li]!;
+      // A level whose table has no pk is a leaf (as before: the old
+      // code skipped the cascade when the parent had no pk) — its
+      // rows are still deleted/nulled, but their children are not
+      // planned, so a reference from below surfaces as a loud FK
+      // error instead of a silent miss.
+      if (pkColumnName(level.schema) === null) continue;
+      const children = this.fkChildren.get(level.table);
+      if (!children || level.rows.length === 0) continue;
+      // CASCADE edges first, so a row reached both ways lands in the
+      // delete set rather than the null set.
+      const ordered = [...children].sort(
+        (a, b) => (a.onDelete === "CASCADE" ? 0 : 1) - (b.onDelete === "CASCADE" ? 0 : 1),
+      );
+      for (const fk of ordered) {
+        if (fk.onDelete !== "CASCADE" && fk.onDelete !== "SET NULL") continue;
+        const parentValues = [...new Set(level.rows.map((r) => r[fk.parentCol]).filter((v) => v !== null && v !== undefined))];
+        if (parentValues.length === 0) continue;
+        const childRows = await this.selectRowsWhereIn(fk.childTable, fk.childSchema, fk.childCol, parentValues);
+        const childPkCol = pkColumnName(fk.childSchema);
+        const fresh: Record<string, unknown>[] = [];
+        for (const row of childRows) {
+          // Keyless child rows cannot be deduped by pk; they are
+          // included once per edge (their level is a leaf, so no
+          // cycle can run through them).
+          if (childPkCol === null) {
+            fresh.push(row);
+            continue;
           }
+          const pk = row[childPkCol];
+          const seen = visited.get(fk.childTable)?.get(pk);
+          if (seen === "CASCADE") continue;
+          if (seen === "SET NULL" && fk.onDelete === "CASCADE") {
+            // Upgrade: the row was claimed for nulling by an earlier
+            // edge, but this edge deletes it — move it out of every
+            // SET NULL level of the table into this CASCADE level.
+            for (const l of levels) {
+              if (l.table === fk.childTable && l.action === "SET NULL") {
+                l.rows = l.rows.filter((r) => r[childPkCol] !== pk);
+              }
+            }
+            markVisited(fk.childTable, pk, "CASCADE");
+            fresh.push(row);
+            continue;
+          }
+          if (seen === "SET NULL") continue;
+          markVisited(fk.childTable, pk, fk.onDelete);
+          fresh.push(row);
+        }
+        if (fresh.length > 0) {
+          levels.push({
+            table: fk.childTable,
+            schema: fk.childSchema,
+            schemaSource: fk.schemaSource,
+            rows: fresh,
+            action: fk.onDelete,
+            fkCol: fk.childCol,
+          });
         }
       }
     }
-    const { sql, params } = this.compiler.compileDelete(table, columnsOf(schema), where);
-    return (await this.run(sql, params, "run") as { changes: number }).changes;
+
+    // ── 2. Pre-flight: fail fast before mutating anything ──
+    // Every FK in the catalog pointing at a row the plan deletes,
+    // including tables outside the plan (raw DDL, or a table not in
+    // the passed schema), must either be covered by a planned
+    // CASCADE/SET NULL edge on the same (child table, child column,
+    // parent table, parent column) or have no referencing row that
+    // the plan will not remove/null. Rows the plan deletes or nulls
+    // never block; anything else does.
+    const catalogFks = await this.listCatalogFks();
+    if (catalogFks.length > 0) {
+      const deletedByTable = new Map<string, Record<string, unknown>[]>();
+      for (const level of levels) {
+        if (level.action !== "root" && level.action !== "CASCADE") continue;
+        const arr = deletedByTable.get(level.table) ?? [];
+        arr.push(...level.rows);
+        deletedByTable.set(level.table, arr);
+      }
+      // Pks of rows the plan will delete (root + CASCADE) or null
+      // (SET NULL), per table: none of them block a parent delete.
+      const plannedPks = new Map<string, { pkCol: string; values: Set<unknown> }>();
+      for (const level of levels) {
+        const pkColL = pkColumnName(level.schema);
+        if (pkColL === null) continue;
+        let entry = plannedPks.get(level.table);
+        if (!entry) {
+          entry = { pkCol: pkColL, values: new Set() };
+          plannedPks.set(level.table, entry);
+        }
+        for (const r of level.rows) entry.values.add(r[pkColL]);
+      }
+      const plannedEdges = new Set<string>();
+      for (const [parentTable, fks] of this.fkChildren) {
+        for (const fk of fks) {
+          plannedEdges.add(`${fk.childTable}|${fk.childCol}|${parentTable}|${fk.parentCol}`);
+        }
+      }
+      const q = (s: string): string => `"${s.replace(/"/g, '""')}"`;
+      for (const fk of catalogFks) {
+        const doomed = deletedByTable.get(fk.parentTable);
+        if (!doomed || doomed.length === 0) continue;
+        if (plannedEdges.has(`${fk.childTable}|${fk.childCol}|${fk.parentTable}|${fk.parentCol}`)) continue;
+        const values = [...new Set(doomed.map((r) => r[fk.parentCol]).filter((v) => v !== null && v !== undefined))];
+        if (values.length === 0) continue;
+        let childPk: string | null = plannedPks.get(fk.childTable)?.pkCol ?? null;
+        if (!childPk) {
+          childPk = (await this.introspectColumns(fk.childTable)).find((c) => c.primaryKey)?.name ?? null;
+        }
+        const plannedSet = plannedPks.get(fk.childTable)?.values;
+        let blocking = false;
+        for (let i = 0; i < values.length && !blocking; i += 500) {
+          const chunk = values.slice(i, i + 500);
+          const placeholders = chunk.map((_, j) => `$${j + 1}`).join(", ");
+          const rows = childPk
+            ? ((await this.run(
+                `SELECT ${q(childPk)} AS "pk" FROM ${q(fk.childTable)} WHERE ${q(fk.childCol)} IN (${placeholders});`,
+                chunk,
+                "all",
+              )) as { pk: unknown }[])
+            : ((await this.run(
+                `SELECT 1 AS "pk" FROM ${q(fk.childTable)} WHERE ${q(fk.childCol)} IN (${placeholders}) LIMIT 1;`,
+                chunk,
+                "all",
+              )) as { pk: unknown }[]);
+          for (const row of rows) {
+            if (plannedSet && plannedSet.has(row.pk)) continue;
+            blocking = true;
+            break;
+          }
+        }
+        if (blocking) {
+          const knownEntry = this.fkKnownRestrict
+            .get(fk.parentTable)
+            ?.find((e) => e.childTable === fk.childTable && e.childCol === fk.childCol);
+          throw new YattaError(
+            `Refusing to delete from "${table}": "${fk.childTable}"."${fk.childCol}" still references "${fk.parentTable}"` +
+              `${knownEntry ? ` (a declared ${knownEntry.onDelete} FK)` : " (an FK outside the declared schema)"}` +
+              ` — delete or reassign those rows first. Nothing was deleted.`,
+          );
+        }
+      }
+    }
+
+    // ── 3. Execute deepest-first, recording every mutation ──
+    type DeleteMutation =
+      | { kind: "delete"; table: string; schema: TableSchema; schemaSource: "declared" | "introspected"; rows: Record<string, unknown>[] }
+      | { kind: "null"; table: string; schema: TableSchema; schemaSource: "declared" | "introspected"; fkCol: string; rows: Record<string, unknown>[] };
+    const mutations: DeleteMutation[] = [];
+    let deleted = 0;
+    try {
+      for (let li = levels.length - 1; li >= 1; li--) {
+        const level = levels[li]!;
+        if (level.rows.length === 0) continue;
+        const levelPk = pkColumnName(level.schema);
+        const keyCol = levelPk ?? level.fkCol!;
+        const keys = level.rows.map((r) => r[keyCol]);
+        for (let i = 0; i < keys.length; i += 500) {
+          const chunkKeys = keys.slice(i, i + 500);
+          const chunkRows = level.rows.slice(i, i + 500);
+          if (level.action === "CASCADE") {
+            const { sql, params } = this.compiler.compileDelete(level.table, columnsOf(level.schema), {
+              [keyCol]: { in: chunkKeys },
+            } as any);
+            await this.run(sql, params, "run");
+            mutations.push({ kind: "delete", table: level.table, schema: level.schema, schemaSource: level.schemaSource, rows: chunkRows });
+          } else {
+            await this.update(
+              level.table,
+              level.schema,
+              { [keyCol]: { in: chunkKeys } } as any,
+              { [level.fkCol!]: null },
+            );
+            mutations.push({ kind: "null", table: level.table, schema: level.schema, schemaSource: level.schemaSource, fkCol: level.fkCol!, rows: chunkRows });
+          }
+        }
+      }
+      const { sql, params } = this.compiler.compileDelete(table, columnsOf(schema), where);
+      deleted = (await this.run(sql, params, "run") as { changes: number }).changes;
+    } catch (err) {
+      // Inside a user transaction there is nothing to undo: the failed
+      // statement aborts the transaction, so undo statements could not
+      // run either — the ambient rollback is the atomicity there.
+      if (!this.inTransaction && mutations.length > 0) {
+        const { unrestored, introspectedTables } = await this.undoDeleteMutations(mutations);
+        const base = (err as Error)?.message ?? String(err);
+        if (unrestored.length > 0) {
+          const detail = unrestored
+            .slice(0, 5)
+            .map((u) => `"${u.table}" pk=${String(u.pk)} (${u.reason})`)
+            .join("; ");
+          throw new YattaError(
+            `Delete from "${table}" failed (${base}) and the undo log could not restore ${unrestored.length} row(s): ${detail}` +
+              `${unrestored.length > 5 ? `; and ${unrestored.length - 5} more` : ""}. ` +
+              `The database may be left partially deleted — inspect the rows above.`,
+          );
+        }
+        const restored = mutations.reduce((n, m) => n + m.rows.length, 0);
+        const drift =
+          introspectedTables.length > 0
+            ? ` Rows in ${introspectedTables.map((t) => `"${t}"`).join(", ")} were restored through an introspected schema, so their types may have drifted.`
+            : "";
+        throw new YattaError(
+          `Delete from "${table}" failed (${base}). The undo log restored all ${restored} mutated row(s); the database is unchanged.${drift}`,
+        );
+      }
+      throw err;
+    }
+    return deleted;
+  }
+
+  /**
+   * Every FK in the database from the catalog: child table/column and
+   * parent table/column. Includes raw-DDL FKs the registry never
+   * sees — the pre-flight check's source of truth.
+   */
+  private async listCatalogFks(): Promise<
+    Array<{ childTable: string; childCol: string; parentTable: string; parentCol: string }>
+  > {
+    const rows = (await this.run(
+      `SELECT kcu.table_name AS child_table, kcu.column_name AS child_col, ` +
+        `pkcu.table_name AS parent_table, pkcu.column_name AS parent_col ` +
+        `FROM information_schema.referential_constraints rc ` +
+        `JOIN information_schema.key_column_usage kcu ` +
+        `ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = 'main' ` +
+        `JOIN information_schema.key_column_usage pkcu ` +
+        `ON pkcu.constraint_name = rc.unique_constraint_name AND pkcu.table_schema = 'main' ` +
+        `WHERE rc.constraint_schema = 'main';`,
+      [],
+      "all",
+    )) as Array<{ child_table: string; child_col: string; parent_table: string; parent_col: string }>;
+    return rows.map((r) => ({
+      childTable: r.child_table,
+      childCol: r.child_col,
+      parentTable: r.parent_table,
+      parentCol: r.parent_col,
+    }));
+  }
+
+  /** Full decoded rows matching a `where` filter. */
+  private async selectRows(
+    table: string,
+    schema: TableSchema,
+    where: WhereClause<any>,
+  ): Promise<Record<string, unknown>[]> {
+    const { sql, params } = this.compiler.compileSelect(table, columnsOf(schema), { where });
+    const rows = (await this.run(sql, params, "all")) as Record<string, unknown>[];
+    return rows.map((r) => this.compiler.decodeRow(columnsOf(schema), r));
+  }
+
+  /** Full decoded rows whose `col` is in `values` (chunked at 500 per IN list). */
+  private async selectRowsWhereIn(
+    table: string,
+    schema: TableSchema,
+    col: string,
+    values: unknown[],
+  ): Promise<Record<string, unknown>[]> {
+    const out: Record<string, unknown>[] = [];
+    for (let i = 0; i < values.length; i += 500) {
+      const chunk = values.slice(i, i + 500);
+      out.push(...(await this.selectRows(table, schema, { [col]: { in: chunk } } as any)));
+    }
+    return out;
+  }
+
+  /**
+   * Replays the undo log in reverse order (parents before children, so
+   * FKs stay valid): deleted rows are re-inserted with their explicit
+   * ids through session.insert — the sequence follows via the identity
+   * sync — and nulled rows get their original FK value back through
+   * session.update. Per-row try/catch: one unrestorable row must not
+   * stop the rest. Returns the rows that could not be restored and the
+   * tables restored through an introspected schema.
+   */
+  private async undoDeleteMutations(
+    mutations: Array<
+      | { kind: "delete"; table: string; schema: TableSchema; schemaSource: "declared" | "introspected"; rows: Record<string, unknown>[] }
+      | { kind: "null"; table: string; schema: TableSchema; schemaSource: "declared" | "introspected"; fkCol: string; rows: Record<string, unknown>[] }
+    >,
+  ): Promise<{ unrestored: Array<{ table: string; pk: unknown; reason: string }>; introspectedTables: string[] }> {
+    const unrestored: Array<{ table: string; pk: unknown; reason: string }> = [];
+    const introspected = new Set<string>();
+    for (let i = mutations.length - 1; i >= 0; i--) {
+      const m = mutations[i]!;
+      if (m.schemaSource === "introspected") introspected.add(m.table);
+      const pkColM = pkColumnName(m.schema);
+      for (const row of m.rows) {
+        try {
+          if (m.kind === "delete") {
+            await this.insert(m.table, m.schema, row);
+          } else {
+            if (pkColM === null) {
+              throw new YattaError(`Cannot restore a SET NULL on "${m.table}": the table has no primary key.`);
+            }
+            await this.update(m.table, m.schema, { [pkColM]: row[pkColM] } as any, { [m.fkCol]: row[m.fkCol] });
+          }
+        } catch (err) {
+          unrestored.push({
+            table: m.table,
+            pk: pkColM !== null ? row[pkColM] : null,
+            reason: (err as Error)?.message ?? String(err),
+          });
+        }
+      }
+    }
+    return { unrestored, introspectedTables: [...introspected] };
   }
 
   async upsert(
@@ -765,6 +1229,13 @@ export class DuckDBSession implements DatabaseSession<"async"> {
   // token) pairs that match — smaller rank = more relevant, matching
   // the FTS5 bm25 convention — computed by reusing each bound
   // placeholder in the SELECT list (DuckDB lets one $n appear twice).
+  // One placeholder is minted per distinct LIKE pattern, shared across
+  // columns, groups, and the rank expression: minting one per
+  // (column, token) pair blew past maxBindParams on a wide schema
+  // times a long synonym-expanded query. The rank sum is parenthesised
+  // as a balanced binary tree, not a flat chain: a flat `CASE + CASE
+  // + ...` nests one parser level per term and ~1000 pairs exceeded
+  // DuckDB's max_expression_depth of 1000.
 
   async search(
     table: string,
@@ -813,7 +1284,22 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     const searchCols = restricted ?? cols;
     const params: unknown[] = [];
     let nextParam = 1;
-    const ph = (): string => this.dialect.placeholder(nextParam++);
+    // One placeholder per distinct LIKE pattern, shared across columns,
+    // groups, and the rank expression: the same token value was bound
+    // once per (column, token) pair, so a wide schema times a long
+    // synonym-expanded query minted cols x tokens params (1000 for 10
+    // cols x 10 tokens x 5 alternatives x 2 tokens/phrase) and blew
+    // past maxBindParams — and past DuckDB's expression-depth limit in
+    // the rank sum — for only ~50 unique values.
+    const patternPlaceholders = new Map<string, string>();
+    const phFor = (pattern: string): string => {
+      const existing = patternPlaceholders.get(pattern);
+      if (existing) return existing;
+      const placeholder = this.dialect.placeholder(nextParam++);
+      patternPlaceholders.set(pattern, placeholder);
+      params.push(pattern);
+      return placeholder;
+    };
     /** One (column, token) test, reused by both the WHERE and the rank sum. */
     const matchCells: Array<{ col: string; placeholder: string }> = [];
     const groupPredicates: string[] = [];
@@ -826,8 +1312,7 @@ export class DuckDBSession implements DatabaseSession<"async"> {
         for (const col of searchCols) {
           const qc = this.dialect.quoteIdent(col);
           const tokenPreds = phrase.map((tok) => {
-            const placeholder = ph();
-            params.push(`%${escapeLike(tok)}%`);
+            const placeholder = phFor(`%${escapeLike(tok)}%`);
             matchCells.push({ col: qc, placeholder });
             return `${qc} ILIKE ${placeholder} ESCAPE '\\'`;
           });
@@ -841,9 +1326,19 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     if (groupPredicates.length === 0) return [];
 
     const searchPred = groupPredicates.length > 1 ? `(${groupPredicates.join(" AND ")})` : groupPredicates[0]!;
+    // Balanced sum: a flat `CASE + CASE + ...` chain nests one level
+    // per term in the parser, so ~1000 (column, token) pairs exceeded
+    // DuckDB's max_expression_depth of 1000 even with shared
+    // placeholders. Pairing terms into a binary tree keeps the depth
+    // logarithmic and the rank identical (integer addition).
+    const sumBalanced = (terms: string[]): string => {
+      if (terms.length === 1) return terms[0]!;
+      const mid = Math.ceil(terms.length / 2);
+      return `(${sumBalanced(terms.slice(0, mid))} + ${sumBalanced(terms.slice(mid))})`;
+    };
     const rankExpr =
       matchCells.length > 0
-        ? `(-(${matchCells.map((c) => `CASE WHEN ${c.col} ILIKE ${c.placeholder} THEN 1 ELSE 0 END`).join(" + ")}))`
+        ? `(-${sumBalanced(matchCells.map((c) => `CASE WHEN ${c.col} ILIKE ${c.placeholder} THEN 1 ELSE 0 END`))})`
         : "0";
     const { clause: userClause, params: userParams } = this.compiler.compileWhere(
       table,
@@ -1134,16 +1629,74 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
     // every sync, so a schema change cannot leave stale actions.
     // This registry is exact (it comes from the declared schema), so
     // the catalog rebuild in ensureFkRegistryLoaded must not run over it.
+    // RESTRICT / no-action FKs get no cascade entry (the database
+    // enforces them) but are recorded in fkKnownRestrict and persisted
+    // below, so a reopen can tell them apart from "no FK".
     this.fkChildren.clear();
+    this.fkKnownRestrict.clear();
     this.fkRegistryLoaded = true;
+    const fkRegistryRows: Array<{
+      parentTable: string;
+      parentCol: string;
+      childTable: string;
+      childCol: string;
+      onDelete: string;
+    }> = [];
     for (const [childTable, childDef] of Object.entries(schema)) {
       for (const [childCol, builder] of Object.entries(childDef)) {
         const ref = builder.def.references;
-        if (!ref || !ref.onDelete || ref.onDelete === "RESTRICT") continue;
-        const list = this.fkChildren.get(ref.table) ?? [];
-        list.push({ childTable, childCol, onDelete: ref.onDelete, childSchema: childDef });
-        this.fkChildren.set(ref.table, list);
+        if (!ref) continue;
+        const onDelete = ref.onDelete ?? "NO ACTION";
+        fkRegistryRows.push({
+          parentTable: ref.table,
+          parentCol: ref.column,
+          childTable,
+          childCol,
+          onDelete,
+        });
+        if (onDelete === "CASCADE" || onDelete === "SET NULL") {
+          const list = this.fkChildren.get(ref.table) ?? [];
+          list.push({
+            childTable,
+            childCol,
+            parentCol: ref.column,
+            onDelete,
+            childSchema: childDef,
+            schemaSource: "declared",
+          });
+          this.fkChildren.set(ref.table, list);
+        } else {
+          const list = this.fkKnownRestrict.get(ref.table) ?? [];
+          list.push({ childTable, childCol, parentCol: ref.column, onDelete });
+          this.fkKnownRestrict.set(ref.table, list);
+        }
       }
+    }
+
+    // Persist the FK registry (same class of internal table as
+    // _yatta_migrations; hidden from listTables). Wholesale rewrite
+    // per sync — no stale rows on schema change — inside the sync
+    // transaction, so it lands atomically with the DDL. RESTRICT and
+    // no-action FKs are recorded explicitly: without them a reopen
+    // could not tell "RESTRICT FK" from "no FK". FKs declared in raw
+    // DDL outside the schema are NOT recorded here; they stay visible
+    // only via the catalog at delete time (the pre-flight check).
+    await this.run(
+      `CREATE TABLE IF NOT EXISTS "_yatta_fk_registry" (` +
+        `"parent_table" TEXT NOT NULL, "parent_column" TEXT NOT NULL, ` +
+        `"child_table" TEXT NOT NULL, "child_column" TEXT NOT NULL, ` +
+        `"on_delete" TEXT NOT NULL, ` +
+        `PRIMARY KEY ("parent_table", "parent_column", "child_table", "child_column"));`,
+      [],
+      "run",
+    );
+    await this.run(`DELETE FROM "_yatta_fk_registry";`, [], "run");
+    for (const r of fkRegistryRows) {
+      await this.run(
+        `INSERT INTO "_yatta_fk_registry" ("parent_table", "parent_column", "child_table", "child_column", "on_delete") VALUES ($1, $2, $3, $4, $5);`,
+        [r.parentTable, r.parentCol, r.childTable, r.childCol, r.onDelete],
+        "run",
+      );
     }
 
     // Migration log. Its id is a sequence default like any col.id().
@@ -1240,10 +1793,10 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
     return this.dialect.decodeValue(row?.c ?? 0, undefined) as number;
   }
 
-  /** User tables (internal tables — the migration log — are excluded). */
+  /** User tables (internal tables — the migration log and the FK registry — are excluded). */
   async listTables(): Promise<string[]> {
     const rows = (await this.run(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_type = 'BASE TABLE' AND table_name <> '_yatta_migrations' ORDER BY table_name;`,
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_type = 'BASE TABLE' AND table_name <> '_yatta_migrations' AND table_name <> '_yatta_fk_registry' ORDER BY table_name;`,
       [],
       "all",
     )) as { table_name: string }[];
@@ -1403,8 +1956,10 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
     await this.readyPromise;
     // The restored file may carry a different schema: the FK registry
     // built from the old file must not survive the swap. The next
-    // delete() rebuilds it from the restored file's catalog.
+    // delete() rebuilds it from the restored file's catalog (or its
+    // persisted _yatta_fk_registry table, when the backup has one).
     this.fkChildren.clear();
+    this.fkKnownRestrict.clear();
     this.fkRegistryLoaded = false;
   }
 

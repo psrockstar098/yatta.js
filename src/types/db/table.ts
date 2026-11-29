@@ -1002,14 +1002,20 @@ export class Table<
             // time). The session delete therefore runs in autocommit,
             // exactly as a direct session.delete() call does — which
             // is the documented, working session behaviour. The
-            // trade-off is atomicity: the cascade commits child by
-            // child, so a failure at the parent (e.g. a RESTRICT
-            // reference from a table outside the registry) leaves
-            // already-deleted children deleted instead of rolling
-            // back. The same limit applies to a cascade attempted
-            // inside a user transaction on DuckDB: db.session is then
-            // the ambient transaction session, so the engine limit
-            // hits and the FK error surfaces as it does today.
+            // trade-off is atomicity: the cascade is best-effort
+            // atomic via the session's undo log, not a transaction —
+            // delete() plans the full closure, pre-flights the catalog
+            // for references the plan will not remove (so a RESTRICT
+            // reference from a table outside the registry fails fast
+            // before anything is deleted), and restores the rows
+            // already mutated when a failure lands mid-flight, naming
+            // any rows it could not restore. It still cannot promise
+            // atomicity under a concurrent writer. The same limit
+            // applies to a cascade attempted inside a user transaction
+            // on DuckDB: db.session is then the ambient transaction
+            // session, so the engine limit hits and the FK error
+            // surfaces as it does today (the ambient rollback is the
+            // atomicity there; the undo log does not run).
             if (this.db.adapter.capabilities.referentialActions === "emulated" && this.schema) {
               return chainResult(
                 this.db.mode,

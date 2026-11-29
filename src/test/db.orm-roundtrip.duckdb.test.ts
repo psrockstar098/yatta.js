@@ -166,6 +166,34 @@ describe("DuckDB ORM round-trip (public surface) explicit ids", () => {
       await fresh.close();
     }
   }, 60000);
+
+  it("an explicit id of 0 or negative on an empty table succeeds instead of throwing a setval error", async () => {
+    const fresh: DB = await createDatabase({ driver: "duckdb", path: ":memory:", schema, forceNew: true });
+    try {
+      // The sequence's MINVALUE is 1, so setval(seq, MAX(id)) threw when
+      // MAX(id) was 0 (or negative) — the sync must clamp to 1.
+      const zero = await fresh.users.insert({ id: 0, name: "Zero", bio: "id zero", age: 20, active: true });
+      expect(zero.id).toBe(0);
+      // setval(seq, 1) makes the next auto id 2 (setval sets the last
+      // value, as on PGlite): 1 is skipped, never collided with.
+      const next = await fresh.users.insert({ name: "Next", bio: "auto id follows", age: 21, active: true });
+      expect(next.id).toBe(2);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+
+  it("an explicit negative id on an empty table succeeds and the next auto id follows the clamp", async () => {
+    const fresh: DB = await createDatabase({ driver: "duckdb", path: ":memory:", schema, forceNew: true });
+    try {
+      const neg = await fresh.users.insert({ id: -3, name: "Neg", bio: "id minus three", age: 20, active: true });
+      expect(neg.id).toBe(-3);
+      const next = await fresh.users.insert({ name: "Next", bio: "auto id follows", age: 21, active: true });
+      expect(next.id).toBe(2);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
 });
 
 describe("DuckDB ORM round-trip (public surface) insertMany", () => {
