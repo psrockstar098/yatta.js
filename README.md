@@ -97,13 +97,13 @@ Bun's `smol` heap. Queued tasks are micro-batched — up to 32 per IPC message
 <!-- BENCHMARKS:START -->
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
-| Yatta     |      63,194 |     1.00x |     7% | 1.40ms | 3.06ms | 3.74ms |
-| Raw Bun   |      52,066 |     0.82x |    10% | 1.64ms | 3.57ms | 4.64ms |
-| Hono      |      56,929 |     0.90x |     9% | 1.52ms | 3.38ms | 4.12ms |
-| Elysia    |      52,351 |     0.83x |    21% | 1.65ms | 3.81ms | 4.91ms |
-| Express   |      30,964 |     0.49x |    17% | 3.00ms | 6.04ms | 7.22ms |
-| Fastify   |      39,667 |     0.63x |    10% | 2.27ms | 4.71ms | 6.23ms |
-| Koa       |      34,958 |     0.55x |    25% | 2.72ms | 5.15ms | 6.80ms |
+| Yatta     |      69,239 |     1.00x |    13% | 1.50ms | 2.97ms | 3.36ms |
+| Raw Bun   |      55,921 |     0.81x |     6% | 1.59ms | 3.46ms | 3.55ms |
+| Hono      |      68,260 |     0.99x |    12% | 1.30ms | 2.09ms | 2.88ms |
+| Elysia    |      63,685 |     0.92x |    30% | 1.38ms | 3.18ms | 3.39ms |
+| Express   |      37,919 |     0.55x |     4% | 2.57ms | 4.63ms | 6.32ms |
+| Fastify   |      47,848 |     0.69x |     2% | 2.05ms | 3.46ms | 5.46ms |
+| Koa       |      38,901 |     0.56x |    20% | 2.72ms | 4.08ms | 5.66ms |
 <!-- BENCHMARKS:END -->
 
 `GET /json` head-to-head, 20,000 requests at 100 concurrent connections.
