@@ -16,9 +16,25 @@
 // Honest limits, stated here because they shape what the tool promises:
 //
 // - The target must be empty. A non-empty target is refused unless
-//   `force: true`, and force wipes each target table inside that
-//   table's own copy transaction (logged per table) — it never merges
-//   or overwrites row by row, and a failed table rolls its wipe back.
+//   `force: true`, and force wipes the target tables first in a separate
+//   pre-flight pass, children-first (one transaction on native drivers;
+//   outside any transaction on drivers whose delete cannot run inside
+//   one, such as DuckDB) — it never merges or overwrites row by row.
+//   A failed force run restores the wiped rows from an undo buffer (see
+//   below), so the target ends up as it was before the run. A failed
+//   table still rolls back its own copy.
+// - Undo log (force runs only). Before wiping, the migrator buffers the
+//   target's pre-existing rows (at most 10,000 — a force run over that
+//   is refused rather than wiping unrestorably) and restores them if a
+//   later step fails: current rows cleared children-first, buffered rows
+//   re-inserted parents-first with explicit ids through the public
+//   insert. Limits, stated honestly: restore is itself non-atomic
+//   (one transaction per table, so a failure mid-restore leaves a
+//   partial restore, reported loudly in the thrown error); the id
+//   sequence is restored only approximately (the MAX-based sync leaves
+//   no collisions, but gaps are possible); and the closure check covers
+//   schema tables only — a table outside the schema that
+//   cascade-references a wiped table is not visible to the migrator.
 // - Vectors are NOT copied. They live in side tables the portable ORM
 //   cannot see (`_yatta_vector_collections`), so a source that holds
 //   vector collections is refused outright — never silently left behind.
@@ -26,7 +42,11 @@
 //   with an explicit id advances the session's identity sync (PGlite,
 //   DuckDB, SurrealDB), so after copying ids 40–42 the next
 //   auto-generated id is 43 — verified per driver in db.migrate.test.ts.
-//   SQLite and Turso always did this natively.
+//   SQLite and Turso always did this natively. The sync runs once per
+//   table, not once per row: copy inserts carry an internal skip flag
+//   and one MAX-based sync runs at the end of the table's transaction
+//   (same end state, O(1) statements per table — verified by the
+//   statement-count test in db.migrate.test.ts).
 // - Rows arrive as they were. `findMany` returns only schema columns
 //   (no driver-internal columns leak into rows), and explicit nulls in
 //   nullable columns round-trip as null on every driver, so the copy
@@ -44,6 +64,8 @@ import type { AsyncTypedDatabase, TypedDatabase } from "./factory";
 export const DEFAULT_MIGRATE_BATCH_SIZE = 500;
 /** How many rows the verification pass compares field by field per table (counts cover the rest). */
 export const MIGRATE_SAMPLE_ROWS = 10;
+/** Maximum pre-existing target rows a force run buffers for its undo log (see the header comment). Over this, force is refused. */
+export const MAX_MIGRATE_UNDO_ROWS = 10_000;
 /** The vectors module's registry table: its presence means the source holds vector collections. */
 const VECTOR_REGISTRY_TABLE = "_yatta_vector_collections";
 
@@ -93,7 +115,12 @@ export interface MigrationReport {
 /** A database proxy as the migrator sees it: tables as properties, plus the YattaDB fields it reads. */
 type AnyDb = Record<string, any> & {
   mode?: unknown;
-  adapter?: { driver?: unknown; listTables?: () => unknown; path?: unknown };
+  adapter?: {
+    driver?: unknown;
+    listTables?: () => unknown;
+    path?: unknown;
+    capabilities?: { referentialActions?: unknown };
+  };
   transaction?: (fn: (tx: AnyDb) => unknown) => unknown;
 };
 
@@ -291,11 +318,16 @@ function orderSelfRefRows(
  * parent's still inserts after the parent. All other tables keep
  * streaming / plain buffering.
  *
- * `wipeFirst` (force runs only) deletes the target table's existing rows
- * inside this same transaction, immediately before copying — so a failed
- * table rolls its wipe back with it instead of destroying pre-existing
- * target data up front. The wipe runs after the self-ref sort, so a
- * cycle failure never reaches it.
+ * The wipe is NOT here: it runs in a separate pre-flight pass
+ * (children-first, see wipeTargetTables). Wiping inside this
+ * transaction used to fail three ways — a RESTRICT parent threw, a
+ * CASCADE child outside the run was silently destroyed, and DuckDB's
+ * emulated delete cannot run inside a transaction at all.
+ *
+ * The id sequence is synced once per table, not once per row: inserts
+ * carry the internal skip flag and one MAX-based sync runs at the end
+ * of this transaction (see syncIdentityOnce) — same end state, O(1)
+ * statements per table.
  */
 async function copyTable(
   source: AnyDb,
@@ -304,7 +336,6 @@ async function copyTable(
   tableSchema: TableSchema,
   batchSize: number,
   onProgress?: MigrationOptions["onProgress"],
-  wipeFirst?: boolean,
 ): Promise<{ copied: number; batches: number }> {
   const pk = primaryKeyColumn(tableSchema);
   const selfCols = selfRefColumns(tableSchema, table);
@@ -313,16 +344,14 @@ async function copyTable(
   let batches = 0;
 
   const writeRow = async (tx: AnyDb, row: Record<string, unknown>): Promise<void> => {
-    await tx[table].insert(row);
+    await tx[table].insert(row, { skipIdentitySync: true });
   };
 
   if (dbMode(target) === "sync") {
     let rows = (await source[table].findMany({ orderBy: [{ [pk]: "asc" }] })) as Record<string, unknown>[];
     if (selfCols.length > 0) rows = orderSelfRefRows(rows, pk, selfCols, table);
+    const explicitRow = rows.find((r) => r[pk] !== undefined);
     (target.transaction as (fn: (tx: AnyDb) => unknown) => unknown)((tx) => {
-      if (wipeFirst) {
-        void (tx[table].delete({ where: {}, allowAll: true }) as unknown);
-      }
       // Chunk the buffered rows inside the single transaction so
       // `batches` and per-batch progress match the batchSize, exactly
       // like the async path — the loop is the batch, one chunk at a time.
@@ -330,12 +359,13 @@ async function copyTable(
       for (let i = 0; i < rows.length; i += batchSize) {
         const chunk = rows.slice(i, i + batchSize);
         for (const row of chunk) {
-          void (tx[table].insert(row) as unknown);
+          void (tx[table].insert(row, { skipIdentitySync: true }) as unknown);
         }
         done += chunk.length;
         batches += 1;
         onProgress?.({ phase: "batch", table, copied: done, sourceCount });
       }
+      void syncIdentityOnce(tx, table, tableSchema, explicitRow);
     });
     copied = rows.length;
   } else {
@@ -347,9 +377,7 @@ async function copyTable(
           orderBy: [{ [pk]: "asc" }],
         })) as Record<string, unknown>[];
         const ordered = orderSelfRefRows(all, pk, selfCols, table);
-        if (wipeFirst) {
-          await tx[table].delete({ where: {}, allowAll: true });
-        }
+        const explicitRow = ordered.find((r) => r[pk] !== undefined);
         for (let i = 0; i < ordered.length; i += batchSize) {
           const chunk = ordered.slice(i, i + batchSize);
           for (const row of chunk) await writeRow(tx, row);
@@ -357,10 +385,9 @@ async function copyTable(
           batches += 1;
           onProgress?.({ phase: "batch", table, copied, sourceCount });
         }
+        await syncIdentityOnce(tx, table, tableSchema, explicitRow);
       } else {
-        if (wipeFirst) {
-          await tx[table].delete({ where: {}, allowAll: true });
-        }
+        let explicitRow: Record<string, unknown> | undefined;
         let skip = 0;
         for (;;) {
           const rows = (await source[table].findMany({
@@ -369,12 +396,14 @@ async function copyTable(
             skip,
           })) as Record<string, unknown>[];
           if (rows.length === 0) break;
+          if (explicitRow === undefined) explicitRow = rows.find((r) => r[pk] !== undefined);
           for (const row of rows) await writeRow(tx, row);
           skip += rows.length;
           copied += rows.length;
           batches += 1;
           onProgress?.({ phase: "batch", table, copied, sourceCount });
         }
+        await syncIdentityOnce(tx, table, tableSchema, explicitRow);
       }
     });
   }
@@ -385,6 +414,196 @@ async function copyTable(
     );
   }
   return { copied, batches };
+}
+
+/**
+ * One identity sync for a table's copied rows, on the transaction
+ * session (`tx.session` is the active transaction session inside a
+ * `transaction()` callback). `explicitRow` is any copied row carrying
+ * an explicit id — the sync itself reads MAX(id) off the table, so the
+ * value only has to be defined, not maximal. No-op when there is no
+ * such row, or when the session has no sync hook (SQLite, Turso).
+ * Returns the sync's result (a Promise on async targets) so callers
+ * await it inside the transaction; sync targets have no hook and get
+ * `undefined` back.
+ */
+function syncIdentityOnce(
+  tx: AnyDb,
+  table: string,
+  tableSchema: TableSchema,
+  explicitRow: Record<string, unknown> | undefined,
+): unknown {
+  if (explicitRow === undefined) return undefined;
+  const session = (tx as AnyDb).session as { syncIdentityAfterInsert?: unknown } | undefined;
+  const sync = session?.syncIdentityAfterInsert;
+  if (typeof sync !== "function") return undefined;
+  return (sync as (t: string, s: TableSchema, r: Record<string, unknown>) => unknown).call(session, table, tableSchema, explicitRow);
+}
+
+/**
+ * Wipe the target's pre-existing rows for `tables` (given in migration
+ * order), children-first, in a separate pass BEFORE any copying — never
+ * inside a copy transaction. Children first means no foreign key can
+ * fire while wiping: a RESTRICT parent deletes cleanly once its
+ * children are gone, and a CASCADE child is already empty when its
+ * parent is wiped, so no cascade fires.
+ *
+ * Native drivers run the whole pass in a single transaction (an
+ * all-or-nothing wipe). Emulated drivers (DuckDB: the database cannot
+ * express referential actions in DDL, so the adapter emulates them in
+ * `session.delete()`) must wipe outside a transaction — the emulation
+ * cannot run inside one on DuckDB 2.0.1, so each table is deleted in
+ * autocommit through the public `Table.delete`, exactly as a direct
+ * session delete runs. The trade-off is atomicity: a failure partway
+ * through an emulated wipe leaves the earlier tables wiped — which is
+ * what the undo log exists to repair.
+ */
+async function wipeTargetTables(target: AnyDb, tablesInOrder: string[]): Promise<void> {
+  const reversed = [...tablesInOrder].reverse();
+  if (reversed.length === 0) return;
+  if (dbMode(target) === "sync") {
+    (target.transaction as (fn: (tx: AnyDb) => unknown) => unknown)((tx) => {
+      for (const table of reversed) {
+        void (tx[table].delete({ where: {}, allowAll: true }) as unknown);
+      }
+    });
+    return;
+  }
+  if (target.adapter?.capabilities?.referentialActions === "emulated") {
+    for (const table of reversed) {
+      await target[table].delete({ where: {}, allowAll: true });
+    }
+    return;
+  }
+  await (target.transaction as (fn: (tx: AnyDb) => Promise<void>) => Promise<void>)(async (tx) => {
+    for (const table of reversed) {
+      await tx[table].delete({ where: {}, allowAll: true });
+    }
+  });
+}
+
+/**
+ * Re-insert buffered pre-existing rows for one table, inside one
+ * transaction, with the identity sync batched (one sync for the whole
+ * table — see syncIdentityOnce). Used by the undo log only.
+ */
+async function insertBufferedRows(
+  target: AnyDb,
+  table: string,
+  tableSchema: TableSchema,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const pk = primaryKeyColumn(tableSchema);
+  const explicitRow = rows.find((r) => r[pk] !== undefined);
+  if (dbMode(target) === "sync") {
+    (target.transaction as (fn: (tx: AnyDb) => unknown) => unknown)((tx) => {
+      for (const row of rows) {
+        void (tx[table].insert(row, { skipIdentitySync: true }) as unknown);
+      }
+      void syncIdentityOnce(tx, table, tableSchema, explicitRow);
+    });
+    return;
+  }
+  await (target.transaction as (fn: (tx: AnyDb) => Promise<void>) => Promise<void>)(async (tx) => {
+    for (const row of rows) {
+      await tx[table].insert(row, { skipIdentitySync: true });
+    }
+    await syncIdentityOnce(tx, table, tableSchema, explicitRow);
+  });
+}
+
+/** Whether two row sets hold the same rows (multiset compare after canonicalization). */
+function sameRowMultiset(a: Record<string, unknown>[], b: Record<string, unknown>[]): boolean {
+  if (a.length !== b.length) return false;
+  const key = (r: Record<string, unknown>): string => JSON.stringify(canonicalRowValue(r));
+  const sortedA = a.map(key).sort();
+  const sortedB = b.map(key).sort();
+  for (let i = 0; i < sortedA.length; i++) {
+    if (sortedA[i] !== sortedB[i]) return false;
+  }
+  return true;
+}
+
+interface UndoRestoreReport {
+  /** Tables whose pre-existing rows were re-inserted. */
+  restored: string[];
+  /** Tables whose current rows already matched the buffer (wipe rolled back or never ran) — left alone. */
+  intact: string[];
+  /** Tables the restore could not bring back, with the reason each. */
+  failed: Array<{ table: string; error: string }>;
+}
+
+/**
+ * Best-effort restore of a force run's buffered pre-existing rows after
+ * a failure. Tables whose current rows already match the buffer are
+ * left alone (their wipe rolled back, or never ran — re-inserting on
+ * top would only duplicate them). The rest are cleared children-first
+ * and re-inserted parents-first with explicit ids, one table at a
+ * time, so one table's failure does not stop the others. Every outcome
+ * is reported — a partial restore must be loud, never silent.
+ */
+async function restoreUndoBuffer(
+  target: AnyDb,
+  schema: DatabaseSchema,
+  undoBuffer: Array<{ table: string; rows: Record<string, unknown>[] }>,
+): Promise<UndoRestoreReport> {
+  const restored: string[] = [];
+  const intact: string[] = [];
+  const failed: Array<{ table: string; error: string }> = [];
+  const byTable = new Map(undoBuffer.map((b) => [b.table, b.rows]));
+  const order = migrationOrder(schema, undoBuffer.map((b) => b.table));
+  // Phase 1: decide per table, then clear the ones that need it,
+  // children first. A table whose rows already match needs no clear —
+  // and clearing it could only fail (a RESTRICT reference outside the
+  // run would block the delete) or destroy rows that are already right.
+  const toRestore: string[] = [];
+  for (const table of [...order].reverse()) {
+    const buffered = byTable.get(table)!;
+    try {
+      const pk = primaryKeyColumn(schema[table]!);
+      const current = (await target[table].findMany({
+        orderBy: [{ [pk]: "asc" }],
+      })) as Record<string, unknown>[];
+      if (sameRowMultiset(current, buffered)) {
+        intact.push(table);
+      } else {
+        toRestore.push(table);
+      }
+    } catch (err) {
+      failed.push({
+        table,
+        error: `could not read current rows: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+  const cleared = new Set<string>();
+  for (const table of toRestore) {
+    try {
+      await wipeTargetTables(target, [table]);
+      cleared.add(table);
+    } catch (err) {
+      failed.push({
+        table,
+        error: `could not clear current rows: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+  // Phase 2: re-insert the cleared tables' buffered rows, parents
+  // first, so foreign keys resolve.
+  for (const table of order) {
+    if (!cleared.has(table)) continue;
+    try {
+      await insertBufferedRows(target, table, schema[table]!, byTable.get(table)!);
+      restored.push(table);
+    } catch (err) {
+      failed.push({
+        table,
+        error: `could not re-insert pre-existing rows: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+  return { restored, intact, failed };
 }
 
 /**
@@ -414,16 +633,21 @@ export async function migrateDatabase<S extends DatabaseSchema>(
   const targetDriver = dbDriver(tgt);
   // Same persistent location, two handles: object identity cannot see
   // it (forceNew bypasses the registry cache, and spellings differ), so
-  // compare driver + resolved location. A force run onto the same file
-  // used to wipe the source's own rows and report ok=true. Cross-driver
-  // pairs at one path are different stores and stay allowed; two
-  // in-memory databases are distinct per connection and stay allowed.
-  if (sourceDriver === targetDriver) {
+  // compare the adapters' resolved locations. The driver is NOT part of
+  // the comparison: sqlite and turso resolve the same file to the same
+  // path (both are libSQL/SQLite files), so a sqlite->turso pair on one
+  // file is the same store — a force run onto it used to wipe the
+  // source's own rows and report ok=true. Registry keys stay
+  // driver-prefixed (two drivers at one path are distinct cache
+  // entries), so the registry cannot save this; the location
+  // comparison here is the guard. Two in-memory databases are distinct
+  // per connection and stay allowed.
+  {
     const srcLoc = dbLocation(src);
     const tgtLoc = dbLocation(tgt);
     if (srcLoc !== null && srcLoc === tgtLoc && !isMemoryLocation(srcLoc)) {
       throw new YattaError(
-        `migrateDatabase: source and target are the same ${sourceDriver} database at "${srcLoc}" (same location) — refusing to copy a database onto itself. Open a different ${sourceDriver} location for the target.`,
+        `migrateDatabase: source and target are the same ${sourceDriver} database at "${srcLoc}" (same location) — refusing to copy a database onto itself. Open a different location for the target.`,
       );
     }
   }
@@ -514,26 +738,76 @@ export async function migrateDatabase<S extends DatabaseSchema>(
         `Refusing to copy onto existing data. Pass force: true to wipe the target tables first, or point at an empty database.`,
     );
   }
-  // The wipe itself happens per table inside that table's own copy
-  // transaction (see copyTable): a failed table rolls its wipe back
-  // with it, so a failed force run cannot destroy pre-existing target
-  // data in tables not yet copied. The warning is logged up front from
-  // the pre-flight counts — the wipe removes exactly that many rows.
-  // (Residual caveat, documented in docs/db-migration.md: wiping a
-  // parent table can cascade-delete pre-existing rows in a child table
-  // that has not been copied yet, on drivers with DDL ON DELETE CASCADE.)
+  // Pre-flight 2b: wipe closure for partial runs. Wiping a selected
+  // parent deletes its rows; a CASCADE / SET NULL child outside the run
+  // would lose its rows (deleted, or nulled) without ever being copied
+  // — silently, with ok:true. Refuse that instead: the caller copies
+  // the child too, or runs without force. (A RESTRICT child outside the
+  // run needs no refusal: it blocks the wipe loudly instead of losing
+  // data.) Only tables actually being wiped can destroy anything, so
+  // an empty parent never triggers the refusal. A full run has no
+  // outside tables, so the check is vacuous there.
   const wipeTables = new Set(nonEmpty.map((n) => n.table));
+  if (options.force && options.tables) {
+    for (const parent of order) {
+      if (!wipeTables.has(parent)) continue;
+      for (const [childTable, childSchema] of Object.entries(schema)) {
+        if (order.includes(childTable)) continue;
+        for (const builder of Object.values(childSchema)) {
+          const ref = builder.def.references;
+          if (ref?.table === parent && (ref.onDelete === "CASCADE" || ref.onDelete === "SET NULL")) {
+            throw new YattaError(
+              `migrateDatabase: force cannot wipe "${parent}" — table "${childTable}" is not in this run and its rows reference "${parent}" with ON DELETE ${ref.onDelete}, so wiping "${parent}" would ${ref.onDelete === "CASCADE" ? "delete" : "null out"} rows that are never copied. Copy "${childTable}" in the same run, or migrate without force.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Pre-flight 2c: undo buffer. Before wiping, read the target's
+  // pre-existing rows through the public ORM API, so a later failure
+  // can restore them (see restoreUndoBuffer). Bounded: a force run
+  // holding more rows than the buffer is refused rather than wiping
+  // unrestorably.
+  let undoBuffer: Array<{ table: string; rows: Record<string, unknown>[] }> = [];
+  let undoReady = false;
+  if (options.force && nonEmpty.length > 0) {
+    const totalPreExisting = nonEmpty.reduce((n, e) => n + e.count, 0);
+    if (totalPreExisting > MAX_MIGRATE_UNDO_ROWS) {
+      throw new YattaError(
+        `migrateDatabase: force target holds ${totalPreExisting} pre-existing rows, over the undo-buffer limit of ${MAX_MIGRATE_UNDO_ROWS} — refusing to wipe without a restorable backup. Copy into an empty database, or wipe the target by hand first.`,
+      );
+    }
+    for (const { table } of nonEmpty) {
+      const pk = primaryKeyColumn(schema[table]!);
+      const rows = (await tgt[table].findMany({ orderBy: [{ [pk]: "asc" }] })) as Record<string, unknown>[];
+      undoBuffer.push({ table, rows });
+    }
+    undoReady = true;
+  }
+
+  // The wipe is logged up front from the pre-flight counts — the
+  // pre-flight pass removes exactly that many rows.
   if (options.force) {
     for (const entry of nonEmpty) {
       warnings.push(`force: wiped ${entry.count} existing row${entry.count === 1 ? "" : "s"} from target table "${entry.table}" before copying.`);
     }
   }
 
+  // Wipe, then copy — inside one try, so any failure after the wipe
+  // restores the buffered rows instead of leaving a half-migrated
+  // target behind. Failures before the wipe (the guards above) never
+  // touched the target and need no restore.
   const tableReports: MigrationTableReport[] = [];
+  try {
+    if (options.force && wipeTables.size > 0) {
+      await wipeTargetTables(tgt, order.filter((t) => wipeTables.has(t)));
+    }
   for (const table of order) {
     const tableSchema = schema[table]!;
     const sourceCount = (await src[table].count()) as number;
-    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, batchSize, safeProgress, wipeTables.has(table));
+    const { copied, batches } = await copyTable(src, tgt, table, tableSchema, batchSize, safeProgress);
     const targetCount = (await tgt[table].count()) as number;
     if (targetCount !== sourceCount) {
       throw new YattaError(
@@ -599,5 +873,37 @@ export async function migrateDatabase<S extends DatabaseSchema>(
     safeProgress({ phase: "table-done", table, copied, sourceCount });
   }
 
-  return { sourceDriver, targetDriver, tables: tableReports, warnings: [...warnings, ...progressWarnings], ok: true };
+    return { sourceDriver, targetDriver, tables: tableReports, warnings: [...warnings, ...progressWarnings], ok: true };
+  } catch (err) {
+    // A failure after the wipe: restore the target's pre-existing rows
+    // from the undo buffer, then rethrow with the restore outcome
+    // attached — the original failure stays first, so its message (and
+    // any matcher on it) is unchanged.
+    if (!undoReady) throw err;
+    let restore: UndoRestoreReport;
+    try {
+      restore = await restoreUndoBuffer(tgt, schema, undoBuffer);
+    } catch (restoreErr) {
+      restore = {
+        restored: [],
+        intact: [],
+        failed: [{ table: "(undo log)", error: restoreErr instanceof Error ? restoreErr.message : String(restoreErr) }],
+      };
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    const parts: string[] = [];
+    if (restore.restored.length > 0) {
+      parts.push(`restored pre-existing rows in ${restore.restored.map((t) => `"${t}"`).join(", ")}`);
+    }
+    if (restore.intact.length > 0) {
+      parts.push(`${restore.intact.map((t) => `"${t}"`).join(", ")} already held its pre-existing rows`);
+    }
+    if (restore.failed.length > 0) {
+      parts.push(
+        `FAILED to restore ${restore.failed.map((f) => `"${f.table}" (${f.error})`).join(", ")} — the target may hold copied rows, pre-existing rows, or nothing for those tables; inspect it before retrying`,
+      );
+    }
+    if (parts.length === 0) parts.push("nothing to restore");
+    throw new YattaError(`${detail}\nForce-run undo: ${parts.join("; ")}.`);
+  }
 }
