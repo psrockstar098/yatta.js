@@ -29,6 +29,15 @@ import {
 import { SqliteAdapter, ftsTableName as sqliteFtsTableName } from "./adapters/sqlite";
 import type { SqlCompiler } from "./sql_compiler";
 import type { SqlDialect } from "./sql_dialect";
+
+/** Whether a value is a thenable (a promise or promise-like). */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
 // ──────────────────────────────────────────────────────────────────────────
 // 6. Main YattaDB Database Engine
 // ──────────────────────────────────────────────────────────────────────────
@@ -419,15 +428,21 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
   /**
    * Awaits adapter readiness and schema sync for async drivers. A no-op
    * (already initialized in the constructor) for SQLite. Idempotent —
-   * safe to call again after the first call.
+   * safe to call again after the first call, and retries after a failure:
+   * `initialized` is set only once the ready + schema-sync chain has
+   * succeeded, so a failed init does not poison the instance (or, via
+   * createDatabase, the registry) forever.
    */
   initialize(): ModeResult<M, void> {
     if (this.initialized) return modeValue(this.mode, undefined);
-    this.initialized = true;
-    return chainResult(this.mode, this.adapter.ready(), () => {
+    const done = chainResult(this.mode, this.adapter.ready(), () => {
       if (this.autoMigrate && Object.keys(this.schema).length > 0) {
         return this.syncSchema();
       }
+      return modeValue(this.mode, undefined);
+    });
+    return chainResult(this.mode, done, () => {
+      this.initialized = true;
       return modeValue(this.mode, undefined);
     });
   }
@@ -544,7 +559,12 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
       }
       // Async: restore the binding when fn's work settles, before the
       // adapter commits — no statement runs after this point.
-      return (result as Promise<R>).then(
+      // `Promise.resolve` (not `result.then`): a sync callback returns a
+      // plain value, and `.then` on it threw `TypeError: result.then is
+      // not a function` OUTSIDE the try/catch that restores
+      // sessionOverride — leaving the binding stuck on the dead
+      // transaction session, so every later Table call routed into it.
+      return Promise.resolve(result).then(
         (v) => {
           this.sessionOverride = prev;
           return v;
@@ -783,7 +803,15 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
 
       /*
        * `Migration.up` is typed `(db) => void | Promise<void>`, so a caller can
-       * legitimately write an async migration.
+       * legitimately write an async migration — and a plain (non-async)
+       * function returning a promise is legal input too. Asyncness is
+       * therefore detected from the function's declaration AND from the
+       * value it returns, because the declaration alone lies about the
+       * second shape: a sync-shaped `up` returning a promise used to have
+       * its return value ignored, so the marker was recorded, the
+       * migration transaction committed, and the body ran afterwards (or
+       * its rejection surfaced only as an unhandled rejection) — the exact
+       * failure this comment claims was fixed.
        *
        * bun:sqlite commits the instant its transaction callback returns, so
        * wrapping a thenable in `transaction()` committed immediately: the awaited
@@ -800,11 +828,18 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
        *          on the next run. (On async drivers the migration lock IS a
        *          transaction, so the async body shares it.)
        *   sync   body and marker share one real transaction, so a throw rolls
-       *          back the schema change too.
+       *          back the schema change too. If the sync-shaped body returns
+       *          a thenable, the marker is chained after it — on async
+       *          drivers the transaction awaits the chain, so the body
+       *          settles inside the migration transaction; on SQLite no
+       *          chain can be honoured inside a sync transaction, so the
+       *          migration fails loudly instead of reporting "applied"
+       *          (declare it as `async up`, which the async branch awaits).
        *
        * Asyncness is detected from the function itself rather than by calling
        * and inspecting the result, because calling twice would apply every
-       * statement twice.
+       * statement twice. The return value is inspected too, but only after
+       * the one call — never as a reason to call again.
        *
        * `migrate()` stays `async` (a Promise) on every driver for this
        * reason: a sync-shaped return could not await an async `up`, and a
@@ -819,7 +854,27 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
         await this.currentSession().recordMigration(m.name);
       } else {
         await this.transaction(() => {
-          m.up(this);
+          const r = m.up(this);
+          if (isThenable(r)) {
+            if (this.mode === "sync") {
+              // Observe the promise so a late rejection is not an unhandled
+              // rejection, but run nothing after it: the chain the async
+              // drivers await would keep running after the sync adapter
+              // refused it, and its marker write would land late — the
+              // same lie in a different shape. Fail loudly; `async up`
+              // is the supported spelling for a promise on SQLite.
+              (r as Promise<void>).catch(() => {});
+              throw new YattaError(
+                `Migration "${m.name}" returned a promise from a sync-shaped \`up\`, but ` +
+                  `SQLite cannot await inside a sync transaction, so the migration cannot be ` +
+                  `recorded as applied. Declare the migration as \`async up\` instead — async ` +
+                  `migrations are awaited before the marker is recorded.`,
+              );
+            }
+            return (r as Promise<void>).then(
+              () => this.currentSession().recordMigration(m.name),
+            ) as ModeResult<M, void>;
+          }
           return this.currentSession().recordMigration(m.name);
         });
       }

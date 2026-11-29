@@ -6,6 +6,7 @@ import {
   and,
   or,
   YattaError,
+  YattaDB,
   type InferRow,
   type InferInsert,
   type TypedDatabase,
@@ -298,6 +299,27 @@ describe("Yatta DB — Embedded SQLite ORM", () => {
       expect(user2.id).toBe(user1.id);
       expect(user2.name).toBe("Upsert Updated");
       expect(user2.age).toBe(99);
+    });
+
+    it("upsert unwraps an operator-form `where` value into the created row", () => {
+      // The `where` value is known, but the merge only copied scalars: an
+      // `{ eq: ... }` where used to create the row without the column and
+      // die on the NOT NULL constraint instead.
+      const user = db.users.upsert({
+        where: { email: { eq: "op@test.com" } },
+        create: { name: "Op Form" } as never,
+        update: { name: "Op Updated" },
+      });
+      expect(user.email).toBe("op@test.com");
+      expect(user.name).toBe("Op Form");
+
+      const single = db.users.upsert({
+        where: { email: { in: ["in@test.com"] } },
+        create: { name: "In Form" } as never,
+        update: { name: "In Updated" },
+      });
+      expect(single.email).toBe("in@test.com");
+      expect(single.name).toBe("In Form");
     });
 
     it("should resolve relations with include (hasMany and belongsTo)", () => {
@@ -779,6 +801,66 @@ describe("Yatta DB — destructive-operation guards", () => {
       expect(() => second.users.findFirst()).not.toThrow();
       expect(second.users.count()).toBe(1);
       second.close();
+    });
+  });
+
+  describe("createDatabase registry", () => {
+    it("throws on a second open of the same location with a different schema, instead of returning the stale db", () => {
+      const schemaA = { users: { id: col.id(), name: col.text() } };
+      const schemaB = {
+        users: { id: col.id(), name: col.text() },
+        widgets: { id: col.id(), label: col.text() },
+      };
+      const first = createDatabase({ path: ":memory:", schema: schemaA, forceNew: true });
+      expect(first.users.count()).toBe(0);
+
+      // The cached proxy only knows schema A: handing it back for schema B
+      // used to give `d2.widgets` as undefined and a cryptic TypeError on
+      // first use, while `d2.users` silently answered from the stale db.
+      expect(() => createDatabase({ path: ":memory:", schema: schemaB })).toThrow(
+        /schema mismatch.*widgets/,
+      );
+      first.close();
+    });
+
+    it("retries after a failed async init instead of resolving the dead proxy", async () => {
+      // A dataDir under a regular file fails fast (ENOTDIR) at init.
+      const blocker = `/tmp/opencode/db-init-blocker-${Date.now()}`;
+      fs.writeFileSync(blocker, "not a directory");
+      const opts = {
+        driver: "pglite" as const,
+        dataDir: `${blocker}/pgdata`,
+        schema: { users: { id: col.id(), name: col.text() } },
+      };
+      try {
+        await expect((async () => createDatabase(opts))()).rejects.toThrow();
+        // The dead proxy used to stay registered (and become the default),
+        // so this second open resolved it instead of retrying.
+        await expect((async () => createDatabase(opts))()).rejects.toThrow();
+      } finally {
+        fs.rmSync(blocker, { force: true });
+      }
+    });
+
+    it("initialize() retries after a failure instead of resolving immediately", async () => {
+      const blocker = `/tmp/opencode/db-init-blocker-${Date.now()}`;
+      fs.writeFileSync(blocker, "not a directory");
+      const db = new YattaDB({
+        driver: "pglite",
+        dataDir: `${blocker}/pgdata`,
+        schema: { users: { id: col.id(), name: col.text() } },
+      });
+      try {
+        await expect(db.initialize()).rejects.toThrow();
+        // `initialized` used to be set before the work ran, so the second
+        // call resolved at once without retrying.
+        await expect(db.initialize()).rejects.toThrow();
+      } finally {
+        fs.rmSync(blocker, { force: true });
+        try {
+          await db.close();
+        } catch {}
+      }
     });
   });
 
@@ -1278,6 +1360,60 @@ describe("Yatta DB — migrations", () => {
 
     const columns = await local.rawAll<{ name: string }>("PRAGMA table_info(notes)");
     expect(columns.some((c) => c.name === "half_done")).toBe(false);
+
+    local.close();
+  });
+
+  it("refuses a sync-shaped migration whose `up` returns a late-rejecting promise, without recording it", async () => {
+    const path = `/tmp/opencode/db-miglate-${Date.now()}.db`;
+    const local = createDatabase({ path, schema: migSchema, forceNew: true });
+
+    // A plain (non-async) function returning a promise is legal input —
+    // `up` is typed `(db) => void | Promise<void>` — but the sync branch
+    // used to ignore the return value: migrate() resolved "applied" and
+    // the rejection surfaced only as an unhandled rejection. SQLite cannot
+    // await inside a sync transaction, so the honest outcome is a loud
+    // rejection (write `async up` instead, which the async branch awaits).
+    await expect(
+      local.migrate([
+        {
+          name: "late-boom",
+          up: () =>
+            new Promise<void>((_, rej) => setTimeout(() => rej(new Error("boom")), 80)),
+          down: () => {},
+        },
+      ]),
+    ).rejects.toThrow(/sync-shaped/);
+
+    const row = local.rawGet<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM _yatta_migrations WHERE name = 'late-boom'",
+    );
+    expect(row?.c ?? 0).toBe(0);
+
+    local.close();
+  });
+
+  it("refuses a sync-shaped migration whose `up` returns a resolving promise, without recording it", async () => {
+    const path = `/tmp/opencode/db-migpromise-${Date.now()}.db`;
+    const local = createDatabase({ path, schema: migSchema, forceNew: true });
+
+    // Same lie in the other direction: a promise that resolves late would
+    // have been reported applied before its work ran.
+    await expect(
+      local.migrate([
+        {
+          name: "late-ok",
+          up: () =>
+            new Promise<void>((res) => setTimeout(() => res(), 50)),
+          down: () => {},
+        },
+      ]),
+    ).rejects.toThrow(/sync-shaped/);
+
+    const row = local.rawGet<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM _yatta_migrations WHERE name = 'late-ok'",
+    );
+    expect(row?.c ?? 0).toBe(0);
 
     local.close();
   });

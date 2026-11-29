@@ -155,3 +155,63 @@ describe("ORM round-trip (Turso) pk update follows the native sequence", () => {
     }
   }, 60000);
 });
+
+describe("ORM round-trip (Turso) sync-shaped migration returning a promise", () => {
+  it("awaits the promise: the row is visible and the marker recorded only after it settles", async () => {
+    const fresh = await createDatabase({ driver: "turso", url: ":memory:", schema, forceNew: true });
+    try {
+      // A non-async arrow returning the insert promise is legal input
+      // (`up` is typed `(db) => void | Promise<void>`), but the sync branch
+      // used to ignore it: migrate() resolved "applied" while the row
+      // landed later, outside the migration transaction.
+      const res = await fresh.migrate([
+        {
+          name: "m1_insert_promise",
+          up: (db: any) => db.table("users").insert({ name: "Late", bio: "lands late", age: 30, active: true }),
+          down: async () => {},
+        },
+      ]);
+      expect(res.applied).toEqual(["m1_insert_promise"]);
+      expect(await fresh.users.count()).toBe(1);
+      expect((await fresh.users.findFirst({ where: { name: "Late" } }))?.age).toBe(30);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+
+  it("a late-rejecting sync-shaped `up` rejects migrate() with no marker", async () => {
+    const fresh = await createDatabase({ driver: "turso", url: ":memory:", schema, forceNew: true });
+    try {
+      await expect(
+        fresh.migrate([
+          {
+            name: "m1_late_reject",
+            up: () => new Promise<void>((_, rej) => setTimeout(() => rej(new Error("boom")), 80)),
+            down: async () => {},
+          },
+        ]),
+      ).rejects.toThrow(/boom/);
+      expect(await fresh.users.count()).toBe(0);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
+
+describe("ORM round-trip (Turso) transaction with a sync callback", () => {
+  it("a plain-value callback commits and leaves later reads working", async () => {
+    const fresh = await createDatabase({ driver: "turso", url: ":memory:", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "Ada", bio: "a", age: 36, active: true });
+      // A sync callback is legal at runtime, but the async path used to do
+      // `(result as Promise).then(...)`, throwing `TypeError: result.then
+      // is not a function` outside the try/catch that restores the session
+      // binding — every later Table call then routed into the dead session.
+      const value = await fresh.transaction(() => 42 as unknown as Promise<number>);
+      expect(value).toBe(42);
+      expect((await fresh.users.findMany({})).map((u) => u.name)).toEqual(["Ada"]);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});

@@ -104,6 +104,42 @@ function tryAutoLoadDatabase(): void {
 }
 
 /**
+ * A schema's fingerprint: sorted table names with their sorted column
+ * names. Two schemas with the same fingerprint name the same tables and
+ * columns, so a cached database built for one can serve the other; any
+ * difference means the cached proxy is stale for the request.
+ */
+function schemaFingerprint(schema: DatabaseSchema | undefined): string {
+  if (!schema) return "";
+  return Object.keys(schema)
+    .sort()
+    .map((t) => `${t}(${Object.keys(schema[t] ?? {}).sort().join(",")})`)
+    .join("|");
+}
+
+/** Human-readable list of what differs between two schema fingerprints. */
+function schemaDifferences(cached: DatabaseSchema | undefined, requested: DatabaseSchema): string[] {
+  const diffs: string[] = [];
+  const cachedTables = Object.keys(cached ?? {});
+  const requestedTables = Object.keys(requested);
+  for (const t of requestedTables) {
+    if (!cachedTables.includes(t)) {
+      diffs.push(`table "${t}" is in the requested schema but not in the cached database`);
+    } else if (
+      Object.keys(requested[t] ?? {}).sort().join(",") !== Object.keys((cached as DatabaseSchema)[t] ?? {}).sort().join(",")
+    ) {
+      diffs.push(`table "${t}" has different columns in the requested schema`);
+    }
+  }
+  for (const t of cachedTables) {
+    if (!requestedTables.includes(t)) {
+      diffs.push(`table "${t}" is in the cached database but not in the requested schema`);
+    }
+  }
+  return diffs;
+}
+
+/**
  * Creates, configures, and synchronizes a type-safe {@link TypedDatabase} instance.
  *
  * Automatically:
@@ -117,7 +153,13 @@ function tryAutoLoadDatabase(): void {
  * return a Promise of the async proxy: the driver connects and the schema
  * syncs before it resolves, so `await createDatabase(...)` is ready to use.
  * The registry key is per-driver (`registryKeyForOptions`), so a PGlite
- * database is never cached under a SQLite path key.
+ * database is never cached under a SQLite path key. A cached database is
+ * returned only for the schema it was created with: opening the same
+ * location with a different schema throws a `YattaError` naming the
+ * difference (pass `forceNew: true` for a separate instance). An async
+ * database registers only after its init succeeds, so a failed init
+ * leaves nothing behind and the next open retries instead of resolving
+ * a dead proxy.
  *
  * @template S Database schema type.
  * @param options Database configuration options.
@@ -169,6 +211,21 @@ export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
 
   if (!options.forceNew && dbRegistry.has(registryKey)) {
     const cached = dbRegistry.get(registryKey) as TypedDatabase<S, any>;
+    if (options.schema) {
+      // A cache hit used to return the first database's proxy whatever
+      // schema was asked for, so the caller got a stale db: `db.widgets`
+      // was undefined (a cryptic TypeError on first use) while `db.users`
+      // silently answered from the old schema. A different schema for the
+      // same location is a loud error naming the difference, not a stale db.
+      const cachedSchema = (cached as unknown as { schema?: DatabaseSchema }).schema;
+      if (schemaFingerprint(cachedSchema) !== schemaFingerprint(options.schema)) {
+        throw new YattaError(
+          `createDatabase() schema mismatch for "${registryKey}": ` +
+            `${schemaDifferences(cachedSchema, options.schema).join("; ")}. ` +
+            `Pass forceNew: true for a separate instance, or open the same schema.`,
+        );
+      }
+    }
     setDefaultDatabase(cached as unknown as TypedDatabase<any>);
     // An async database was already initialized when it was first created,
     // so the cached proxy resolves immediately.
@@ -228,13 +285,20 @@ export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
     },
   }) as unknown as TypedDatabase<S, any>;
 
-  dbRegistry.set(registryKey, proxy as unknown as TypedDatabase<any>);
-  setDefaultDatabase(proxy as unknown as TypedDatabase<any>);
-
-  if (driver === "sqlite") return proxy as TypedDatabase<S, "sync">;
-  // Async drivers connect + sync schema before the proxy is handed out.
+  if (driver === "sqlite") {
+    dbRegistry.set(registryKey, proxy as unknown as TypedDatabase<any>);
+    setDefaultDatabase(proxy as unknown as TypedDatabase<any>);
+    return proxy as TypedDatabase<S, "sync">;
+  }
+  // Async drivers connect + sync schema before the proxy is handed out —
+  // and only register once that succeeds. Registering first used to leave
+  // a dead proxy in the registry (and as the default database) when init
+  // rejected, so the next createDatabase for the same location resolved
+  // the dead proxy instead of retrying.
   return (async () => {
     await db.initialize();
+    dbRegistry.set(registryKey, proxy as unknown as TypedDatabase<any>);
+    setDefaultDatabase(proxy as unknown as TypedDatabase<any>);
     return proxy as AsyncTypedDatabase<S>;
   })();
 }

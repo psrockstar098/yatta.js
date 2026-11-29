@@ -319,6 +319,38 @@ describe("in, notIn and null filters", () => {
   it("rejects a non-array `in`", () => {
     expect(() => users.findMany({ where: { age: { in: 5 } } as never })).toThrow(/must be an array/);
   });
+
+  it("`in` with a null member matches the null rows too", () => {
+    // SQL three-valued logic: `nick IN ('ada', NULL)` never matches a NULL
+    // row, even though `nick IS NULL` finds it — so a null list member used
+    // to be silently dropped from the match.
+    expect(names(users.findMany({ where: { nickname: { in: ["ada", null] } } as never }))).toEqual([
+      "Ada",
+      "Bob",
+    ]);
+  });
+
+  it("`in` with only null matches exactly the null rows", () => {
+    expect(names(users.findMany({ where: { nickname: { in: [null] } } as never }))).toEqual(["Bob"]);
+  });
+
+  it("`notIn` with a null member keeps the non-null rows outside the list", () => {
+    // `nick NOT IN ('ada', NULL)` is never true in SQL, so it used to match
+    // nothing — the null member poisoned the whole filter. Pinned semantics:
+    // a null member means "and the column is not null", like `neq: null`.
+    expect(names(users.findMany({ where: { nickname: { notIn: ["ada", null] } } as never }))).toEqual([
+      "Cy",
+      "Dee",
+    ]);
+  });
+
+  it("`notIn` with only null matches exactly the non-null rows", () => {
+    expect(names(users.findMany({ where: { nickname: { notIn: [null] } } as never }))).toEqual([
+      "Ada",
+      "Cy",
+      "Dee",
+    ]);
+  });
 });
 
 /*
@@ -401,6 +433,27 @@ describe("cursorPaginate", () => {
     expect(() => users.cursorPaginate({ limit: 2, cursor: "not-a-cursor" })).toThrow(
       /Invalid cursor token/,
     );
+  });
+
+  it("walks a nullable cursor column in both directions without dropping the null row", () => {
+    // Fixture nicknames: Ada "ada", Bob null, Cy "100%_real", Dee "a.b".
+    // Nulls sort first on ASC and last on DESC, so a page boundary on (or
+    // before) the null row used to end the walk early: `nick > NULL` /
+    // `nick < NULL` is never true in SQL, and the null row vanished silently.
+    for (const orderByDirection of ["asc", "desc"] as const) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+
+      do {
+        const page = users.cursorPaginate({ limit: 1, cursorColumn: "nickname", orderByDirection, cursor });
+        seen.push(...page.data.map((r) => r.name));
+        cursor = page.hasMore ? (page.nextCursor ?? undefined) : undefined;
+      } while (cursor);
+
+      expect(seen).toHaveLength(4);
+      expect(new Set(seen).size).toBe(4);
+      expect(seen.sort()).toEqual(["Ada", "Bob", "Cy", "Dee"]);
+    }
   });
 });
 

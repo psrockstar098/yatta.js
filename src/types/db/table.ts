@@ -676,6 +676,11 @@ export class Table<
   /**
    * Updates all rows matching the `where` filter with the provided partial data.
    *
+   * SurrealDB refuses primary-key updates: the record id is immutable, so a
+   * patch carrying the pk throws `Cannot update the primary key column …`
+   * (delete the record and create a new one instead). The SQL drivers allow
+   * pk updates and advance the id sequence past the new pk.
+   *
    * @param options Object containing `where` criteria and `data` updates.
    * @returns Object containing the number of modified rows (`changes`).
    *
@@ -801,6 +806,11 @@ export class Table<
   /**
    * Updates a single record identified by its primary key and returns the updated row.
    *
+   * SurrealDB refuses primary-key updates: the record id is immutable, so
+   * passing the pk in `data` throws `Cannot update the primary key column
+   * …` (delete the record and create a new one instead). The SQL drivers
+   * allow pk updates and advance the id sequence past the new pk.
+   *
    * @param id Primary key value.
    * @param data Partial fields to update.
    * @returns Updated row or `null` if not found.
@@ -874,6 +884,11 @@ export class Table<
   /**
    * Atomically inserts a new row or updates an existing one if a row matching `where` is found.
    *
+   * An operator-form `where` value is unwrapped into the created row when it
+   * determines the value: `{ eq: v }` and a one-element `{ in: [v] }` both
+   * set the column. Any other operator (`neq`, `gt`, a multi-element `in`,
+   * …) does not determine the created value and stays out of the row.
+   *
    * @param options Upsert criteria: `where` condition, `create` payload, and `update` modifications.
    * @returns The newly created or updated row.
    *
@@ -895,8 +910,29 @@ export class Table<
         }
         const baseCreate: Record<string, any> = { ...create };
         for (const [k, v] of Object.entries(where)) {
-          if (baseCreate[k] === undefined && (typeof v !== "object" || v === null || v instanceof Date)) {
+          if (baseCreate[k] !== undefined) continue;
+          if (typeof v !== "object" || v === null || v instanceof Date) {
             baseCreate[k] = v;
+            continue;
+          }
+          /*
+           * Operator-form `where` values name the row too: unwrap the
+           * single equality the created row must satisfy — `{ eq: v }`,
+           * or a one-element `{ in: [v] }`. Any other operator (neq, gt,
+           * a multi-element `in`, …) does not determine the created
+           * value, so it stays out of the row and a NOT NULL column still
+           * fails loudly at insert instead of silently losing the value.
+           */
+          const keys = Object.keys(v);
+          if (keys.length === 1 && keys[0] === "eq") {
+            baseCreate[k] = (v as { eq: unknown }).eq;
+          } else if (
+            keys.length === 1 &&
+            keys[0] === "in" &&
+            Array.isArray((v as { in: unknown }).in) &&
+            ((v as { in: unknown[] }).in).length === 1
+          ) {
+            baseCreate[k] = (v as { in: unknown[] }).in[0];
           }
         }
         return this.insert(baseCreate as TInsert);
@@ -1138,6 +1174,13 @@ export class Table<
   /**
    * Performs cursor-based keyset pagination, ideal for infinite scroll feeds.
    *
+   * A nullable `cursorColumn` is paginated correctly: nulls sort first on
+   * ascending order and last on descending order, so a page boundary on (or
+   * before) a null value is partitioned explicitly instead of comparing
+   * against NULL — a walk over a nullable cursor column returns every row
+   * exactly once in both directions. (The tie-breaker defaults to the
+   * primary key, which is never null.)
+   *
    * @template R Row projection type.
    * @param options Cursor pagination options (`cursor`, `limit`, `where`, etc.).
    * @returns {@link CursorPaginatedResult} containing data and `nextCursor`.
@@ -1195,17 +1238,75 @@ export class Table<
 
         const [cVal, tbVal] = decoded;
 
+        /*
+         * Nulls sort first on ASC and last on DESC on every driver
+         * (compileOrderNulls), so a page boundary on — or before — a null
+         * cursor value cannot be expressed as a plain comparison: `col >
+         * NULL` / `col < NULL` is never true in SQL (or SurrealQL), and
+         * the walk used to end early with `hasMore: false` and no error —
+         * rows vanished silently. The cursor condition is therefore
+         * partitioned on NULL explicitly:
+         *
+         *   ASC, cursor null    every non-null row is still ahead, plus
+         *                       the null rows past the tie-breaker.
+         *   DESC, cursor null   only the null rows past the tie-breaker
+         *                       are ahead (non-null rows are already seen).
+         *   DESC, cursor set    every null row is still ahead (nulls sort
+         *                       last), plus the rows below the cursor.
+         *   ASC, cursor set     unchanged: nulls sort first, so they are
+         *                       already seen and correctly excluded.
+         *
+         * (The tie-breaker defaults to the primary key, which is never
+         * null; a nullable tie-breaker is not partitioned here.)
+         */
+        const cmpOp = direction === "asc" ? "gt" : "lt";
         let cursorCond: WhereClause<T>;
         if (cursorCol === tieBreaker) {
-          cursorCond = { [cursorCol]: { [direction === "asc" ? "gt" : "lt"]: cVal } } as any;
-        } else {
+          if (cVal === null) {
+            if (direction === "desc") {
+              // Nulls sort last and there is no tie-breaker to advance
+              // past them: nothing follows this page.
+              return modeValue(this.db.mode, { data: [], nextCursor: null, hasMore: false });
+            }
+            cursorCond = { [cursorCol]: { isNull: false } } as any;
+          } else {
+            cursorCond = { [cursorCol]: { [cmpOp]: cVal } } as any;
+          }
+        } else if (cVal === null) {
+          cursorCond =
+            direction === "asc"
+              ? ({
+                  OR: [
+                    { [cursorCol]: { isNull: false } },
+                    {
+                      AND: [{ [cursorCol]: { isNull: true } }, { [tieBreaker]: { gt: tbVal } }],
+                    },
+                  ],
+                } as any)
+              : ({
+                  AND: [{ [cursorCol]: { isNull: true } }, { [tieBreaker]: { [cmpOp]: tbVal } }],
+                } as any);
+        } else if (direction === "desc") {
           cursorCond = {
             OR: [
-              { [cursorCol]: { [direction === "asc" ? "gt" : "lt"]: cVal } } as any,
+              { [cursorCol]: { [cmpOp]: cVal } } as any,
+              { [cursorCol]: { isNull: true } } as any,
               {
                 AND: [
                   { [cursorCol]: cVal },
-                  { [tieBreaker]: { [direction === "asc" ? "gt" : "lt"]: tbVal } },
+                  { [tieBreaker]: { [cmpOp]: tbVal } },
+                ],
+              } as any,
+            ],
+          } as any;
+        } else {
+          cursorCond = {
+            OR: [
+              { [cursorCol]: { [cmpOp]: cVal } } as any,
+              {
+                AND: [
+                  { [cursorCol]: cVal },
+                  { [tieBreaker]: { [cmpOp]: tbVal } },
                 ],
               } as any,
             ],

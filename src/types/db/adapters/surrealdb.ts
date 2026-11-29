@@ -920,7 +920,21 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
           if (op.in.length === 0) {
             clauses.push("false");
           } else {
-            clauses.push(`${safeField} IN ${bindList(op.in)}`);
+            // Pinned semantics, same split as SqlCompiler.compileWhere:
+            // a null list member matches the null rows, so `in` becomes
+            // `(col IN (non-nulls) OR col IS NONE)`; an all-null list is
+            // just `IS NONE`. (Nulls never reach bindList: on the pk
+            // column it refuses null, and `IN (..., NONE)` would not
+            // match a null row anyway.)
+            const nonNull = (op.in as unknown[]).filter((v) => v !== null);
+            const hasNull = nonNull.length < op.in.length;
+            if (nonNull.length === 0) {
+              clauses.push(`${safeField} IS NONE`);
+            } else if (hasNull) {
+              clauses.push(`(${safeField} IN ${bindList(nonNull)} OR ${safeField} IS NONE)`);
+            } else {
+              clauses.push(`${safeField} IN ${bindList(op.in)}`);
+            }
           }
         }
         if (op.notIn !== undefined) {
@@ -928,7 +942,19 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
           if (op.notIn.length === 0) {
             clauses.push("true");
           } else {
-            clauses.push(`${safeField} NOT IN ${bindList(op.notIn)}`);
+            // Pinned semantics, same split as SqlCompiler.compileWhere:
+            // a null list member means "and the column is not null", so
+            // `notIn` becomes `(col NOT IN (non-nulls) AND col IS NOT
+            // NONE)`; an all-null list is just `IS NOT NONE`.
+            const nonNull = (op.notIn as unknown[]).filter((v) => v !== null);
+            const hasNull = nonNull.length < op.notIn.length;
+            if (nonNull.length === 0) {
+              clauses.push(`${safeField} IS NOT NONE`);
+            } else if (hasNull) {
+              clauses.push(`(${safeField} NOT IN ${bindList(nonNull)} AND ${safeField} IS NOT NONE)`);
+            } else {
+              clauses.push(`${safeField} NOT IN ${bindList(op.notIn)}`);
+            }
           }
         }
       } else {

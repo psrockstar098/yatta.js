@@ -269,6 +269,30 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   than corrupt it; SurrealDB returns the exact bigint. Keep ids and
   epoch-millisecond timestamps inside the safe range.
 
+## Filters: nulls are pinned, not driver-defined
+
+SQL three-valued logic and SurrealQL disagree about nulls inside `in` /
+`notIn` lists, so the ORM pins one semantics and compiles it on every
+driver — the same filter returns the same rows on SQLite, PGlite, Turso,
+DuckDB, and SurrealDB:
+
+- `in: [v, null]` matches the listed values **and** the null rows:
+  `(col IN (non-nulls) OR col IS NULL)` (`IS NONE` on SurrealDB). An
+  all-null list is just `IS NULL`. This matches what `eq: null` already
+  did; a bare `IN (…, NULL)` never matches a null row.
+- `notIn: [v, null]` matches the non-null rows outside the list:
+  `(col NOT IN (non-nulls) AND col IS NOT NULL)` (`IS NOT NONE` on
+  SurrealDB) — consistent with `neq: null` giving `IS NOT NULL`. An
+  all-null list is just `IS NOT NULL`. A bare `NOT IN (…, NULL)` matches
+  nothing on the SQL drivers and the opposite on SurrealDB, so it is
+  never emitted.
+
+`cursorPaginate` over a nullable `cursorColumn` likewise returns every
+row exactly once in both directions: nulls sort first on ascending order
+and last on descending order on every driver, and a page boundary on (or
+before) a null value is partitioned explicitly instead of comparing
+against NULL.
+
 ## ScyllaDB — outside the portable API
 
 ScyllaDB is the sixth driver in the design, but it is **not** part of the

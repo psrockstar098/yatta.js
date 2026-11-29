@@ -295,3 +295,76 @@ describe("SurrealDB ORM round-trip: take -1 / limit -1 is unlimited (V5#6)", () 
     }
   }, 60000);
 });
+
+describe("SurrealDB ORM round-trip: transaction with a sync callback", () => {
+  it("a plain-value callback commits and leaves later reads working", async () => {
+    const fresh = await createDatabase({ driver: "surrealdb", url: "mem://", schema, forceNew: true });
+    try {
+      await fresh.users.insert({ name: "Ada", bio: "a", age: 36, active: true });
+      // Same leak as the SQL async drivers: `(result as Promise).then`
+      // threw a raw TypeError and left sessionOverride stuck on the dead
+      // transaction session, so the next findMany failed with
+      // `[Validation] Transaction not found`.
+      const value = await fresh.transaction(() => 42 as unknown as Promise<number>);
+      expect(value).toBe(42);
+      expect((await fresh.users.findMany({})).map((u) => u.name)).toEqual(["Ada"]);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
+
+describe("SurrealDB ORM round-trip: in/notIn with null list members", () => {
+  const nickSchema = {
+    items: {
+      id: col.id(),
+      name: col.text(),
+      nick: col.text().nullable(),
+    },
+  };
+  it("in: [v, null] includes the null rows; notIn: [v, null] matches the rest on every driver", async () => {
+    const fresh = await createDatabase({ driver: "surrealdb", url: "mem://", schema: nickSchema, forceNew: true });
+    try {
+      await fresh.items.insert({ name: "a", nick: null });
+      await fresh.items.insert({ name: "b", nick: "x" });
+      await fresh.items.insert({ name: "c", nick: "y" });
+      const inRows = await fresh.items.findMany({ where: { nick: { in: ["x", null] } } as never });
+      expect(inRows.map((r) => r.name).sort()).toEqual(["a", "b"]);
+      const notInRows = await fresh.items.findMany({ where: { nick: { notIn: ["x", null] } } as never });
+      expect(notInRows.map((r) => r.name).sort()).toEqual(["c"]);
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});
+
+describe("SurrealDB ORM round-trip: cursorPaginate over a nullable cursor column", () => {
+  const nickSchema = {
+    items: {
+      id: col.id(),
+      name: col.text(),
+      nick: col.text().nullable(),
+    },
+  };
+  it("walks every row exactly once in both directions", async () => {
+    const fresh = await createDatabase({ driver: "surrealdb", url: "mem://", schema: nickSchema, forceNew: true });
+    try {
+      await fresh.items.insert({ name: "a", nick: "b" });
+      await fresh.items.insert({ name: "b", nick: "a" });
+      await fresh.items.insert({ name: "c", nick: null });
+      for (const orderByDirection of ["asc", "desc"] as const) {
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await fresh.items.cursorPaginate({ limit: 1, cursorColumn: "nick", orderByDirection, cursor });
+          seen.push(...page.data.map((r) => r.name));
+          cursor = page.hasMore ? (page.nextCursor ?? undefined) : undefined;
+        } while (cursor);
+        expect(seen).toHaveLength(3);
+        expect(new Set(seen).size).toBe(3);
+      }
+    } finally {
+      await fresh.close();
+    }
+  }, 60000);
+});

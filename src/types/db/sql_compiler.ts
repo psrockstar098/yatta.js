@@ -276,8 +276,28 @@ export class SqlCompiler {
           if (op.in.length === 0) {
             clauses.push("0 = 1");
           } else {
-            clauses.push(`${safeKey} IN (${op.in.map(() => ph()).join(", ")})`);
-            params.push(...op.in.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            /*
+             * Pinned semantics: a null list member matches the null rows.
+             * SQL three-valued logic says otherwise — `col IN ('x', NULL)`
+             * never matches a NULL row — so the null is split out and the
+             * clause becomes `(col IN (non-nulls) OR col IS NULL)`, the
+             * same answer `eq: null` gives. An all-null list is just
+             * `IS NULL`. (SurrealDB's buildWhere pins the same split, so
+             * the drivers agree.)
+             */
+            const nonNull = (op.in as unknown[]).filter((v) => v !== null);
+            const hasNull = nonNull.length < op.in.length;
+            if (nonNull.length === 0) {
+              clauses.push(`${safeKey} IS NULL`);
+            } else if (hasNull) {
+              clauses.push(
+                `(${safeKey} IN (${nonNull.map(() => ph()).join(", ")}) OR ${safeKey} IS NULL)`,
+              );
+              params.push(...nonNull.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            } else {
+              clauses.push(`${safeKey} IN (${op.in.map(() => ph()).join(", ")})`);
+              params.push(...op.in.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            }
           }
         }
         if (op.notIn !== undefined) {
@@ -285,8 +305,27 @@ export class SqlCompiler {
           if (op.notIn.length === 0) {
             clauses.push("1 = 1");
           } else {
-            clauses.push(`${safeKey} NOT IN (${op.notIn.map(() => ph()).join(", ")})`);
-            params.push(...op.notIn.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            /*
+             * Pinned semantics: a null list member means "and the column
+             * is not null". `col NOT IN ('x', NULL)` is never true in SQL
+             * (and the drivers used to disagree about it), so the null is
+             * split out and the clause becomes `(col NOT IN (non-nulls)
+             * AND col IS NOT NULL)` — consistent with `neq: null` giving
+             * `IS NOT NULL`. An all-null list is just `IS NOT NULL`.
+             */
+            const nonNull = (op.notIn as unknown[]).filter((v) => v !== null);
+            const hasNull = nonNull.length < op.notIn.length;
+            if (nonNull.length === 0) {
+              clauses.push(`${safeKey} IS NOT NULL`);
+            } else if (hasNull) {
+              clauses.push(
+                `(${safeKey} NOT IN (${nonNull.map(() => ph()).join(", ")}) AND ${safeKey} IS NOT NULL)`,
+              );
+              params.push(...nonNull.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            } else {
+              clauses.push(`${safeKey} NOT IN (${op.notIn.map(() => ph()).join(", ")})`);
+              params.push(...op.notIn.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
+            }
           }
         }
       } else {
