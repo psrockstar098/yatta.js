@@ -328,7 +328,7 @@ describe("db.migrate", () => {
     expect(target.vectors.listCollections().map((c: any) => c.name)).toContain("docs");
   });
 
-  it("a failed force run preserves pre-existing target rows in tables not yet copied", async () => {
+  it("a failed force run restores the target's pre-existing rows, including tables already copied", async () => {
     const selfRefSchema = {
       departments: {
         id: col.id(),
@@ -356,12 +356,11 @@ describe("db.migrate", () => {
     await target.departments.insert({ id: 9, name: "Old dept" });
     await target.employees.insert({ id: 9, name: "Precious", managerId: null });
     await expect(migrateDatabase(source, target, selfRefSchema, { force: true })).rejects.toThrow(/cycle/);
-    // departments copied fine (its old row was legitimately replaced)…
+    // The wipe ran before any copying, so both tables lost their old
+    // rows up front — the undo log puts them back: the failed run
+    // leaves the target as it was, not half-migrated.
     expect(await target.departments.count()).toBe(1);
-    expect((await target.departments.findFirst({ where: { id: 1 } }))?.name).toBe("Eng");
-    // …but the failed employees table keeps its pre-existing row: the
-    // wipe for a table happens inside that table's own transaction, so
-    // a failed table rolls its wipe back with it.
+    expect((await target.departments.findFirst({ where: { id: 9 } }))?.name).toBe("Old dept");
     expect(await target.employees.count()).toBe(1);
     expect((await target.employees.findFirst({ where: { id: 9 } }))?.name).toBe("Precious");
   });
@@ -468,6 +467,168 @@ describe("db.migrate", () => {
     const report = await migrateDatabase(source, target, schema);
     expect(report.ok).toBe(true);
     expect(await target.users.count()).toBe(25);
+  });
+
+  it("refuses a sqlite->turso pair on the same file, even with force — no wipe (#1)", async () => {
+    const dir = freshDir();
+    const file = join(dir, "app.db");
+    const source: Db = createDatabase({ path: file, schema, forceNew: true });
+    openDbs.push(source);
+    source.users.insert(userRow(1));
+    source.users.insert(userRow(2));
+    await source.posts.insert({ title: "Post 1", authorId: 1 });
+    // Same file through the turso driver: a different registry key and a
+    // different driver, but the same store — the old same-driver gate
+    // could not see it, and force:true used to wipe the source's rows.
+    const target: Db = await createDatabase({ driver: "turso", url: `file:${file}`, schema, forceNew: true });
+    openDbs.push(target);
+    await expect(migrateDatabase(source, target, schema, { force: true })).rejects.toThrow(/same location/);
+    // The refused run wiped nothing: the source rows survive.
+    expect(source.users.count()).toBe(2);
+    expect(await source.posts.count()).toBe(1);
+  });
+
+  it("force with a RESTRICT foreign key copies instead of throwing on the parent wipe (#2a)", async () => {
+    const restrictSchema = {
+      users: schema.users,
+      posts: {
+        id: col.id(),
+        title: col.text().searchable(),
+        authorId: col.integer().references("users.id", { onDelete: "RESTRICT" }),
+      },
+    };
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target: Db = createDatabase({ path: join(dir, "target.db"), schema: restrictSchema, forceNew: true });
+    openDbs.push(target);
+    await target.users.insert({ ...userRow(99), name: "Pre-existing" });
+    await target.posts.insert({ title: "Old post", authorId: 1 });
+    // Parents-first wiping used to DELETE the users while the posts
+    // still referenced them, so RESTRICT threw. The wipe now runs
+    // children-first, so the copy succeeds.
+    const report = await migrateDatabase(source, target, restrictSchema, { force: true });
+    expect(report.ok).toBe(true);
+    expect(await target.users.count()).toBe(25);
+    expect(await target.posts.count()).toBe(10);
+    await assertFullCopy(source, target);
+  });
+
+  it("force with tables:['users'] refuses instead of silently wiping the unselected CASCADE child (#2b)", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target = await openDriver("sqlite", dir, "target");
+    await target.users.insert({ ...userRow(99), name: "Pre-existing" });
+    await target.posts.insert({ title: "Old post", authorId: 1 });
+    // posts is outside this run and CASCADE-references users: wiping
+    // users would cascade-delete it. Refuse loudly instead.
+    await expect(
+      migrateDatabase(source, target, schema, { force: true, tables: ["users"] }),
+    ).rejects.toThrow(/not in this run/);
+    // The refused run wiped nothing and copied nothing.
+    expect(await target.users.count()).toBe(1);
+    expect(await target.posts.count()).toBe(1);
+    expect((await target.posts.findFirst({ where: { id: 1 } }))?.title).toBe("Old post");
+  });
+
+  it("force to duckdb with foreign keys copies instead of throwing in the wipe (#2c)", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    await seedSource(source);
+    const target = await openDriver("duckdb", dir, "target");
+    await target.users.insert({ ...userRow(99), name: "Pre-existing" });
+    await target.posts.insert({ title: "Old post", authorId: 1 });
+    // The wipe used to run inside the copy transaction, where DuckDB's
+    // emulated delete cannot run — it threw a Constraint Error. The
+    // wipe now runs outside any transaction on emulated drivers.
+    const report = await migrateDatabase(source, target, schema, { force: true });
+    expect(report.ok).toBe(true);
+    expect(await target.users.count()).toBe(25);
+    expect(await target.posts.count()).toBe(10);
+    await assertFullCopy(source, target);
+  });
+
+  it("a 300-row copy issues O(1) identity syncs per table, not one per row (#10)", async () => {
+    const dir = freshDir();
+    const source = await openDriver("sqlite", dir, "source");
+    for (let i = 1; i <= 300; i++) await source.users.insert(userRow(i));
+    const users = await source.users.findMany({ orderBy: [{ id: "asc" }] });
+    for (let i = 0; i < 10; i++) {
+      await source.posts.insert({ title: `Post ${i + 1}`, authorId: users[i]!.id });
+    }
+    // debug:true logs every DuckDB statement through console.log; the
+    // identity sync is the only statement containing setval.
+    const target: Db = await createDatabase({
+      driver: "duckdb",
+      path: join(dir, "target.duckdb"),
+      schema,
+      forceNew: true,
+      debug: true,
+    });
+    openDbs.push(target);
+    const setvals: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      if (/setval/i.test(args.map(String).join(" "))) setvals.push(args.map(String).join(" "));
+    };
+    try {
+      const report = await migrateDatabase(source, target, schema);
+      expect(report.ok).toBe(true);
+    } finally {
+      console.log = origLog;
+    }
+    // One sync per table (users, posts) — before the fix this was 310
+    // (one per copied row).
+    expect(setvals.length).toBeLessThanOrEqual(2);
+    expect(await target.users.count()).toBe(300);
+    expect(await target.posts.count()).toBe(10);
+    // The sequence still follows the copy: the next auto id continues
+    // past MAX(id).
+    const next = await target.users.insert(userRow(301));
+    expect(next.id).toBe(301);
+  });
+
+  it("a failed force run restores the target's pre-existing rows (undo log, #L1)", async () => {
+    const undoSchema = {
+      users: {
+        id: col.id(),
+        name: col.text(),
+      },
+      posts: {
+        id: col.id(),
+        title: col.text(),
+        authorId: col.integer().references("users.id", { onDelete: "CASCADE" }),
+      },
+      employees: {
+        id: col.id(),
+        name: col.text(),
+        managerId: col.integer().nullable().references("employees.id", { onDelete: "SET NULL" }),
+      },
+    };
+    const dir = freshDir();
+    const source: Db = createDatabase({ path: join(dir, "s.db"), schema: undoSchema, forceNew: true });
+    openDbs.push(source);
+    await source.users.insert({ id: 1, name: "Alice" });
+    await source.posts.insert({ id: 1, title: "Hello", authorId: 1 });
+    // A self-referencing cycle (A -> B -> A) cannot be ordered, so the
+    // employees copy fails after users and posts copied. employees is
+    // last in migration order (users, posts, employees).
+    await source.employees.insert({ id: 2, name: "B", managerId: null });
+    await source.employees.insert({ id: 1, name: "A", managerId: 2 });
+    await source.employees.updateById(2, { managerId: 1 });
+    const target: Db = await createDatabase({ driver: "duckdb", path: join(dir, "t.duckdb"), schema: undoSchema, forceNew: true });
+    openDbs.push(target);
+    await target.users.insert({ id: 9, name: "Old user" });
+    await target.posts.insert({ id: 9, title: "Old post", authorId: 9 });
+    await expect(migrateDatabase(source, target, undoSchema, { force: true })).rejects.toThrow(/cycle/);
+    // The failed run restores the pre-existing rows instead of leaving
+    // the copied rows (or an empty target) behind.
+    expect(await target.users.count()).toBe(1);
+    expect((await target.users.findFirst({ where: { id: 9 } }))?.name).toBe("Old user");
+    expect(await target.posts.count()).toBe(1);
+    expect((await target.posts.findFirst({ where: { id: 9 } }))?.title).toBe("Old post");
+    expect(await target.employees.count()).toBe(0);
   });
 
   it("registry keys normalize spellings of the same location", () => {

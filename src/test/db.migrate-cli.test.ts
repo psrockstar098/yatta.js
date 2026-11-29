@@ -61,6 +61,30 @@ describe("db-migrate CLI", () => {
     expect(status).toBe(1);
     expect(out).toMatch(/same .*location|same database/i);
     expect(out).not.toContain("OK:");
+    // The refusal comes from the CLI's own pre-open check, not from
+    // migrateDatabase after opening: the library's message carries a
+    // "migrateDatabase: " prefix, the CLI's does not.
+    expect(out).not.toContain("migrateDatabase:");
+    // Nothing was wiped: the source rows survive the refused run.
+    expect(countIn(dir, "app.db")).toBe(2);
+  });
+
+  it("refuses a sqlite->turso pair on the same file before opening anything (#1)", () => {
+    const dir = freshDir();
+    seed(dir, "app.db", 2);
+    const { status, out } = runCli(dir, [
+      "--from", "sqlite:./app.db",
+      "--to", "turso:file:./app.db",
+      "--schema", SCHEMA_FILE,
+      "--force",
+    ]);
+    expect(status).toBe(1);
+    expect(out).toMatch(/same .*location|same database/i);
+    expect(out).not.toContain("OK:");
+    // The refusal comes from the CLI's own pre-open check, not from
+    // migrateDatabase after opening: the library's message carries a
+    // "migrateDatabase: " prefix, the CLI's does not.
+    expect(out).not.toContain("migrateDatabase:");
     // Nothing was wiped: the source rows survive the refused run.
     expect(countIn(dir, "app.db")).toBe(2);
   });
