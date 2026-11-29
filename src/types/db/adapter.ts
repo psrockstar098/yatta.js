@@ -277,6 +277,16 @@ export interface DatabaseSession<M extends ExecutionMode = ExecutionMode> {
     table: string,
     schema: TableSchema,
     row: Record<string, unknown>,
+    /**
+     * Internal bulk-insert option — not public API, undocumented. When
+     * `skipIdentitySync` is set, the session does not advance the id
+     * sequence for this row; the caller syncs once afterwards (one
+     * MAX-based sync lands the sequence in the same place as N per-row
+     * syncs). Only the sessions whose sequence does not follow explicit
+     * inserts honour it (PGlite, DuckDB, SurrealDB); the rest have no
+     * sync to skip.
+     */
+    internal?: { skipIdentitySync?: boolean },
   ): ModeResult<M, Record<string, unknown>>;
 
   /**

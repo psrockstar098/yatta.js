@@ -175,7 +175,7 @@ export class Table<
    * const user = db.users.insert({ email: "bob@example.com", name: "Bob" });
    * ```
    */
-  insert(data: TInsert): ModeResult<M, T> {
+  insert(data: TInsert, internal?: { skipIdentitySync?: boolean }): ModeResult<M, T> {
     const payload = this.resolveAliases(data as Record<string, any>);
 
     for (const [colName, def] of this.columns) {
@@ -191,8 +191,10 @@ export class Table<
     // compiler, which also handles the empty-payload DEFAULT VALUES case.
     if (!this.db.adapter.capabilities.compilerSql) {
       // SurrealDB: no runnable SQL — the session builds SurrealQL itself.
+      // The internal skip flag is forwarded so the session's own
+      // identity sync can be batched by the caller (see insertMany).
       return this.db.transaction(() => {
-        return chainResult(this.db.mode, this.db.session.insert(this.name, this.requireSchema(), payload), (row) => {
+        return chainResult(this.db.mode, this.db.session.insert(this.name, this.requireSchema(), payload, internal), (row) => {
           const decoded = this.deserializeRow(row);
           return chainResult(this.db.mode, this.syncFtsInsert(decoded), () => decoded);
         });
@@ -210,7 +212,17 @@ export class Table<
         // sync; drivers that need none (SQLite, Turso) leave the hook
         // unimplemented and this is a no-op. SurrealDB needs none here:
         // its path above goes through session.insert, which syncs itself.
-        return chainResult(this.db.mode, this.syncIdentityAfterInsert(payload), () => {
+        //
+        // The internal skip flag (insertMany / the migrator only) defers
+        // that sync to one batched call at the end — the sync is
+        // MAX-based and idempotent, so one call lands the sequence in
+        // the same place as N per-row calls, with N fewer statements.
+        // It stays internal and undocumented: a public skip would let a
+        // normal caller break the sequence-follow guarantee.
+        const sync = internal?.skipIdentitySync
+          ? modeValue(this.db.mode, undefined)
+          : this.syncIdentityAfterInsert(payload);
+        return chainResult(this.db.mode, sync, () => {
           return chainResult(this.db.mode, this.syncFtsInsert(row), () => row);
         });
       });
@@ -248,11 +260,44 @@ export class Table<
       // Sequential, not Promise.all: each insert opens its own nested
       // savepoint transaction, and concurrent savepoints corrupt each
       // other on single-connection drivers (Turso: "no such savepoint").
-      return collectSequential(
+      //
+      // The per-row identity sync is skipped inside the loop and runs
+      // once at the end (see syncIdentityAfterBatch): the sync is
+      // MAX-based and idempotent, so one call lands the sequence in the
+      // same place as N per-row calls — with N fewer statements.
+      return chainResult(
         this.db.mode,
-        items.map((item) => () => this.insert(item)),
+        collectSequential(
+          this.db.mode,
+          items.map((item) => () => this.insert(item, { skipIdentitySync: true })),
+        ),
+        (rows) => chainResult(this.db.mode, this.syncIdentityAfterBatch(items), () => rows),
       );
     });
+  }
+
+  /**
+   * Advances the id sequence once past the largest explicit
+   * auto-increment id in `items` (the batched half of the identity
+   * sync — see insert()). No-op when no item carries an explicit id,
+   * or when the session has no sync hook (SQLite, Turso). Any row
+   * carrying an explicit id triggers the same end state: the sync
+   * itself reads MAX(id) off the table, so the value passed here only
+   * has to be defined, not maximal — the largest is passed anyway so
+   * the intent reads correctly.
+   */
+  private syncIdentityAfterBatch(items: TInsert[]): ModeResult<M, void> {
+    if (!this.schema) return modeValue(this.db.mode, undefined);
+    const pk = this.primaryKeyColumn;
+    let explicit: unknown;
+    for (const item of items) {
+      const value = (item as Record<string, unknown>)[pk];
+      if (value === undefined || value === null) continue;
+      if (typeof value === "number" && (typeof explicit !== "number" || value > explicit)) explicit = value;
+      else if (explicit === undefined) explicit = value;
+    }
+    if (explicit === undefined) return modeValue(this.db.mode, undefined);
+    return this.syncIdentityAfterInsert({ [pk]: explicit });
   }
 
   // ── FIND ─────────────────────────────────────────────────────────────────

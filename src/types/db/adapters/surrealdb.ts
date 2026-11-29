@@ -987,6 +987,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     table: string,
     schema: TableSchema,
     row: Record<string, unknown>,
+    internal?: { skipIdentitySync?: boolean },
   ): Promise<Record<string, unknown>> {
     await this.ensureReady();
     const columns = columnsOf(schema);
@@ -1071,7 +1072,11 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
       );
       if (repaired[0]) createdRow = repaired[0];
     }
-    await this.syncIdentityAfterInsert(table, schema, row);
+    // The internal skip flag (insertMany only) defers the identity sync
+    // to one batched call at the end — the sync is MAX-based, so one
+    // call lands the sequence in the same place as N per-row calls (and
+    // avoids one full-table scan + DEFINE per row).
+    if (!internal?.skipIdentitySync) await this.syncIdentityAfterInsert(table, schema, row);
     return this.decodeRow(table, schema, createdRow);
   }
 
@@ -1141,10 +1146,16 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
   ): Promise<Record<string, unknown>[]> {
     if (rows.length === 0) return [];
     // One transaction, one insert at a time: the driver is
-    // single-connection — never Promise.all per-row work.
+    // single-connection — never Promise.all per-row work. The identity
+    // sync is batched: skipped per row, run once at the end with any
+    // row carrying an explicit id (the sync reads MAX(id) off the
+    // table, so the value itself does not matter).
     return this.withTxIfNeeded(async (tx) => {
       const out: Record<string, unknown>[] = [];
-      for (const row of rows) out.push(await tx.insert(table, schema, row));
+      for (const row of rows) out.push(await tx.insert(table, schema, row, { skipIdentitySync: true }));
+      const pkCol = pkColumnName(schema);
+      const explicitRow = pkCol === null ? undefined : rows.find((r) => r[pkCol] !== undefined);
+      if (explicitRow) await tx.syncIdentityAfterInsert?.(table, schema, explicitRow);
       return out;
     });
   }
