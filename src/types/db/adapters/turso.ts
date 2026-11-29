@@ -10,6 +10,16 @@
 // object; nesting uses SAVEPOINTs on that one transaction, mirroring how
 // bun:sqlite nests on one connection.
 //
+// Concurrency: the embedded client is a single connection
+// (`concurrency: 1`), so every statement and transaction goes through
+// the shared TursoConnectionGate (turso_gate.ts) — a FIFO mutex plus
+// AsyncLocalStorage, mirroring DuckDB. Root statements and transaction()
+// calls from another async context QUEUE behind an open transaction
+// instead of joining it; nesting inside one async context still uses
+// SAVEPOINTs. A root write issued while a transaction is open therefore
+// runs after that transaction commits or rolls back, on the root client,
+// and survives it — it is never silently swallowed by the rollback.
+//
 // Verified against @libsql/client@0.18.0 (see the probe notes inline):
 // - `createClient({ url: ":memory:" })` and `file:/abs/path.db` both work;
 //   the local client is a connection pool, so embedded use passes
@@ -40,7 +50,7 @@
 // - COUNT(*) comes back as a number (intMode "number", the default);
 //   lastInsertRowid is a bigint (converted to Number for "run" mode).
 
-import type { Client, InValue, ResultSet, Transaction } from "@libsql/client";
+import type { Client, InValue, ResultSet } from "@libsql/client";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -59,6 +69,7 @@ import type {
   TransactionOptions,
 } from "../adapter";
 import { TursoDialect } from "./turso_dialect";
+import { TursoConnectionGate } from "./turso_gate";
 
 /**
  * Loads `@libsql/client` through a computed-specifier `require` (see the
@@ -170,18 +181,13 @@ interface TursoExecutor {
   executeMultiple(sql: string): Promise<void>;
 }
 
-/** Shared mutable state for one Turso database: the open libSQL transaction, if any. */
-interface TursoTxState {
-  tx: Transaction | null;
-}
-
 /** Wiring for a TursoSession: the root session builds it from options, a transaction builds a child from it. */
 interface TursoSessionWiring {
   client: Client;
   path: string;
   isLocal: boolean;
   debug: boolean;
-  txState: TursoTxState;
+  gate: TursoConnectionGate;
   initPromise: Promise<void>;
 }
 
@@ -266,9 +272,16 @@ export const TURSO_CAPABILITIES: AdapterCapabilities = {
 
 /**
  * One Turso connection, implementing the async session contract. Owns the
- * libSQL Client, the FTS5 indexes, and the shared transaction state. The
+ * libSQL Client, the FTS5 indexes, and the single-connection gate. The
  * adapter (TursoAdapter) is the root session; transaction() hands fn a
  * child session over the libSQL Transaction object.
+ *
+ * Concurrency: the embedded client is one connection (`concurrency: 1`),
+ * so every statement and transaction on this adapter goes through the
+ * shared TursoConnectionGate (see turso_gate.ts): root statements from
+ * another async context QUEUE behind an open transaction instead of
+ * joining it, concurrent transaction() calls serialize FIFO, and nesting
+ * inside one async context still uses SAVEPOINTs.
  */
 export class TursoSession implements DatabaseSession<"async"> {
   readonly capabilities: AdapterCapabilities = TURSO_CAPABILITIES;
@@ -282,7 +295,8 @@ export class TursoSession implements DatabaseSession<"async"> {
   protected readonly isLocal: boolean;
   protected readonly debug: boolean;
   protected client: Client;
-  protected readonly txState: TursoTxState;
+  /** The single-connection gate shared by the root session and every child session. */
+  protected readonly gate: TursoConnectionGate;
   protected initPromise: Promise<void>;
   /** Searchable tables whose FTS table is known to exist, so writes skip a lookup. */
   protected ftsReady = new Set<string>();
@@ -297,7 +311,7 @@ export class TursoSession implements DatabaseSession<"async"> {
     this.path = wiring.path;
     this.isLocal = wiring.isLocal;
     this.debug = wiring.debug;
-    this.txState = wiring.txState;
+    this.gate = wiring.gate;
     this.initPromise = wiring.initPromise;
   }
 
@@ -306,9 +320,14 @@ export class TursoSession implements DatabaseSession<"async"> {
     return this.client;
   }
 
-  /** Whether this session is currently inside a transaction. */
+  /**
+   * Whether this async context is currently inside a transaction.
+   * Per-context, not per-connection: a second context running while a
+   * transaction is open elsewhere answers false — its statements queue
+   * behind that transaction instead of joining it.
+   */
   get inTransaction(): boolean {
-    return this.txState.tx !== null;
+    return this.gate.currentTx !== null;
   }
 
   /** Awaits the connection pragmas (no-op once applied). */
@@ -317,14 +336,17 @@ export class TursoSession implements DatabaseSession<"async"> {
   }
 
   /**
-   * Routes a statement at the open transaction when one exists, else at the
-   * root client. Routing the root session into the open transaction mirrors
-   * bun:sqlite, where the one connection executes inside its transaction —
-   * and it never calls the pooled client while the transaction holds the
-   * single connection (the pool would reject that with TRANSACTION_ACTIVE).
+   * Routes a statement at the transaction this async context is running
+   * inside, else at the root client. The gate guarantees the routing is
+   * safe: a root statement from another context waits on the FIFO mutex
+   * (see run()) until no transaction holds the single connection, so it
+   * can never be routed into a transaction it does not own — and a
+   * statement inside a transaction never calls the pooled client while
+   * the transaction holds the connection (the pool would reject that
+   * with TRANSACTION_ACTIVE).
    */
   protected get executor(): TursoExecutor {
-    const tx = this.txState.tx;
+    const tx = this.gate.currentTx;
     if (tx !== null) {
       return {
         // Transaction.execute takes one InStatement object, unlike the
@@ -339,14 +361,14 @@ export class TursoSession implements DatabaseSession<"async"> {
     };
   }
 
-  /** A child session over one open libSQL Transaction, sharing this session's transaction state. */
+  /** A child session over one open libSQL Transaction, sharing this session's connection gate. */
   protected txSession(): TursoSession {
     return new TursoSession({
       client: this.client,
       path: this.path,
       isLocal: this.isLocal,
       debug: this.debug,
-      txState: this.txState,
+      gate: this.gate,
       initPromise: this.initPromise,
     });
   }
@@ -361,6 +383,21 @@ export class TursoSession implements DatabaseSession<"async"> {
    * statement was not an INSERT or the table has no rowid).
    */
   async run(sql: string, params: unknown[] = [], mode: "get" | "all" | "run" = "all"): Promise<unknown> {
+    // Inside a transaction this async context already holds the
+    // connection, so the statement runs straight on it; outside one it
+    // waits its turn on the gate's FIFO mutex — behind any open
+    // transaction — instead of being routed into that transaction.
+    return this.gate.runExclusive(() => this.execRun(sql, params, mode));
+  }
+
+  /**
+   * The ungated half of run(): executes one statement on the executor for
+   * this async context. Only run() and code already holding the gate's
+   * lock (transaction, schema sync, migration lock) may call this — a
+   * direct call from outside the lock could run on the pooled client
+   * while a transaction holds the single connection.
+   */
+  protected async execRun(sql: string, params: unknown[] = [], mode: "get" | "all" | "run" = "all"): Promise<unknown> {
     await this.ensureReady();
     // libSQL's InValue has no `undefined`: a caller passing one means NULL.
     const args = params.map((p) => (p === undefined ? null : p));
@@ -777,11 +814,11 @@ export class TursoSession implements DatabaseSession<"async"> {
     return { rows: [], affectedRows: res.changes };
   }
 
-  /** Runs multi-statement SQL (DDL scripts, migrations). */
+  /** Runs multi-statement SQL (DDL scripts, migrations). Gated like run(): waits behind an open transaction from another context. */
   async executeBatch(sql: string): Promise<void> {
     await this.ensureReady();
     try {
-      await this.executor.executeMultiple(sql);
+      await this.gate.runExclusive(() => this.executor.executeMultiple(sql));
     } catch (err: any) {
       throw new YattaError(err?.message ?? String(err), sql);
     }
@@ -795,20 +832,27 @@ export class TursoSession implements DatabaseSession<"async"> {
    * A root call opens an interactive transaction on the client
    * (`"write"` = BEGIN IMMEDIATE for `mode: "immediate"`, `"deferred"`
    * otherwise) and hands fn a child session over it; commit on success,
-   * rollback on throw. A nested call — one already inside a transaction —
-   * uses a SAVEPOINT on the same transaction instead: the inner failure
-   * rolls back only the inner work, mirroring bun:sqlite's nesting.
+   * rollback on throw. A nested call — one already inside a transaction
+   * in this async context — uses a SAVEPOINT on the same transaction
+   * instead: the inner failure rolls back only the inner work, mirroring
+   * bun:sqlite's nesting.
    *
-   * The child session routes every statement through the Transaction
-   * object, never the pooled client: the transaction holds the single
-   * embedded connection, and the pool rejects client calls while it does.
+   * Concurrency (see turso_gate.ts): the transaction holds the
+   * single-connection gate for its whole duration, so a transaction()
+   * call from another async context while one is open WAITS (FIFO) and
+   * then runs as its own transaction — it never joins the open one, and
+   * two calls launched together never race `client.transaction()` into
+   * TRANSACTION_ACTIVE. The child session routes every statement through
+   * the Transaction object, never the pooled client: the transaction
+   * holds the single embedded connection, and the pool rejects client
+   * calls while it does.
    */
   async transaction<R>(
     fn: (txSession: DatabaseSession<"async">) => Promise<R>,
     options?: TransactionOptions,
   ): Promise<R> {
     await this.ensureReady();
-    if (this.txState.tx !== null) {
+    if (this.gate.currentTx !== null) {
       const sp = `yatta_sp_${++savepointSeq}`;
       const child = this.txSession();
       await child.run(`SAVEPOINT "${sp}";`, [], "run");
@@ -824,20 +868,22 @@ export class TursoSession implements DatabaseSession<"async"> {
     }
 
     const mode = options?.mode === "immediate" ? "write" : "deferred";
-    const tx = await this.client.transaction(mode);
-    this.txState.tx = tx;
-    const child = this.txSession();
-    try {
-      const result = await fn(child);
-      await tx.commit();
-      return result;
-    } catch (err) {
-      try { await tx.rollback(); } catch {}
-      throw err;
-    } finally {
-      this.txState.tx = null;
-      tx.close();
-    }
+    return this.gate.withLock(async () => {
+      const tx = await this.client.transaction(mode);
+      const child = this.txSession();
+      return this.gate.runInTransaction(tx, async () => {
+        try {
+          const result = await fn(child);
+          await tx.commit();
+          return result;
+        } catch (err) {
+          try { await tx.rollback(); } catch {}
+          throw err;
+        } finally {
+          tx.close();
+        }
+      });
+    });
   }
 
   // ── FTS internals (protected: the adapter subclass uses them) ───────────
@@ -939,35 +985,50 @@ export class TursoSession implements DatabaseSession<"async"> {
   protected async syncSchemaOnce(schema: DatabaseSchema): Promise<void> {
     const schemaHash = crypto.createHash("sha256").update(JSON.stringify(schema)).digest("hex").slice(0, 16);
 
-    // PRAGMA foreign_keys is a no-op inside a transaction, so it is toggled
-    // outside the transaction below — on the same single pooled connection
-    // the transaction then borrows. Local only; remote servers are not
-    // toggled (untested path).
-    if (this.isLocal) await this.run("PRAGMA foreign_keys = OFF;", [], "run");
-
-    try {
-      // "write" is BEGIN IMMEDIATE, not the deferred BEGIN a default
-      // transaction issues: taking the write lock up front makes
-      // busy_timeout apply as intended instead of failing at once.
-      const tx = await this.client.transaction("write");
-      this.txState.tx = tx;
-      try {
-        const child = this.txSession();
-        await child.syncSchemaBody(schema, schemaHash);
-        await tx.commit();
-      } catch (err) {
-        try { await tx.rollback(); } catch {}
-        throw err;
-      } finally {
-        this.txState.tx = null;
-        tx.close();
-      }
-    } finally {
-      if (this.isLocal) {
-        try { await this.run("PRAGMA foreign_keys = ON;", [], "run"); } catch {}
-      }
-      this.clearStatementCache();
+    // Already inside a transaction on this connection (same async
+    // context): apply the schema inside it. PRAGMA foreign_keys is a
+    // no-op inside a transaction, so the toggles are skipped — and opening
+    // a second transaction here would leak the outer one.
+    if (this.gate.currentTx !== null) {
+      await this.txSession().syncSchemaBody(schema, schemaHash);
+      return;
     }
+
+    // The whole sync — PRAGMA toggles included — runs under one hold of
+    // the gate, so no other transaction can slip between the FK toggle
+    // and the transaction open. execRun, not run(): run() would try to
+    // take the lock this section already holds.
+    await this.gate.withLock(async () => {
+      // PRAGMA foreign_keys is a no-op inside a transaction, so it is toggled
+      // outside the transaction below — on the same single pooled connection
+      // the transaction then borrows. Local only; remote servers are not
+      // toggled (untested path).
+      if (this.isLocal) await this.execRun("PRAGMA foreign_keys = OFF;", [], "run");
+
+      try {
+        // "write" is BEGIN IMMEDIATE, not the deferred BEGIN a default
+        // transaction issues: taking the write lock up front makes
+        // busy_timeout apply as intended instead of failing at once.
+        const tx = await this.client.transaction("write");
+        await this.gate.runInTransaction(tx, async () => {
+          try {
+            const child = this.txSession();
+            await child.syncSchemaBody(schema, schemaHash);
+            await tx.commit();
+          } catch (err) {
+            try { await tx.rollback(); } catch {}
+            throw err;
+          } finally {
+            tx.close();
+          }
+        });
+      } finally {
+        if (this.isLocal) {
+          try { await this.execRun("PRAGMA foreign_keys = ON;", [], "run"); } catch {}
+        }
+        this.clearStatementCache();
+      }
+    });
   }
 
   /**
@@ -1319,7 +1380,7 @@ export class TursoAdapter extends TursoSession implements DatabaseAdapter<"async
       path: resolved.path,
       isLocal: resolved.isLocal,
       debug: options.debug ?? false,
-      txState: { tx: null },
+      gate: new TursoConnectionGate(),
       // Pragmas are local-only; a remote server owns its own.
       initPromise: resolved.isLocal ? applyTursoPragmas(client, resolved.path) : Promise.resolve(),
     });
@@ -1373,39 +1434,50 @@ export class TursoAdapter extends TursoSession implements DatabaseAdapter<"async
    */
   async withMigrationLock<R>(fn: (session: DatabaseSession<"async">) => Promise<R>): Promise<R> {
     await this.ensureReady();
-    if (this.txState.tx !== null) {
-      // Already inside a transaction: the lock cannot be taken; fn runs inside it.
+    if (this.gate.currentTx !== null) {
+      // Already inside a transaction in this async context: the lock
+      // cannot be taken; fn runs inside it (its statements route to the
+      // transaction through the gate).
       return fn(this);
     }
 
-    let fkWasOn = false;
-    if (this.isLocal) {
-      try {
-        const fkRow = (await this.run("PRAGMA foreign_keys", [], "get")) as { foreign_keys: number } | null;
-        fkWasOn = fkRow?.foreign_keys === 1;
-        if (fkWasOn) await this.run("PRAGMA foreign_keys = OFF;", [], "run");
-      } catch {
-        fkWasOn = false;
+    // Whole lock — FK toggles included — under one hold of the gate, so
+    // no other transaction can slip between the toggle and the open.
+    // execRun, not run(): run() would try to take the lock this section
+    // already holds.
+    return this.gate.withLock(async () => {
+      let fkWasOn = false;
+      if (this.isLocal) {
+        try {
+          const fkRow = (await this.execRun("PRAGMA foreign_keys", [], "get")) as { foreign_keys: number } | null;
+          fkWasOn = fkRow?.foreign_keys === 1;
+          if (fkWasOn) await this.execRun("PRAGMA foreign_keys = OFF;", [], "run");
+        } catch {
+          fkWasOn = false;
+        }
       }
-    }
 
-    const tx = await this.client.transaction("write");
-    this.txState.tx = tx;
-    const child = this.txSession();
-    try {
-      const result = await fn(child);
-      await tx.commit();
-      return result;
-    } catch (err) {
-      try { await tx.rollback(); } catch {}
-      throw err;
-    } finally {
-      this.txState.tx = null;
-      tx.close();
-      if (fkWasOn) {
-        try { await this.run("PRAGMA foreign_keys = ON;", [], "run"); } catch {}
+      const tx = await this.client.transaction("write");
+      try {
+        return await this.gate.runInTransaction(tx, async () => {
+          const child = this.txSession();
+          try {
+            const result = await fn(child);
+            await tx.commit();
+            return result;
+          } catch (err) {
+            try { await tx.rollback(); } catch {}
+            throw err;
+          } finally {
+            tx.close();
+          }
+        });
+      } finally {
+        if (fkWasOn) {
+          try { await this.execRun("PRAGMA foreign_keys = ON;", [], "run"); } catch {}
+        }
       }
-    }
+    });
   }
 
   /**
@@ -1502,10 +1574,7 @@ export class TursoAdapter extends TursoSession implements DatabaseAdapter<"async
     let swapped = false;
     try {
       this.clearStatementCache();
-      if (this.txState.tx !== null) {
-        try { this.txState.tx.close(); } catch {}
-        this.txState.tx = null;
-      }
+      this.gate.discardActiveTransaction();
       // Checkpoint first so committed transactions are folded from the
       // WAL into the main file before the connection closes; the WAL
       // files are then moved alongside the rollback copy, not deleted,
@@ -1576,12 +1645,9 @@ export class TursoAdapter extends TursoSession implements DatabaseAdapter<"async
 
   /** Closes the libSQL client and frees resources. */
   async close(): Promise<void> {
-    if (this.txState.tx !== null) {
-      // Closing the transaction rolls it back; the client cannot close
-      // cleanly while it holds the single connection.
-      try { this.txState.tx.close(); } catch {}
-      this.txState.tx = null;
-    }
+    // Closing the transaction rolls it back; the client cannot close
+    // cleanly while it holds the single connection.
+    this.gate.discardActiveTransaction();
     this.clearStatementCache();
     this.closed = true;
     this.client.close();

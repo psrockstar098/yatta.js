@@ -89,7 +89,7 @@ methods need column definitions.
 | Full-text search | FTS5 | pg_fts (tsvector + GIN on a `__yatta_tsv` generated column) with ILIKE fallback | FTS5 incl. `bm25()` + `fts5vocab` | LIKE fallback ranked by (column, token) matches — the FTS extension cannot be installed offline | BM25 index per searchable column, rank = `-search::score` |
 | Vectors | sqlite-vec | pgvector | — | — | — |
 | Backup / restore | file copy (`VACUUM INTO`) | PGlite tar (`dumpDataDir("gzip")` / `loadDataDir`) | `VACUUM INTO` | `CHECKPOINT` + file copy; an in-memory database cannot be backed up or restored into | `EXPORT` / `IMPORT` snapshot |
-| Multi-process safe | yes (WAL + `busy_timeout`) | yes (single connection + FIFO gate) | yes (embedded, `concurrency: 1`) | yes (single connection + FIFO mutex) | yes (embedded) |
+| Multi-process safe | yes (WAL + `busy_timeout`) | yes (single connection + FIFO gate) | yes (embedded, `concurrency: 1` + FIFO gate) | yes (single connection + FIFO mutex) | yes (embedded) |
 | Max bind params | 999 | 65535 | 999 | — | — |
 
 Backup files are **not interchangeable** between drivers: a SQLite backup
@@ -164,7 +164,21 @@ including the SurrealDB null handling: `docs/db-migration.md`.
   converted to `Uint8Array`; `COUNT(*)` is a number;
   `lastInsertRowid` is a bigint converted to `Number`. `restore()`
   clears the cached search vocabulary (and the FTS-verified flag), so
-  typo correction reflects the restored file.
+  typo correction reflects the restored file. **Concurrency (FIFO gate,
+  `db/adapters/turso_gate.ts` — queue, DuckDB style, not fail-fast):**
+  the embedded client is one connection, so a `transaction()` call from
+  another async context while one is open WAITS (FIFO) and then runs as
+  its own transaction — it never joins the open one, and two calls
+  launched together never race into `TRANSACTION_ACTIVE`. A root
+  statement issued from another context while a transaction is open
+  likewise waits, then runs on the root client and survives that
+  transaction's rollback. Nesting inside one async context still uses
+  `SAVEPOINT`s (an inner failure rolls back only the inner work), and
+  the root handle's statements inside its own transaction's context
+  join that transaction — use the `tx` handle there. `inTransaction`
+  is per async context for the same reason: it answers whether THIS
+  context is inside a transaction, not whether any context holds the
+  connection.
 - **SQLite.** `restore()` clears the cached search vocabulary (and the
   FTS-verified flag), so typo correction reflects the restored file.
   Integers past 2^53 are rounded silently — see the integers limit below.
@@ -244,6 +258,7 @@ The split of `src/types/db.ts` (Phase 1, Step 1) put the pieces here:
 | `db/adapters/pglite_gate.ts` | The PGlite single-connection gate |
 | `db/adapters/pglite.ts` | `PGliteSession` + `PGliteAdapter` — `@electric-sql/pglite` |
 | `db/adapters/turso_dialect.ts` | `TursoDialect` — the libSQL SQL strings |
+| `db/adapters/turso_gate.ts` | `TursoConnectionGate` — the Turso single-connection gate (FIFO mutex + AsyncLocalStorage) |
 | `db/adapters/turso.ts` | `TursoSession` + `TursoAdapter` — `@libsql/client` |
 | `db/adapters/duckdb_dialect.ts` | `DuckDBDialect` — the DuckDB SQL strings |
 | `db/adapters/duckdb.ts` | `DuckDBSession` + `DuckDBAdapter` — `@duckdb/node-api` |

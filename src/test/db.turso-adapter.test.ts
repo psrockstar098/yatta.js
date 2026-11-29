@@ -278,6 +278,72 @@ describe("session transactions", () => {
   });
 });
 
+describe("concurrent transactions (FIFO gate)", () => {
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function fileAdapter() {
+    const dir = tmpDir();
+    const adapter = new TursoAdapter({ path: path.join(dir, "app.db") });
+    await adapter.syncSchema(schema as any);
+    return adapter;
+  }
+
+  async function userNames(s: TursoAdapter): Promise<string[]> {
+    return (await s.find("users", usersSchema as any, {})).map((r) => r.name as string).sort();
+  }
+
+  it("a committed concurrent transaction survives another transaction's rollback", async () => {
+    const s = await fileAdapter();
+    // tx1 opens, inserts, awaits, then throws (rolls back). tx2 starts
+    // while tx1 is still open: it must NOT join tx1's transaction — its
+    // row must survive tx1's rollback.
+    const tx1 = s.transaction(async (tx) => {
+      await tx.insert("users", usersSchema as any, { name: "One", bio: "", age: 30, active: true, tags: [] });
+      await delay(200);
+      throw new Error("tx1 boom");
+    });
+    await delay(80);
+    const tx2 = s.transaction(async (tx) => {
+      await tx.insert("users", usersSchema as any, { name: "Two", bio: "", age: 31, active: true, tags: [] });
+    });
+    await expect(tx1).rejects.toThrow("tx1 boom");
+    await tx2;
+    expect(await userNames(s)).toEqual(["Two"]);
+    await s.close();
+  });
+
+  it("a root write issued while a transaction is open survives that transaction's rollback", async () => {
+    const s = await fileAdapter();
+    const txP = s.transaction(async (tx) => {
+      await tx.insert("users", usersSchema as any, { name: "TxRow", bio: "", age: 30, active: true, tags: [] });
+      await delay(200);
+      throw new Error("boom");
+    });
+    await delay(80);
+    // Issued from outside the transaction's async context: this must
+    // wait for the transaction to finish, then run on the root client —
+    // not be silently swallowed by the rollback.
+    await s.insert("users", usersSchema as any, { name: "RootRow", bio: "", age: 31, active: true, tags: [] });
+    await expect(txP).rejects.toThrow("boom");
+    expect(await userNames(s)).toEqual(["RootRow"]);
+    await s.close();
+  });
+
+  it("two transactions launched together both complete", async () => {
+    const s = await fileAdapter();
+    await Promise.all([
+      s.transaction(async (tx) => {
+        await tx.insert("users", usersSchema as any, { name: "A", bio: "", age: 30, active: true, tags: [] });
+      }),
+      s.transaction(async (tx) => {
+        await tx.insert("users", usersSchema as any, { name: "B", bio: "", age: 31, active: true, tags: [] });
+      }),
+    ]);
+    expect(await userNames(s)).toEqual(["A", "B"]);
+    await s.close();
+  });
+});
+
 describe("session search (FTS5)", () => {
   it("searches ranked by bm25, honours where/limit/offset, and the vocabulary feeds typo work", async () => {
     const s = await memAdapter();
