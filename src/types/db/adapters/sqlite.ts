@@ -57,12 +57,17 @@ function isSqliteBusy(err: unknown): boolean {
   );
 }
 
-/** Short synchronous wait for the open-time retries below. Runs once at construction. */
+/**
+ * Short synchronous wait for the open-time and schema-sync retries below.
+ * Parks the thread instead of spinning: the old `while (Date.now() < until) {}`
+ * loop burned a whole core for the backoff (up to ~720 ms across the
+ * retries). The browser main-thread ban on Atomics.wait does not apply to
+ * Bun. The return value ("ok" / "timed-out" / "not-equal") is ignored: the
+ * wait is never woken early, so any outcome means "slept for `ms`".
+ */
+const sleepWaiter = new Int32Array(new SharedArrayBuffer(4));
 function sleepBusy(ms: number): void {
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    /* wait for the competing connection to finish */
-  }
+  Atomics.wait(sleepWaiter, 0, 0, ms);
 }
 
 /** FTS5 table name for a base table. */
@@ -72,6 +77,77 @@ export function ftsTableName(tableName: string): string {
 
 function ftsVocabTableName(tableName: string): string {
   return `_fts_${tableName}_vocab`;
+}
+
+/**
+ * Returns `createSql` with its table name replaced by `newName` (quoted).
+ *
+ * Stored DDL keeps bracket/backtick quoting verbatim (`CREATE TABLE [widg] …`,
+ * ``CREATE TABLE `tick` …``), so a regex that only knows `"` and bare names
+ * silently no-ops on those tables — and the rebuild then fails with "table
+ * already exists". This scans the name token quote-aware instead: `"name"`,
+ * `[name]`, `` `name` ``, or a bare name, optionally preceded by a `schema.`
+ * qualifier. A name token that cannot be found — or that names a different
+ * table than expected — throws instead of silently rebuilding the wrong
+ * table. (Duplicated in adapters/turso.ts: the two rebuild paths are
+ * duplicated already, and this helper belongs to them.)
+ */
+function renameTableInCreateSql(createSql: string, tableName: string, newName: string): string {
+  const head = /^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?/i.exec(createSql);
+  if (!head) {
+    throw new YattaError(
+      `Cannot rebuild a table: the stored CREATE TABLE text does not start with CREATE TABLE.`,
+    );
+  }
+  const readToken = (start: number): { name: string; start: number; end: number } => {
+    const ch = createSql[start];
+    if (ch === '"' || ch === "`") {
+      // A doubled quote is an escaped quote inside the name, not its end.
+      let j = start + 1;
+      while (j < createSql.length) {
+        if (createSql[j] === ch) {
+          if (createSql[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          return { name: createSql.slice(start + 1, j), start, end: j + 1 };
+        }
+        j++;
+      }
+      throw new YattaError(
+        `Cannot rebuild a table: the stored CREATE TABLE text has an unterminated quoted table name.`,
+      );
+    }
+    if (ch === "[") {
+      const close = createSql.indexOf("]", start + 1);
+      if (close === -1) {
+        throw new YattaError(
+          `Cannot rebuild a table: the stored CREATE TABLE text has an unterminated bracket-quoted table name.`,
+        );
+      }
+      return { name: createSql.slice(start + 1, close), start, end: close + 1 };
+    }
+    const bare = /^[A-Za-z_][A-Za-z0-9_$]*/.exec(createSql.slice(start));
+    if (!bare) {
+      throw new YattaError(
+        `Cannot rebuild a table: the stored CREATE TABLE text has no table name after CREATE TABLE.`,
+      );
+    }
+    return { name: bare[0], start, end: start + bare[0].length };
+  };
+  let token = readToken(head[0].length);
+  // Optional schema qualifier: `main."t"` / `main.[t]` — the name is the
+  // token after the dot.
+  if (createSql[token.end] === ".") {
+    token = readToken(token.end + 1);
+  }
+  if (token.name !== tableName) {
+    throw new YattaError(
+      `Cannot rebuild "${tableName}": the stored CREATE TABLE names "${token.name}" instead.`,
+    );
+  }
+  const quotedNew = `"${newName.replace(/"/g, '""')}"`;
+  return `${createSql.slice(0, token.start)}${quotedNew}${createSql.slice(token.end)}`;
 }
 
 /** Column definitions of one table's schema, as a Map. */
@@ -377,14 +453,34 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     // gets LIMIT -1 (SQLite's "no upper bound"), the same idiom findMany uses.
     const limitSql = query.limit !== undefined ? `LIMIT ${query.limit}` : query.offset !== undefined ? "LIMIT -1" : "";
     const offsetSql = query.offset !== undefined ? `OFFSET ${query.offset}` : "";
+    // `where` is pushed into the hit query BEFORE limit/offset. The FTS
+    // table is standalone, so the filter runs as a subquery on the base
+    // table — its columns are the only ones in scope there, so a filter
+    // on a searchable column can never be ambiguous with the FTS table's
+    // own copy of it. Filtering after the limit under-returned and
+    // misaligned pages whenever the first hits failed the filter.
+    const hasWhere = query.where !== undefined && Object.keys(query.where).length > 0;
+    let whereClause = "";
+    let whereParams: unknown[] = [];
+    if (hasWhere) {
+      // The MATCH expression is param 1, so the filter's params start at 2.
+      const compiled = this.compiler.compileWhere(table, columnsOf(schema), query.where, 2);
+      whereClause = compiled.clause;
+      whereParams = compiled.params;
+    }
+    const base = this.dialect.quoteIdent(table);
+    const pkQuoted = this.dialect.quoteIdent(pkCol);
+    const whereSql = hasWhere
+      ? ` AND "__yatta_pk" IN (SELECT CAST(${pkQuoted} AS TEXT) FROM ${base} WHERE ${whereClause})`
+      : "";
     const sql = [
       `SELECT "__yatta_pk" AS pk, bm25(${fts}) AS rank FROM ${fts}`,
-      `WHERE ${fts} MATCH ? ORDER BY rank ASC`,
+      `WHERE ${fts} MATCH ?${whereSql} ORDER BY rank ASC`,
       limitSql,
       offsetSql,
     ].filter(Boolean).join(" ").concat(";");
 
-    const hits = this.run(sql, [matchExpr], "all") as { pk: unknown; rank: number }[];
+    const hits = this.run(sql, [matchExpr, ...whereParams], "all") as { pk: unknown; rank: number }[];
     if (hits.length === 0) return [];
 
     const pkDef = columnsOf(schema).get(pkCol);
@@ -397,10 +493,9 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     };
     const pks = hits.map((h) => coercePk(h.pk));
     const pkFilter = { [pkCol]: { in: pks } } as any;
-    const where = query.where && Object.keys(query.where).length > 0
-      ? ({ AND: [query.where, pkFilter] } as WhereClause<any>)
-      : pkFilter;
-    const rows = this.find(table, schema, { where });
+    // The hits are already filtered by `where` above; this find only maps
+    // them back to rows, in rank order.
+    const rows = this.find(table, schema, { where: pkFilter });
     const byPk = new Map(rows.map((r) => [String((r as any)[pkCol]), r]));
 
     const out: Array<{ row: Record<string, unknown>; rank: number }> = [];
@@ -1281,7 +1376,7 @@ export class SqliteAdapter extends SqliteSession implements DatabaseAdapter<"syn
 
     this.db.run(`DROP TABLE IF EXISTS "_yatta_rebuild_${quoted}"`);
     this.db.run(
-      rebuilt.replace(new RegExp(`^CREATE TABLE (IF NOT EXISTS )?"?${quoted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"?`), `CREATE TABLE "_yatta_rebuild_${quoted}"`),
+      renameTableInCreateSql(rebuilt, tableName, `_yatta_rebuild_${quoted}`),
     );
     this.db.run(
       `INSERT INTO "_yatta_rebuild_${quoted}" (${insertColumns}) SELECT ${insertColumns} FROM "${quoted}";`,

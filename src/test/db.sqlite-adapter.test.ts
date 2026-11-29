@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { col } from "../types/db/schema";
 import { createAdapter } from "../types/db/adapter";
+import { createDatabase } from "../types/db";
 import { YattaError } from "../types/db/errors";
 
 const schema = {
@@ -273,6 +274,52 @@ describe("session search (FTS5)", () => {
     s.close();
   });
 
+  it("search applies where BEFORE limit/offset, so filtered pages are full and aligned", () => {
+    const s = memAdapter();
+    const rows = [
+      { name: "laptop one", bio: "device", age: 1, active: false, tags: [] },
+      { name: "laptop two", bio: "device", age: 2, active: false, tags: [] },
+      { name: "laptop three", bio: "device", age: 3, active: true, tags: [] },
+      { name: "laptop four", bio: "device", age: 4, active: true, tags: [] },
+      { name: "laptop five", bio: "device", age: 5, active: true, tags: [] },
+    ];
+    for (const r of rows) {
+      const inserted = s.insert("users", usersSchema as any, r);
+      s.syncSearchRow("users", usersSchema as any, inserted, "insert");
+    }
+    const base = {
+      tokens: ["laptop"],
+      expandedGroups: [[["laptop"]]],
+      columns: [],
+      typoCorrection: false,
+    };
+    // The first two hits fail the filter; the next three pass it. A
+    // limit applied before the filter would return 0 rows here.
+    const page1 = s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+    });
+    expect(page1.map((h) => h.row.name)).toEqual(["laptop three", "laptop four"]);
+
+    const page2 = s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+      offset: 1,
+    });
+    expect(page2.map((h) => h.row.name)).toEqual(["laptop four", "laptop five"]);
+
+    const page3 = s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+      offset: 2,
+    });
+    expect(page3.map((h) => h.row.name)).toEqual(["laptop five"]);
+    s.close();
+  });
+
   it("syncSearchRow update/delete and rebuildSearchIndex repair the index", () => {
     const s = memAdapter();
     const a = s.insert("users", usersSchema as any, { name: "Ada", bio: "writes code", age: 36, active: true, tags: [] });
@@ -380,5 +427,95 @@ describe("adapter schema sync", () => {
     expect(cols).toContain("nickname");
     expect(a2.count("users", usersSchema as any)).toBe(1);
     a2.close();
+  });
+});
+
+describe("busy retries (sleepBusy backoff)", () => {
+  it("open + syncSchema succeed when another process briefly holds a write lock", async () => {
+    const dir = tmpDir();
+    const dbPath = path.join(dir, "app.db");
+    const lockPath = path.join(dir, "locked");
+    // Holder: a child process that takes BEGIN IMMEDIATE on the fresh file
+    // (still in rollback-journal mode, so the open-time WAL switch in the
+    // test process contends), signals readiness, holds ~350 ms, commits.
+    const scriptPath = path.join(dir, "holder.ts");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        `import { Database } from "bun:sqlite";`,
+        `import fs from "node:fs";`,
+        `const [dbPath, lockPath] = process.argv.slice(2);`,
+        `const db = new Database(dbPath);`,
+        `db.exec("BEGIN IMMEDIATE");`,
+        `fs.writeFileSync(lockPath, "locked");`,
+        `await new Promise((r) => setTimeout(r, 350));`,
+        `db.exec("COMMIT");`,
+        `db.close();`,
+        ``,
+      ].join("\n"),
+    );
+    const child = Bun.spawn([process.execPath, scriptPath, dbPath, lockPath], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    // Wait until the holder actually holds the lock before opening.
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(lockPath)) {
+      if (Date.now() > deadline) throw new Error("holder never took the lock");
+      await Bun.sleep(10);
+    }
+    const start = Date.now();
+    const adapter = createAdapter("sqlite", { path: dbPath });
+    adapter.syncSchema(schema as any);
+    const elapsed = Date.now() - start;
+    expect(adapter.count("users", usersSchema as any)).toBe(0);
+    adapter.close();
+    await child.exited;
+    if (child.exitCode !== 0) {
+      throw new Error(`holder failed: ${await new Response(child.stderr).text()}`);
+    }
+    // The open waited through the backoff instead of sailing through
+    // uncontended (a few ms) or failing on SQLITE_BUSY.
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+  });
+});
+
+describe("Table.insert FTS fast path with an explicit pk", () => {
+  it("re-inserting an explicitly supplied pk after an out-of-band delete leaves exactly one hit", () => {
+    const db = createDatabase({
+      path: ":memory:",
+      schema: { docs: { id: col.id(), title: col.text().searchable() } },
+      forceNew: true,
+    });
+    db.docs.insert({ title: "hello world" });
+    // One search sets ftsVerified, so the count check that would rebuild
+    // the index never runs again in this process.
+    expect(db.docs.search("hello").length).toBe(1);
+    // The row is deleted outside the Table paths, so its FTS entry stays.
+    db.exec("DELETE FROM docs WHERE id = 1");
+    expect(db.docs.findMany().length).toBe(0);
+    // Re-inserting the same explicit pk must replace the stale FTS entry,
+    // not add a second one for the same pk.
+    db.docs.insert({ id: 1, title: "hello world" });
+    const hits = db.docs.search("hello");
+    expect(hits.length).toBe(1);
+    expect(hits[0]!.row.id).toBe(1);
+    db.close();
+  });
+
+  it("an ORM-generated pk still takes the fast path (no duplicate on a plain re-insert cycle)", () => {
+    const db = createDatabase({
+      path: ":memory:",
+      schema: { docs: { id: col.id(), title: col.text().searchable() } },
+      forceNew: true,
+    });
+    const row = db.docs.insert({ title: "hello world" });
+    expect(db.docs.search("hello").length).toBe(1);
+    // Delete through the Table path (FTS entry removed with the row), then
+    // insert fresh: the generated pk is new, so one hit, not two.
+    db.docs.delete({ where: { id: row.id } });
+    db.docs.insert({ title: "hello world" });
+    expect(db.docs.search("hello").length).toBe(1);
+    db.close();
   });
 });

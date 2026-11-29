@@ -16,6 +16,7 @@ import path from "node:path";
 import { col } from "../types/db/schema";
 import { TursoAdapter } from "../types/db/adapters/turso";
 import { TursoDialect } from "../types/db/adapters/turso_dialect";
+import { createDatabase } from "../types/db";
 import { YattaError } from "../types/db/errors";
 
 const schema = {
@@ -387,6 +388,52 @@ describe("session search (FTS5)", () => {
     await s.close();
   });
 
+  it("search applies where BEFORE limit/offset, so filtered pages are full and aligned", async () => {
+    const s = await memAdapter();
+    const rows = [
+      { name: "laptop one", bio: "device", age: 1, active: false, tags: [] },
+      { name: "laptop two", bio: "device", age: 2, active: false, tags: [] },
+      { name: "laptop three", bio: "device", age: 3, active: true, tags: [] },
+      { name: "laptop four", bio: "device", age: 4, active: true, tags: [] },
+      { name: "laptop five", bio: "device", age: 5, active: true, tags: [] },
+    ];
+    for (const r of rows) {
+      const inserted = await s.insert("users", usersSchema as any, r);
+      await s.syncSearchRow("users", usersSchema as any, inserted, "insert");
+    }
+    const base = {
+      tokens: ["laptop"],
+      expandedGroups: [[["laptop"]]],
+      columns: [],
+      typoCorrection: false,
+    };
+    // The first two hits fail the filter; the next three pass it. A
+    // limit applied before the filter would return 0 rows here.
+    const page1 = await s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+    });
+    expect(page1.map((h) => h.row.name)).toEqual(["laptop three", "laptop four"]);
+
+    const page2 = await s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+      offset: 1,
+    });
+    expect(page2.map((h) => h.row.name)).toEqual(["laptop four", "laptop five"]);
+
+    const page3 = await s.search("users", usersSchema as any, {
+      ...base,
+      where: { active: true } as any,
+      limit: 2,
+      offset: 2,
+    });
+    expect(page3.map((h) => h.row.name)).toEqual(["laptop five"]);
+    await s.close();
+  });
+
   it("syncSearchRow update/delete and rebuildSearchIndex repair the index", async () => {
     const s = await memAdapter();
     const a = await s.insert("users", usersSchema as any, { name: "Ada", bio: "writes code", age: 36, active: true, tags: [] });
@@ -528,5 +575,70 @@ describe("adapter schema sync", () => {
     const second = await a2.insert("items", v2.items as any, { name: "second" });
     expect(second.id).toBe(2);
     await a2.close();
+  });
+
+  it("rebuilds a bracket/backtick-quoted table created outside Yatta", async () => {
+    // sqlite_master keeps bracket/backtick quoting verbatim, and the old
+    // rename regex (only `"` or bare) never matched, so the rebuild
+    // failed with "table [widg] already exists".
+    for (const [ddlName, tableName] of [["[widg]", "widg"], ["`tick`", "tick"]] as const) {
+      const s = new TursoAdapter({ path: ":memory:" });
+      await s.executeRaw(`CREATE TABLE ${ddlName} ("id" TEXT PRIMARY KEY, "body" TEXT)`);
+      await s.executeRaw(`INSERT INTO ${ddlName} ("id", "body") VALUES ('n1', 'hello')`);
+      await s.syncSchema({
+        [tableName]: { id: col.text(), body: col.text(), createdAt: col.createdAt() },
+      } as any);
+      const cols = (await s.listColumns(tableName)).map((c) => c.name);
+      expect(cols).toContain("createdAt");
+      const rows = await s.find(
+        tableName,
+        { id: col.text(), body: col.text(), createdAt: col.createdAt() } as any,
+        {},
+      );
+      expect(rows.map((r) => ({ id: r.id, body: r.body }))).toEqual([{ id: "n1", body: "hello" }]);
+      await s.close();
+    }
+  });
+});
+
+describe("Table.insert FTS fast path with an explicit pk", () => {
+  it("re-inserting an explicitly supplied pk after an out-of-band delete leaves exactly one hit", async () => {
+    const db = await createDatabase({
+      driver: "turso",
+      path: ":memory:",
+      schema: { docs: { id: col.id(), title: col.text().searchable() } },
+      forceNew: true,
+    });
+    await db.docs.insert({ title: "hello world" });
+    // One search sets ftsVerified, so the count check that would rebuild
+    // the index never runs again in this process.
+    expect((await db.docs.search("hello")).length).toBe(1);
+    // The row is deleted outside the Table paths, so its FTS entry stays.
+    await db.rawRun("DELETE FROM docs WHERE id = 1");
+    expect((await db.docs.findMany()).length).toBe(0);
+    // Re-inserting the same explicit pk must replace the stale FTS entry,
+    // not add a second one for the same pk.
+    await db.docs.insert({ id: 1, title: "hello world" });
+    const hits = await db.docs.search("hello");
+    expect(hits.length).toBe(1);
+    expect(hits[0]!.row.id).toBe(1);
+    await db.close();
+  });
+
+  it("an ORM-generated pk still takes the fast path (no duplicate on a plain re-insert cycle)", async () => {
+    const db = await createDatabase({
+      driver: "turso",
+      path: ":memory:",
+      schema: { docs: { id: col.id(), title: col.text().searchable() } },
+      forceNew: true,
+    });
+    const row = await db.docs.insert({ title: "hello world" });
+    expect((await db.docs.search("hello")).length).toBe(1);
+    // Delete through the Table path (FTS entry removed with the row), then
+    // insert fresh: the generated pk is new, so one hit, not two.
+    await db.docs.delete({ where: { id: row.id } });
+    await db.docs.insert({ title: "hello world" });
+    expect((await db.docs.search("hello")).length).toBe(1);
+    await db.close();
   });
 });

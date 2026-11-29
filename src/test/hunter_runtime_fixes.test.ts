@@ -438,6 +438,54 @@ describe("hunter runtime fixes — database", () => {
     const rows = (db as any).rawAll(`SELECT "id", "body" FROM "notes"`);
     expect(rows).toEqual([{ id: "n1", body: "hello" }]);
   });
+
+  it("rebuildTableWithColumn adds a column to a bracket-quoted table", () => {
+    const dir = tmpDir("yatta-hunter-rebuild-");
+    const dbPath = path.join(dir, "notes.db");
+    // Pre-existing table created outside Yatta, its name bracket-quoted:
+    // sqlite_master keeps the brackets verbatim, and the old rename regex
+    // (only `"` or bare) never matched, so the rebuild failed with
+    // "table [widg] already exists".
+    const raw = new Database(dbPath);
+    raw.run(`CREATE TABLE [widg] ("id" TEXT PRIMARY KEY, "body" TEXT);`);
+    raw.run(`INSERT INTO [widg] ("id", "body") VALUES ('n1', 'hello');`);
+    raw.close();
+    const schema = {
+      widg: {
+        id: col.text(),
+        body: col.text(),
+        createdAt: col.createdAt(),
+      },
+    };
+    const db = createDatabase({ path: dbPath, schema, forceNew: false });
+    dbs.push(db);
+    const cols = (db as any).rawAll(`PRAGMA table_info("widg")`) as { name: string }[];
+    expect(cols.map((c) => c.name)).toContain("createdAt");
+    const rows = (db as any).rawAll(`SELECT "id", "body" FROM "widg"`);
+    expect(rows).toEqual([{ id: "n1", body: "hello" }]);
+  });
+
+  it("rebuildTableWithColumn adds a column to a backtick-quoted table", () => {
+    const dir = tmpDir("yatta-hunter-rebuild-");
+    const dbPath = path.join(dir, "notes.db");
+    const raw = new Database(dbPath);
+    raw.run("CREATE TABLE `tick` (\"id\" TEXT PRIMARY KEY, \"body\" TEXT);");
+    raw.run(`INSERT INTO \`tick\` ("id", "body") VALUES ('n1', 'hello');`);
+    raw.close();
+    const schema = {
+      tick: {
+        id: col.text(),
+        body: col.text(),
+        createdAt: col.createdAt(),
+      },
+    };
+    const db = createDatabase({ path: dbPath, schema, forceNew: false });
+    dbs.push(db);
+    const cols = (db as any).rawAll(`PRAGMA table_info("tick")`) as { name: string }[];
+    expect(cols.map((c) => c.name)).toContain("createdAt");
+    const rows = (db as any).rawAll(`SELECT "id", "body" FROM "tick"`);
+    expect(rows).toEqual([{ id: "n1", body: "hello" }]);
+  });
 });
 
 describe("hunter runtime fixes — cache", () => {

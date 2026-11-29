@@ -178,6 +178,13 @@ export class Table<
   insert(data: TInsert, internal?: { skipIdentitySync?: boolean }): ModeResult<M, T> {
     const payload = this.resolveAliases(data as Record<string, any>);
 
+    // Whether the caller supplied the primary key itself. A supplied pk
+    // may collide with a stale FTS entry left by a row changed outside
+    // the Table paths (see syncFtsInsert); a pk generated in this call
+    // (auto-increment, or a UUID minted just below) cannot. Captured
+    // before the UUID loop, which would otherwise hide the distinction.
+    const explicitPk = payload[this.primaryKeyColumn] !== undefined;
+
     for (const [colName, def] of this.columns) {
       if (def.isUuid && payload[colName] === undefined) {
         payload[colName] = crypto.randomUUID();
@@ -196,7 +203,7 @@ export class Table<
       return this.db.transaction(() => {
         return chainResult(this.db.mode, this.db.session.insert(this.name, this.requireSchema(), payload, internal), (row) => {
           const decoded = this.deserializeRow(row);
-          return chainResult(this.db.mode, this.syncFtsInsert(decoded), () => decoded);
+          return chainResult(this.db.mode, this.syncFtsInsert(decoded, explicitPk), () => decoded);
         });
       });
     }
@@ -223,7 +230,7 @@ export class Table<
           ? modeValue(this.db.mode, undefined)
           : this.syncIdentityAfterInsert(payload);
         return chainResult(this.db.mode, sync, () => {
-          return chainResult(this.db.mode, this.syncFtsInsert(row), () => row);
+          return chainResult(this.db.mode, this.syncFtsInsert(row, explicitPk), () => row);
         });
       });
     });
@@ -599,16 +606,23 @@ export class Table<
 
   /**
    * Writes a freshly inserted row into the FTS index. Unlike `syncFtsRow`
-   * this skips the DELETE: a row that just inserted has no prior FTS
-   * entry, and the DELETE is a full FTS scan (`__yatta_pk` is UNINDEXED),
-   * so it dominated insert cost on large tables (~2.7 ms at 10k rows).
-   * A stale entry for a re-inserted pk can only exist after rows were
-   * changed outside the Table paths; the next search's count check
-   * rebuilds the index in that case.
+   * this skips the DELETE when the pk was generated in this call
+   * (auto-increment, or a UUID minted by insert()): a generated pk is new
+   * — AUTOINCREMENT ids are never reused — so there is no prior entry,
+   * and the DELETE is a full FTS scan (`__yatta_pk` is UNINDEXED), so it
+   * dominated insert cost on large tables (~2.7 ms at 10k rows). An
+   * explicitly supplied pk takes the upsert path instead (DELETE then
+   * INSERT): a stale entry for that pk can survive a row deleted outside
+   * the Table paths, and the next search's count check only runs once per
+   * process, so the fast path would otherwise leave two index entries
+   * for one pk and the search would return the row twice.
    */
-  private syncFtsInsert(row: T | null | undefined): ModeResult<M, void> {
+  private syncFtsInsert(row: T | null | undefined, explicitPk = false): ModeResult<M, void> {
     if (!row) return modeValue(this.db.mode, undefined);
     if (this.ftsColumns.length === 0) return modeValue(this.db.mode, undefined);
+    if (explicitPk) {
+      return this.db.ftsUpsert(this.name, (row as any)[this.primaryKeyColumn], row as any);
+    }
     return this.db.ftsInsert(this.name, (row as any)[this.primaryKeyColumn], row as any);
   }
 
