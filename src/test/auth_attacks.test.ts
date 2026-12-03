@@ -124,17 +124,62 @@ describe("Refresh token replay", () => {
     ).rejects.toThrow(UnauthorizedError);
   });
 
-  it("cannot bind a token to a client when no address is available", async () => {
-    // Stated rather than hidden: with the default configuration there is one signal
-    // missing and the grace window cannot tell an attacker from a retry.
+  it("closes the grace window when no address is available", async () => {
+    // With the default configuration there is no address to bind a token to:
+    // every client resolves to 127.0.0.1, so "same client" would match anyone
+    // who copied the user agent. The window therefore stays shut — a previous
+    // token presented a second time is a replay, and the session is revoked,
+    // even when the attacker copied the victim's user agent exactly.
     const { auth } = build();
-    const session = await signedIn(auth, uniq("noaddr"));
+    const email = uniq("noaddr");
+    const session = await signedIn(auth, email);
     const token = session.tokens.refreshToken;
 
-    await auth.refresh(token);
-    const replayed = await auth.refresh(token).then(() => true).catch(() => false);
+    const victimUA = "Mozilla/5.0 (victim)";
+    const rotated = await auth.refresh(
+      token,
+      new Request("https://app.test/refresh", { headers: { "user-agent": victimUA } }),
+    );
+    expect(rotated.user.email).toBe(email);
 
-    expect(replayed).toBe(true);
+    await expect(
+      auth.refresh(
+        token,
+        new Request("https://app.test/refresh", { headers: { "user-agent": victimUA } }),
+      ),
+    ).rejects.toThrow(/reuse detected/i);
+
+    // The whole session is gone, not just the token refused.
+    expect(await auth.getSession(rotated.tokens.accessToken)).toBeNull();
+  });
+
+  it("refuses a replay from a different address even with the user agent copied", async () => {
+    // The address leg is the binding that matters: with getClientIp configured,
+    // a replay from another address is refused even when the attacker copied
+    // the victim's user agent exactly.
+    const built = build();
+    const auth = withClientIp(built.auth);
+    const email = uniq("diffip");
+    const session = await signedIn(auth, email);
+    const token = session.tokens.refreshToken;
+
+    const victimUA = "Mozilla/5.0 (victim)";
+    const rotated = await auth.refresh(
+      token,
+      new Request("https://app.test/refresh", {
+        headers: { "user-agent": victimUA, "x-forwarded-for": "198.51.100.10" },
+      }),
+    );
+    expect(rotated.user.email).toBe(email);
+
+    await expect(
+      auth.refresh(
+        token,
+        new Request("https://attacker.test/refresh", {
+          headers: { "user-agent": victimUA, "x-forwarded-for": "203.0.113.66" },
+        }),
+      ),
+    ).rejects.toThrow(UnauthorizedError);
   });
 
   it("still allows the same client to retry concurrently", async () => {

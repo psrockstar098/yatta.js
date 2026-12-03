@@ -292,7 +292,9 @@ export interface SecurityConfig {
    *
    * Bun does not expose it on `Request`; read it from the server instead:
    * `getClientIp: (req) => server.requestIP(req)?.address`. Without this, every
-   * client is seen as 127.0.0.1 and all per-IP rate limits become global.
+   * client is seen as 127.0.0.1 and all per-IP rate limits become global — and
+   * the refresh-token grace window stays closed, so a previous token presented
+   * a second time is treated as a replay and revokes the session.
    */
   getClientIp?: (req: Request) => string | undefined;
   recentAuthWindowSec?: number;
@@ -1466,11 +1468,16 @@ export class Auth {
 
     // Warn if getClientIp is not configured — without it, all clients appear as
     // 127.0.0.1 and per-IP rate limits become global (one attacker's failed
-    // logins lock out every legitimate user).
+    // logins lock out every legitimate user). The refresh-token grace window is
+    // also closed without it: a previous token presented a second time is
+    // treated as a replay and revokes the session, because an unidentified
+    // client cannot be told apart from an attacker.
     if (!config.security?.getClientIp) {
       const msg =
         "[yatta] WARNING: AuthConfig.security.getClientIp is not configured. " +
         "Every client will be seen as 127.0.0.1, making per-IP rate limits global. " +
+        "The refresh-token grace window is closed without it: a previous token " +
+        "presented a second time is treated as a replay and revokes the session. " +
         "Configure it as: security: { getClientIp: (req) => server.requestIP(req)?.address }";
       if (process.env.NODE_ENV === "production") {
         console.warn(msg);
@@ -2111,16 +2118,34 @@ export class Auth {
      * else, so an attacker who stole a token and used it 2 seconds after the victim's
      * own refresh got a session. The window now also requires the same client — same
      * address and same user agent — because the case it exists for is the same client
-     * retrying, and an attacker's retry is not.
+     * retrying, and an attacker's retry is not. And "same client" only counts when
+     * the client is positively identified (see below): in a deployment without
+     * `getClientIp`, every client looks like 127.0.0.1, so the address leg would
+     * match for anyone and the window would be open to whoever copied the user
+     * agent. There the window stays shut and a previous token is a replay.
      */
     if (
       session.refreshTokenHash &&
       !this.crypto.timingSafeEqual(session.refreshTokenHash, incomingHash)
     ) {
+      /*
+       * The grace window only opens for a client that is positively identified:
+       * `getClientIp` must be configured AND the resolved address must not be the
+       * loopback fallback. Without that, every client resolves to 127.0.0.1, the
+       * address leg always matches, and the binding collapses to the user agent
+       * alone — which an attacker copies. A previous token presented by a client
+       * that cannot be positively identified is a replay, not a retry: it falls
+       * through to the revoke below.
+       *
+       * `extractClient` always returns a string ip (never undefined), and the
+       * session stores one at sign-in, so the undefined branches below are
+       * belt-and-braces for stores written by older code.
+       */
+      const clientIdentified =
+        !!this.config.security?.getClientIp && client.ip !== "127.0.0.1";
+
       const sameClient =
-        // Both unknown is treated as matching: behind a proxy that strips the address,
-        // a strict check would reject every legitimate concurrent refresh. When both
-        // are known, they must agree.
+        clientIdentified &&
         (client.ip === undefined || session.ip === undefined || client.ip === session.ip) &&
         (client.userAgent === undefined ||
           session.userAgent === undefined ||
