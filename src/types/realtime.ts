@@ -532,6 +532,7 @@ export class SSEClient<TData = Record<string, unknown>> {
     data?: TData,
     private readonly metrics?: MetricsCollector,
     private readonly logger?: Logger,
+    private readonly onClose?: () => void,
   ) {
     this.signal = request.signal;
     this.id = crypto.randomUUID();
@@ -620,13 +621,16 @@ export class SSEClient<TData = Record<string, unknown>> {
   ): this;
   send(event: string, data: unknown, id?: string): this;
   send(data: unknown): this;
-  send(arg1: unknown, arg2?: unknown, id?: string): this {
+  send(...args: [unknown, unknown?, string?]): this {
     if (this.isClosed) return this;
+    const [arg1, arg2, id] = args;
 
     let eventName: string | undefined;
     let dataPayload: unknown;
 
-    if (arg2 !== undefined) {
+    // Argument count, not `arg2 !== undefined`: send("evt", undefined) used
+    // to send the literal string "evt" as the data payload.
+    if (args.length >= 2) {
       eventName = String(arg1);
       dataPayload = arg2;
     } else {
@@ -832,6 +836,9 @@ export class SSEClient<TData = Record<string, unknown>> {
     try {
       this.controller.close();
     } catch {}
+    // Fires exactly once (guarded by isClosed): lets sse() decrement the
+    // connection gauge on handler-close/abort, not only on stream cancel.
+    this.onClose?.();
   }
 }
 
@@ -891,9 +898,11 @@ export class SSEChannel<
    * @param client SSE client to remove.
    */
   remove(client: SSEClient<any>): void {
-    this.subscribers.delete(client);
-    // Fix 1: Auto-pruning empty dynamic SSE channels
-    if (this.subscribers.size === 0 && this.onEmpty) {
+    // Only a client that was actually subscribed can empty the channel.
+    // A stale channel object re-removing an old client used to fire onEmpty
+    // again and delete the *new* channel registered under the same name.
+    const wasSubscribed = this.subscribers.delete(client);
+    if (wasSubscribed && this.subscribers.size === 0 && this.onEmpty) {
       this.onEmpty(this.name);
     }
   }
@@ -911,7 +920,10 @@ export class SSEChannel<
     if (lastIndex !== -1) {
       const missed = this.messageHistory.slice(lastIndex + 1);
       for (const msg of missed) {
-        client.send(msg.event, msg.data, msg.id);
+        // One unserializable history entry must not abort the rest of replay.
+        try {
+          client.send(msg.event, msg.data, msg.id);
+        } catch {}
       }
     }
   }
@@ -938,6 +950,19 @@ export class SSEChannel<
   broadcast(event: string, data: unknown, id?: string): void {
     const eventId = id ?? crypto.randomUUID();
 
+    // Serialize before recording history or touching subscribers: a circular
+    // (or otherwise unserializable) payload used to be pushed into history
+    // first, poisoning every later Last-Event-ID replay, and then throw
+    // partway through the subscriber loop so later clients got nothing.
+    if (data === undefined) {
+      throw new RealtimeError(
+        "SSE data payload cannot be undefined. Use null or a valid value.",
+      );
+    }
+    if (typeof data !== "string" && JSON.stringify(data) === undefined) {
+      throw new RealtimeError("SSE data must be JSON serializable.");
+    }
+
     if (this.maxHistory > 0) {
       this.messageHistory.push({ id: eventId, event, data });
       if (this.messageHistory.length > this.maxHistory) {
@@ -946,7 +971,10 @@ export class SSEChannel<
     }
 
     for (const client of this.subscribers) {
-      client.send(event, data, eventId);
+      // Isolate per client: one throwing subscriber must not starve the rest.
+      try {
+        client.send(event, data, eventId);
+      } catch {}
     }
   }
 }
@@ -987,9 +1015,20 @@ export function sse<TData = Record<string, unknown>>(
   logger?: Logger,
 ): Response {
   let sseClient: SSEClient<TData>;
+  // The gauge must come back down however the connection ends — handler
+  // close(), request abort, handler error, or reader cancel — and exactly
+  // once, or a double-decrement eats another connection's count.
+  let counted = false;
+  const releaseCount = () => {
+    if (!counted) return;
+    counted = false;
+    metrics?.decSSE();
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      metrics?.incSSE();
+      counted = true;
       sseClient = new SSEClient(
         controller,
         req,
@@ -997,17 +1036,26 @@ export function sse<TData = Record<string, unknown>>(
         initialData,
         metrics,
         logger,
+        releaseCount,
       );
-      metrics?.incSSE();
 
-      Promise.resolve(handler(sseClient)).catch((err) => {
+      // Handler runs synchronously (callers may broadcast immediately after
+      // connect and expect the subscription to exist), but a synchronous
+      // throw takes the same path as an async rejection instead of
+      // escaping start() with the gauge still counted.
+      try {
+        Promise.resolve(handler(sseClient)).catch((err) => {
+          logger?.error("[SSE:HandlerError]", err);
+          sseClient.close();
+        });
+      } catch (err) {
         logger?.error("[SSE:HandlerError]", err);
         sseClient.close();
-      });
+      }
     },
     cancel() {
-      metrics?.decSSE();
-      sseClient?.close();
+      sseClient?.close(); // close() releases the gauge via onClose
+      releaseCount();
     },
   });
 
@@ -2036,18 +2084,68 @@ export class RealtimeServer<TData = Record<string, unknown>> {
           return;
         }
 
-        // Protocol Parse Gate
-        try {
-          if (typeof message !== "string") {
-            this.config.handlers?.message?.(client, "binary", message);
-            return;
+        /*
+         * Fail-closed message pipeline. This used to be one big try/catch
+         * whose handler re-invoked the message handler as ("raw", message):
+         * a throwing authorize/validator therefore *delivered* the message
+         * (fail-open), a throwing handler was invoked a second time, and a
+         * JSON `null` payload crashed on `parsed.event` into the same raw
+         * bypass. Now only a JSON parse failure falls back to "raw";
+         * validator/authorize errors deny, and the handler runs at most once.
+         */
+        const invokeHandler = async (event: string, data: unknown) => {
+          try {
+            await this.config.handlers?.message?.(client, event, data);
+          } catch (err) {
+            this.reportError(err, "websocket:message-handler");
           }
+        };
 
-          const parsed = JSON.parse(message);
-          const event = parsed.event ?? "message";
-          const data = parsed.data ?? parsed;
+        // Raw/binary frames have no event envelope, but they still reach
+        // the handler — so when an authorize.send guard is configured they
+        // go through it (as "raw"/"binary") instead of bypassing it by
+        // simply not being JSON.
+        const authorizeRaw = async (event: string, data: unknown) => {
+          if (!this.config.authorize?.send) return true;
+          let allowed = false;
+          try {
+            allowed = await this.checkAuthorizeSend(client, event, data);
+          } catch (err) {
+            this.reportError(err, "websocket:authorize-send");
+          }
+          if (!allowed) {
+            client.send("error:unauthorized", {
+              event,
+              message: "Forbidden action",
+            });
+          }
+          return allowed;
+        };
 
-          // Inbound Message Validation Gate
+        if (typeof message !== "string") {
+          if (await authorizeRaw("binary", message)) {
+            await invokeHandler("binary", message);
+          }
+          return;
+        }
+
+        let parsed: any;
+        try {
+          parsed = JSON.parse(message);
+        } catch {
+          if (await authorizeRaw("raw", message)) {
+            await invokeHandler("raw", message);
+          }
+          return;
+        }
+
+        const isObject = parsed !== null && typeof parsed === "object";
+        const event =
+          isObject && typeof parsed.event === "string" ? parsed.event : "message";
+        const data = isObject ? (parsed.data ?? parsed) : parsed;
+
+        // Inbound Message Validation Gate (a throwing validator denies)
+        try {
           const customValidator = this.messageValidators.get(event);
           if (customValidator && !customValidator(data)) {
             client.send("error:validation", {
@@ -2061,47 +2159,70 @@ export class RealtimeServer<TData = Record<string, unknown>> {
             const result = this.config.validate(event, data);
             if (
               result === false ||
-              (typeof result === "object" && !result.valid)
+              (typeof result === "object" && result !== null && !result.valid)
             ) {
               client.send("error:validation", {
                 event,
                 message:
-                  typeof result === "object" ? result.error : "Invalid payload",
+                  typeof result === "object" && result !== null
+                    ? result.error
+                    : "Invalid payload",
               });
               return;
             }
           }
+        } catch (err) {
+          this.reportError(err, "websocket:validate");
+          client.send("error:validation", {
+            event,
+            message: "Validation schema failed",
+          });
+          return;
+        }
 
-          // Inbound Message Authorization Gate
-          const authorized = await this.checkAuthorizeSend(client, event, data);
-          if (!authorized) {
+        // Inbound Message Authorization Gate (a throwing guard denies)
+        let authorized = false;
+        try {
+          authorized = await this.checkAuthorizeSend(client, event, data);
+        } catch (err) {
+          this.reportError(err, "websocket:authorize-send");
+          authorized = false;
+        }
+        if (!authorized) {
+          client.send("error:unauthorized", {
+            event,
+            message: "Forbidden action",
+          });
+          return;
+        }
+
+        // Inbound Subscription Protocol Action
+        if (
+          event === "realtime:subscribe" &&
+          typeof data?.topic === "string"
+        ) {
+          try {
+            await client.join(data.topic);
+          } catch (err) {
+            // authorize.join threw: join() did not subscribe (it checks
+            // before subscribing), so this is a denial, not a delivery.
+            this.reportError(err, "websocket:authorize-join");
             client.send("error:unauthorized", {
               event,
               message: "Forbidden action",
             });
-            return;
           }
-
-          // Inbound Subscription Protocol Action
-          if (
-            event === "realtime:subscribe" &&
-            typeof data?.topic === "string"
-          ) {
-            await client.join(data.topic);
-            return;
-          }
-          if (
-            event === "realtime:unsubscribe" &&
-            typeof data?.topic === "string"
-          ) {
-            client.leave(data.topic);
-            return;
-          }
-
-          this.config.handlers?.message?.(client, event, data);
-        } catch (err) {
-          this.config.handlers?.message?.(client, "raw", message);
+          return;
         }
+        if (
+          event === "realtime:unsubscribe" &&
+          typeof data?.topic === "string"
+        ) {
+          client.leave(data.topic);
+          return;
+        }
+
+        await invokeHandler(event, data);
       },
       close: (ws: ServerWebSocket<TData>, code: number, reason: string) => {
         this.metrics.decWS();
@@ -2153,13 +2274,18 @@ export class RealtimeServer<TData = Record<string, unknown>> {
   channel(name: string): SSEChannel {
     let chan = this.sseChannels.get(name);
     if (!chan) {
-      chan = new SSEChannel(
+      const created = new SSEChannel(
         name,
         (emptyChannelName) => {
-          this.sseChannels.delete(emptyChannelName);
+          // Identity guard: a stale channel emptying late must not delete a
+          // newer channel that has since been registered under this name.
+          if (this.sseChannels.get(emptyChannelName) === created) {
+            this.sseChannels.delete(emptyChannelName);
+          }
         },
         this.config.sseOptions?.historySize ?? 100,
       );
+      chan = created;
       this.sseChannels.set(name, chan);
     }
     return chan;

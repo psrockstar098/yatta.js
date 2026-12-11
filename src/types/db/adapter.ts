@@ -322,6 +322,17 @@ export interface DatabaseSession<M extends ExecutionMode = ExecutionMode> {
     op: "insert" | "update" | "delete",
   ): ModeResult<M, void>;
 
+  /**
+   * Optional batch form of syncSearchRow for freshly inserted rows
+   * (insertMany). Drivers with a real FTS table implement multi-row
+   * index inserts; absent = engine loops syncSearchRow.
+   */
+  syncSearchRows?(
+    table: string,
+    schema: TableSchema,
+    rows: Record<string, unknown>[],
+  ): ModeResult<M, void>;
+
   /** Rebuilds one table's full-text index from its current rows. A driver with no full-text index no-ops this. */
   rebuildSearchIndex(table: string, schema: TableSchema): ModeResult<M, void>;
 

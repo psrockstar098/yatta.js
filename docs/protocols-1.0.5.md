@@ -1,6 +1,6 @@
 # New in 1.0.5: protocols
 
-Seven small pieces, all on by default, all with no extra setup.
+Seven small pieces with no extra setup. WebDAV requires a session and MCP is opt-in (see below).
 Full guides with examples live on the docs site (yatta.js.org).
 
 ## WebDAV — files over HTTP
@@ -8,9 +8,14 @@ Full guides with examples live on the docs site (yatta.js.org).
 Your storage, reachable from any file manager or `curl`.
 Backed by the storage engine.
 
+The built-in mount requires a signed-in Yatta session (cookie or
+bearer token); unauthenticated requests get 401.
+`WEBDAV_ALLOW_ANONYMOUS=1` restores open access as an explicit
+opt-in, and `WEBDAV_ENABLED=0` unmounts it.
+
 ```bash
-curl -X PUT --data-binary @report.pdf http://localhost:4000/dav/report.pdf
-curl -X PROPFIND -H "Depth: 1" http://localhost:4000/dav/
+curl -X PUT --data-binary @report.pdf -H "Authorization: Bearer <session-token>" http://localhost:4000/dav/report.pdf
+curl -X PROPFIND -H "Depth: 1" -H "Authorization: Bearer <session-token>" http://localhost:4000/dav/
 ```
 
 Methods: OPTIONS, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY,
@@ -19,8 +24,8 @@ LOCK, UNLOCK, PROPFIND (Depth 0 and 1).
 Active content downloads instead of displaying. GET serves images
 (PNG, JPEG, GIF, WebP, AVIF, BMP), audio, video, plain text, and JSON
 inline; everything else — HTML, SVG, JavaScript, XML — comes back with
-`Content-Disposition: attachment` and downloads. WebDAV takes no login,
-so anyone can PUT a file, and serving active content inline would run it
+`Content-Disposition: attachment` and downloads. A signed-in user can
+PUT a file, and serving active content inline would run it
 on the app origin. Responses also carry `nosniff` and a sandboxed
 `Content-Security-Policy`.
 
@@ -84,8 +89,8 @@ curl http://localhost:4000/oauth/userinfo \
 On `/mcp`. An AI client points at your Yatta URL and gets tools
 made from your own app: one tool per database collection operation
 (`list_posts`, `get_posts`, `create_posts`, `update_posts`,
-`delete_posts`) plus one tool per function you register. On by
-default; off with one line: `MCP_ENABLED=0`.
+`delete_posts`) plus one tool per function you register. Off by
+default; on with one line: `MCP_ENABLED=1`.
 
 ```bash
 curl http://localhost:4000/mcp \
@@ -104,8 +109,9 @@ user id and can say no.
 
 ## Notes, kept short
 
-- WebDAV, gRPC-Web, and DoH have no login of their own. Put them
-  behind your own auth before they face the internet.
+- gRPC-Web and DoH have no login of their own. Put them behind your
+  own auth before they face the internet. The built-in WebDAV mount
+  requires a session unless you opt into anonymous access.
 - OAuth codes and tokens live in memory. They do not survive a
   restart, and each server node holds its own.
 - OIDC signing keys are made at first use and do not survive a

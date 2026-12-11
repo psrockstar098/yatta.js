@@ -223,13 +223,26 @@ export class Table<
    */
   insertMany(items: TInsert[]): ModeResult<M, T[]> {
     if (items.length === 0) return modeValue(this.db.mode, []);
+    const payloads = items.map((item) => {
+      const payload = this.resolveAliases(item as Record<string, any>);
+      for (const [colName, def] of this.columns) {
+        if (def.isUuid && payload[colName] === undefined) payload[colName] = crypto.randomUUID();
+      }
+      return payload;
+    });
+    // One transaction, adapter bulk path (multi-row VALUES chunks on SQL
+    // drivers), then one batched FTS sync. Sequential throughout —
+    // concurrent savepoints corrupt each other on single-connection
+    // drivers (Turso: "no such savepoint").
     return this.db.transaction(() => {
-      // Sequential, not Promise.all: each insert opens its own nested
-      // savepoint transaction, and concurrent savepoints corrupt each
-      // other on single-connection drivers (Turso: "no such savepoint").
-      return collectSequential(
+      return chainResult(
         this.db.mode,
-        items.map((item) => () => this.insert(item)),
+        this.db.session.insertMany(this.name, this.requireSchema(), payloads),
+        (rows) => {
+          const decoded = (rows as any[]).map((r) => this.deserializeRow(r));
+          if (this.ftsColumns.length === 0) return modeValue(this.db.mode, decoded);
+          return chainResult(this.db.mode, this.db.ftsInsertMany(this.name, decoded as any[]), () => decoded);
+        },
       );
     });
   }
@@ -322,8 +335,22 @@ export class Table<
     // The select list is computed here (validation + include expansion need
     // the relations graph); the statement itself comes from the compiler.
     let select: string[] | undefined;
-    if (options.select) {
-      const cols = new Set(options.select.map(String));
+    if (options.select !== undefined) {
+      if (!Array.isArray(options.select) || options.select.length === 0) {
+        throw new YattaError(
+          `select for "${this.name}" must be a non-empty array of column names (or omit it for all columns).`,
+        );
+      }
+      const cols = new Set<string>();
+      for (const c of options.select.map(String)) {
+        // "*" means all columns; expand it here so every adapter (not just
+        // the SQL compiler) sees real column names instead of a literal "*".
+        if (c === "*" && this.columns.size > 0) {
+          for (const known of this.columns.keys()) cols.add(known);
+        } else {
+          cols.add(c);
+        }
+      }
       // Validate like where/orderBy do: SQLite silently reads a
       // double-quoted unknown identifier in a SELECT list as a string
       // literal, so a typo used to return literal text instead of erroring.
@@ -626,7 +653,7 @@ export class Table<
       }
     } else {
       const { clause } = this.buildWhere(options.where);
-      if (!clause && !options.allowAll) {
+      if ((!clause || this.isEmptyWhereClause(options.where)) && !options.allowAll) {
         throw new YattaError(
           `update() on "${this.name}" requires a filter. An empty where would update every row — pass { allowAll: true } if that is what you mean.`,
         );
@@ -782,6 +809,14 @@ export class Table<
    * ```
    */
   upsert({ where, create, update }: UpsertOptions<T, TInsert>): ModeResult<M, T> {
+    // An empty where matches the first row in the table, so upsert would
+    // silently overwrite an arbitrary record instead of inserting. There
+    // is no allowAll for upsert: it must identify a row.
+    if (this.isEmptyWhereClause(where)) {
+      throw new YattaError(
+        `upsert() on "${this.name}" requires a non-empty where identifying the row. An empty where would match (and overwrite) the first row in the table.`,
+      );
+    }
     return this.db.transaction(() => {
       return chainResult(this.db.mode, this.findFirst({ where }), (existing) => {
         if (existing) {
@@ -835,7 +870,7 @@ export class Table<
        * the caller opt in with `allowAll` costs one word and turns a data-loss
        * bug into an explicit decision.
        */
-      if (!clause && !options.allowAll) {
+      if ((!clause || this.isEmptyWhereClause(options.where)) && !options.allowAll) {
         throw new YattaError(
           `delete() on "${this.name}" requires a filter. An empty where would delete every row — pass { allowAll: true } if that is what you mean.`,
         );
@@ -1041,22 +1076,78 @@ export class Table<
         }
 
         const [cVal, tbVal] = decoded;
+        const asc = direction === "asc";
+        const cmp = asc ? "gt" : "lt";
+
+        /*
+         * NULL-aware "rows after the cursor" (ordering is NULLS FIRST on
+         * ASC, NULLS LAST on DESC — see the dialects' compileOrderNulls).
+         * Building { lt: null } for a null cursor value used to match
+         * nothing, silently ending pagination at the first null row; and
+         * DESC pagination never reached the null rows at the end at all.
+         */
+        const afterTieBreaker = (): WhereClause<T> | null => {
+          if (tbVal === null) {
+            // Within the cursor group, null tie-breakers sort first on ASC
+            // (everything non-null is after) and last on DESC (nothing is).
+            return asc
+              ? ({ [tieBreaker]: { isNull: false } } as any)
+              : null;
+          }
+          return { [tieBreaker]: { [cmp]: tbVal } } as any;
+        };
 
         let cursorCond: WhereClause<T>;
         if (cursorCol === tieBreaker) {
-          cursorCond = { [cursorCol]: { [direction === "asc" ? "gt" : "lt"]: cVal } } as any;
+          cursorCond =
+            cVal === null
+              ? asc
+                ? ({ [cursorCol]: { isNull: false } } as any)
+                : // Nulls are last on DESC and this is the only key: done.
+                  ({ [cursorCol]: { in: [] } } as any)
+              : ({ [cursorCol]: { [cmp]: cVal } } as any);
+          // DESC must still reach the trailing null rows.
+          if (!asc && cVal !== null) {
+            cursorCond = {
+              OR: [cursorCond, { [cursorCol]: { isNull: true } } as any],
+            } as any;
+          }
         } else {
-          cursorCond = {
-            OR: [
-              { [cursorCol]: { [direction === "asc" ? "gt" : "lt"]: cVal } } as any,
-              {
-                AND: [
-                  { [cursorCol]: cVal },
-                  { [tieBreaker]: { [direction === "asc" ? "gt" : "lt"]: tbVal } },
-                ],
-              } as any,
-            ],
-          } as any;
+          const branches: WhereClause<T>[] = [];
+          const tbCond = afterTieBreaker();
+          if (cVal === null) {
+            if (asc) {
+              // Null group first, then every non-null row.
+              if (tbCond) {
+                branches.push({
+                  AND: [{ [cursorCol]: { isNull: true } }, tbCond],
+                } as any);
+              }
+              branches.push({ [cursorCol]: { isNull: false } } as any);
+            } else if (tbCond) {
+              // Null group last: only later rows inside it remain.
+              branches.push({
+                AND: [{ [cursorCol]: { isNull: true } }, tbCond],
+              } as any);
+            }
+          } else {
+            branches.push({ [cursorCol]: { [cmp]: cVal } } as any);
+            if (!asc) {
+              // Trailing null rows come after every non-null value.
+              branches.push({ [cursorCol]: { isNull: true } } as any);
+            }
+            if (tbCond) {
+              branches.push({
+                AND: [{ [cursorCol]: cVal }, tbCond],
+              } as any);
+            }
+          }
+          cursorCond =
+            branches.length === 0
+              ? ({ [cursorCol]: { in: [] } } as any)
+              : branches.length === 1
+                ? branches[0]!
+                : ({ OR: branches } as any);
         }
 
         where = Object.keys(userWhere).length > 0
@@ -1143,17 +1234,32 @@ export class Table<
    * AND/OR of nothing, or a NOT of nothing, matches all rows.
    */
   private isEmptyWhereClause(where: WhereClause<any> | undefined): boolean {
-    if (!where || typeof where !== "object") return true;
+    if (!where || typeof where !== "object" || Array.isArray(where)) return true;
     const keys = Object.keys(where);
     if (keys.length === 0) return true;
     return keys.every((k) => {
+      const v = (where as any)[k];
       if (k === "AND" || k === "OR") {
-        const v = (where as any)[k];
-        return Array.isArray(v) && v.length === 0;
+        // { AND: [{}] } / { AND: [] } compile to a tautology, not a filter.
+        return (
+          Array.isArray(v) &&
+          v.every((w) => this.isEmptyWhereClause(w))
+        );
       }
       if (k === "NOT") {
-        const v = (where as any)[k];
         return !v || (typeof v === "object" && Object.keys(v).length === 0);
+      }
+      // A column key with an empty operator object ({ role: {} }) carries
+      // no condition (the compiler now throws on it; the session path
+      // needs the same guard here).
+      if (
+        v !== null &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        !(v instanceof Date) &&
+        Object.keys(v).length === 0
+      ) {
+        return true;
       }
       return false;
     });

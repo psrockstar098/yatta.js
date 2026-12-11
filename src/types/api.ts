@@ -1431,6 +1431,7 @@
 // ============================================================================
 
 import path from "node:path";
+import { peerAddress } from "../func/peer";
 
 // ──────────────────────────────────────────────────────────────────────────
 // Public types
@@ -2163,7 +2164,17 @@ export class API<TParams extends RouteParams = RouteParams> {
    * @param options.maxRequests Maximum requests per window per key
    * @param options.windowMs Time window in milliseconds
    * @param options.getKey Optional function to extract the rate limit key
-   *   (defaults to X-Forwarded-For header, then a global bucket)
+   *   (defaults to the peer address recorded at the edge, then a global
+   *   bucket — never a client-supplied header unless trustProxy is set)
+   * @param options.trustProxy Opt-in: read X-Forwarded-For. Only safe
+   *   behind a proxy that appends to it; see trustedProxyCount.
+   * @param options.trustedProxyCount How many trusted proxies append to
+   *   X-Forwarded-For (default 1). The client is counted back that many
+   *   entries from the right; the leftmost entry is client-written and
+   *   is never trusted.
+   * @param options.getClientIp Optional peer-address resolver, e.g.
+   *   `(req) => server.requestIP(req)?.address`. Falls back to the peer
+   *   address recorded at the edge.
    */
   rateLimit(options: {
     maxRequests: number;
@@ -2171,12 +2182,15 @@ export class API<TParams extends RouteParams = RouteParams> {
     /**
      * Cap on distinct keys that may hold their own bucket.
      *
-     * Not performance tuning: on a direct-to-internet deployment the default key is
-     * `X-Forwarded-For`, which any client can forge, so new keys are minted by the
-     * attacker. Past this cap new keys fall into one shared bucket instead. Defaults
+     * Not performance tuning: with `trustProxy` on (or a custom `getKey` reading
+     * a client header) new keys can be minted by the attacker. Past this cap new
+     * keys fall into one shared bucket instead. Defaults
      * to 100,000; must be a finite number of at least 1.
      */
     maxKeys?: number;
+    trustProxy?: boolean;
+    trustedProxyCount?: number;
+    getClientIp?: (req: Request) => string | undefined;
     getKey?: (ctx: Context<TParams>) => string;
   }): this {
     const buckets = new Map<string, { count: number; resetAt: number }>();
@@ -2212,17 +2226,56 @@ export class API<TParams extends RouteParams = RouteParams> {
       );
     }
 
+    /*
+     * SECURITY (audit 2026-12-11): the default key used to be the leftmost
+     * X-Forwarded-For entry — a header any direct client can forge, so
+     * rotating it minted a fresh bucket per request and the limit never
+     * fired. The default is now the peer address recorded at the edge
+     * (func/peer.ts, set from server.requestIP in fetch()), or the shared
+     * "global" bucket when no peer is known (in-process calls). Forwarded
+     * headers are read only under explicit trustProxy, and then counted
+     * back from the RIGHT past trustedProxyCount entries — the entries a
+     * trusted proxy appended — exactly as func/ratelimit.ts and auth do.
+     * Never enable trustProxy on an app clients can reach directly.
+     */
+    const trustedProxyCount = options.trustedProxyCount ?? 1;
+    if (!Number.isFinite(trustedProxyCount) || trustedProxyCount < 0) {
+      throw new TypeError(
+        `rateLimit(): trustedProxyCount must be a finite number of at least 0, got ${String(options.trustedProxyCount)}.`,
+      );
+    }
     const defaultGetKey = (ctx: Context<TParams>): string => {
-      // Try X-Forwarded-For (when behind a proxy), fall back to global bucket
-      const forwarded = ctx.req.headers.get("x-forwarded-for");
-      if (forwarded) return forwarded.split(",")[0]!.trim();
-      return "global";
+      let ip: string | undefined;
+      try {
+        ip = options.getClientIp?.(ctx.req);
+      } catch {
+        ip = undefined;
+      }
+      if (!ip) ip = peerAddress(ctx.req);
+      if (options.trustProxy) {
+        const forwarded = ctx.req.headers.get("x-forwarded-for");
+        if (forwarded) {
+          const parts = forwarded
+            .split(",")
+            .map((entry) => entry.trim())
+            .filter(Boolean);
+          if (parts.length > 0) {
+            ip =
+              parts[Math.max(0, parts.length - 1 - trustedProxyCount)] ?? ip;
+          }
+        }
+      }
+      // Fold the IPv4-mapped IPv6 spelling, or one client holds two buckets.
+      if (ip?.startsWith("::ffff:")) {
+        const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+        if (mapped) ip = mapped[1];
+      }
+      return ip || "global";
     };
 
-    // The shared bucket that new keys fall into when the key cap is reached. A real
-    // deployment's X-Forwarded-For list is under the operator's control; on a
-    // direct-to-internet one, every forged header value is a new key, and without a
-    // cap every new key is a new bucket — map growth an attacker steers directly,
+    // The shared bucket that new keys fall into when the key cap is reached. With
+    // trustProxy on or a header-derived getKey, every forged value is a new key,
+    // and without a cap every new key is a new bucket — map growth an attacker steers directly,
     // plus, once the old `size > 10000` cleanup triggered with mostly-live buckets,
     // an O(n) scan per request that deleted nothing. The fallback keeps the map
     // bounded and makes further forged keys share the budget they should have had.

@@ -43,7 +43,7 @@ Rows are deterministic: `name` is `User NNNNN`; `bio` is
 |---|---|
 | Startup / open | Time from calling `createDatabase` to ready (first call, schema sync included). |
 | Insert 1,000 rows one-by-one | `users.insert(row)` per row; reported as rows/sec. |
-| Insert 10,000 rows | `users.insertMany(chunk)` in 10 chunks of 1,000; reported as rows/sec. Note: `insertMany` batches per-row inserts inside one transaction (see `src/types/db/table.ts`), so this measures the batched method, not a single bulk SQL statement. |
+| Insert 10,000 rows | `users.insertMany(chunk)` in 10 chunks of 1,000; reported as rows/sec. Note: since 2026-12-11 `insertMany` uses multi-row batching (multi-row `VALUES` chunks on SQL drivers, one bound-array `INSERT` per chunk on SurrealDB) inside one transaction. |
 | Point lookup | `users.findFirst({ where: { id } })`, id = middle loaded row (5,500 at full load); average over 100 reps, ms. |
 | Filtered scan | `users.findMany({ where: { age: { gte: 70 } } })` (~13% of rows, ~1,430 at full load); average over 100 reps, ms. |
 | Sorted + limit | `users.findMany({ orderBy: [{ age: "desc" }], take: 10 })`; average over 100 reps, ms. |
@@ -57,6 +57,48 @@ Every timed phase is soft-capped at 120s: if the cap is hit the phase stops
 and reports the partial number with the reps/rows actually completed. A step
 an adapter cannot do at all is recorded as failed / not-supported with the
 reason, never as zero.
+
+## Optimization run (measured 2026-12-11)
+
+`insertMany` now batches: multi-row `VALUES` chunks (SQLite, Turso,
+PGlite, DuckDB; chunked under each driver's bind-param limit), one
+bound-array `INSERT` per 200-row chunk on SurrealDB (sequence ids
+reserved in one call), batched FTS index sync on SQLite/Turso, and
+memoized schema column maps on every driver. `Table.insertMany` routes
+through the adapter bulk path instead of looping single inserts.
+
+Workload: identical script for every adapter through the public ORM —
+searchable `users` table (name/bio searchable, age, active, createdAt),
+file-backed except SurrealDB `mem://`. Ops: open+schema, insert ×1,000,
+findById ×2,000, findMany where ×500, updateById ×1,000,
+insertMany 5,000, transaction insert 1,000, search ×200,
+deleteById ×1,000. Machine: shared VM under heavy parallel load during
+both runs (after-run load average 6–13) — absolute numbers are
+depressed and per-row ops are noisy; bulk gains below are despite the
+heavier after-run load. Ops/sec, higher is better.
+
+| Op | SQLite | Turso | PGlite | DuckDB | SurrealDB |
+|---|---:|---:|---:|---:|---:|
+| Open + schema sync | 136 ms | 754 ms | 17,109 ms | 6,080 ms | 1,474 ms |
+| Insert ×1,000 | 937 | 36 | 216 | 13 | 65 |
+| findById ×2,000 | 17,081 | 9,482 | 357 | 42 | 135 |
+| findMany where ×500 | 10,978 | 2,611 | 275 | 42 | 116 |
+| updateById ×1,000 | 444 | 28 | 329 | 16 | 85 |
+| insertMany 5,000 | 27,688 | 11,143 | 8,108 | 1,586 | 1,184 |
+| Tx insert 1,000 | 9,492 | 1,304 | 450 | 55 | 83 |
+| Search ×200 | 93 | 31 | 8 | 4 | 2 |
+| deleteById ×1,000 | 193 | 25 | 63 | 18 | 28 |
+
+Bulk before → after (same workload, per-row loop → batched):
+SQLite 7,320 → 27,688 (3.8×) · Turso 2,043 → 11,143 (5.5×) ·
+PGlite 1,141 → 8,108 (7.1×) · DuckDB 136 → 1,586 (11.7×) ·
+SurrealDB 428 → 1,184 (2.8×) rows/sec. Row counts verified
+7,020 → 6,020 after deletes on every driver.
+
+Startup remains the honest cost of the non-SQLite drivers: PGlite
+(WASM Postgres init) and DuckDB (native engine load) take seconds to
+open; SQLite opens in milliseconds. Nothing in this pass changed
+that — it is documented, not hidden.
 
 ## Results (measured 2026-11-27, branch `wip/multidb-phase2`)
 
@@ -131,7 +173,7 @@ all five ORM round-trip test files so the path stays covered.
 | Full-text search | yes — FTS5 | yes — pg_fts (tsvector + GIN) | yes — FTS5 incl. bm25() | yes — LIKE fallback (FTS ext. unavailable offline) | yes — BM25 per searchable column | n/a — outside portable API |
 | ACID transactions | yes | yes | yes | yes (failed stmt aborts whole tx) | yes (nested tx throws) | n/a — transactional: false by design |
 | Nested tx / savepoints | yes | yes (SAVEPOINT) | yes | no — SAVEPOINT is a parser error; nested call joins outer tx | no — nested transaction() throws | n/a — outside portable API |
-| Vectors | yes — sqlite-vec | yes — pgvector | no | no | no | n/a — outside portable API |
+| Vectors | yes — sqlite-vec | no | no | no | no | n/a — outside portable API |
 | Backup / restore | yes — file copy (VACUUM INTO) | yes — PGlite tar dump/loadDataDir | yes — VACUUM INTO | yes — CHECKPOINT + file copy (in-memory cannot) | yes — EXPORT / IMPORT snapshot | n/a — outside portable API |
 
 Notes on the matrix: the search column is confirmed live by this run —

@@ -5,7 +5,7 @@
 // The connection lives in the adapter now (adapters/*.ts); this class is
 // the core orchestration (schema, relations, migrations, vectors, outbox)
 // over a session, generic over the execution mode: sync for SQLite, async
-// for PGlite, Turso, DuckDB, and SurrealDB (Phase 2).
+// for PGlite, Turso, DuckDB, and SurrealDB .
 
 import type { Database } from "bun:sqlite";
 import type { OutboxEntry, OutboxStore, RecordOutboxInput } from "../outbox";
@@ -71,12 +71,7 @@ export interface SqliteDatabaseOptions {
   forceNew?: boolean;
 }
 
-/**
- * Configuration options for a PGlite-backed database (Phase 2).
- *
- * Accepted by the types now so the union is complete; `createDatabase`
- * and the `YattaDB` constructor throw until Phase 2 implements it.
- */
+/** Configuration options for a PGlite-backed database (embedded Postgres, WASM). */
 export interface PgliteDatabaseOptions {
   /** Which driver to use. */
   driver: "pglite";
@@ -100,7 +95,7 @@ export interface PgliteDatabaseOptions {
 }
 
 /**
- * Configuration options for a Turso (libSQL) backed database (Phase 2).
+ * Configuration options for a Turso (libSQL) backed database.
  * Embedded local file by default; a remote URL needs an auth token.
  */
 export interface TursoDatabaseOptions {
@@ -126,7 +121,7 @@ export interface TursoDatabaseOptions {
 }
 
 /**
- * Configuration options for a DuckDB-backed database (Phase 2).
+ * Configuration options for a DuckDB-backed database .
  */
 export interface DuckDBDatabaseOptions {
   /** Which driver to use. */
@@ -147,7 +142,7 @@ export interface DuckDBDatabaseOptions {
 }
 
 /**
- * Configuration options for a SurrealDB-backed database (Phase 2).
+ * Configuration options for a SurrealDB-backed database .
  * Embedded in-memory engine by default; a remote server needs a ws(s) URL.
  */
 export interface SurrealDBDatabaseOptions {
@@ -269,7 +264,7 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
   /** Driver-aware registry key for this instance (see `registryKeyForOptions`). */
   readonly registryKey: string;
   /**
-   * SQL dialect for this connection (SQLite in Phase 1; PGlite in Phase 2
+   * SQL dialect for this connection (per driver
    * picks its own). Owns every driver-specific SQL string: identifiers,
    * placeholders, types, defaults, DDL, LIKE, and value conversion.
    * Table reaches it (and the compiler below) through this.db.
@@ -904,6 +899,15 @@ export class YattaDB<M extends ExecutionMode = "sync"> {
     // The row carries its own primary key; `pk` is the same value Table passed.
     void pk;
     return this.currentSession().syncSearchRow(tableName, tableDef, row, "insert");
+  }
+
+  /** Batch FTS insert for insertMany: one index statement per chunk where the driver supports it. */
+  ftsInsertMany(tableName: string, rows: Record<string, any>[]): ModeResult<M, void> {
+    const tableDef = this.schema[tableName];
+    if (!tableDef || rows.length === 0) return modeValue(this.mode, undefined);
+    const session = this.currentSession();
+    if (session.syncSearchRows) return session.syncSearchRows(tableName, tableDef, rows);
+    return runSequential(this.mode, rows.map((row) => () => session.syncSearchRow(tableName, tableDef, row, "insert")));
   }
 
   /**

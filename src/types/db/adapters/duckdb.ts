@@ -111,15 +111,30 @@ function wrapDuckError(err: unknown, sql?: string): YattaError {
 }
 
 /** Column definitions of one table's schema, as a Map. */
+const columnsCache = new WeakMap<TableSchema, Map<string, ColumnDefinition>>();
+
+/** Memoized (audit pattern): callers must not mutate the returned Map. */
 function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
-  return new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+  let columns = columnsCache.get(schema);
+  if (columns === undefined) {
+    columns = new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+    columnsCache.set(schema, columns);
+  }
+  return columns;
 }
 
 /** Searchable column names for one table's schema, in schema order. */
+const searchableCache = new WeakMap<TableSchema, string[]>();
+
 function searchableColumns(schema: TableSchema): string[] {
-  return Object.entries(schema)
-    .filter(([, builder]) => builder.def.isSearchable)
-    .map(([colName]) => colName);
+  let cols = searchableCache.get(schema);
+  if (cols === undefined) {
+    cols = Object.entries(schema)
+      .filter(([, builder]) => builder.def.isSearchable)
+      .map(([colName]) => colName);
+    searchableCache.set(schema, cols);
+  }
+  return cols;
 }
 
 /**
@@ -444,11 +459,33 @@ export class DuckDBSession implements DatabaseSession<"async"> {
     rows: Record<string, unknown>[],
   ): Promise<Record<string, unknown>[]> {
     if (rows.length === 0) return [];
-    // One transaction, one insert at a time: the driver is
-    // single-connection — never Promise.all.
+    // Explicit-pk rows need per-row identity/sequence sync — keep those
+    // on the per-row path.
+    const pkCol = pkColumnName(schema);
+    if (pkCol !== null && rows.some((r) => r[pkCol] !== undefined)) {
+      return this.transaction(async (tx) => {
+        const out: Record<string, unknown>[] = [];
+        for (const row of rows) out.push(await tx.insert(table, schema, row));
+        return out;
+      });
+    }
+    const columns = columnsOf(schema);
+    const batch = this.compiler.compileInsertBatch(table, columns, rows, Math.min(this.capabilities.maxBindParams, 8000));
+    if (batch === null) {
+      return this.transaction(async (tx) => {
+        const out: Record<string, unknown>[] = [];
+        for (const row of rows) out.push(await tx.insert(table, schema, row));
+        return out;
+      });
+    }
+    // Multi-row VALUES chunks in one transaction, sequential (single
+    // connection — never Promise.all).
     return this.transaction(async (tx) => {
       const out: Record<string, unknown>[] = [];
-      for (const row of rows) out.push(await tx.insert(table, schema, row));
+      for (const { sql, params } of batch) {
+        const inserted = (await tx.run(sql, params, "all")) as Record<string, unknown>[];
+        for (const r of inserted) out.push(this.compiler.decodeRow(columns, r));
+      }
       return out;
     });
   }

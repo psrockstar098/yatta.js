@@ -62,6 +62,7 @@ import { S3Client } from "bun";
 import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs/promises";
+import { lstatSync, realpathSync } from "node:fs";
 
 // ──────────────────────────────────────────────────────────────────────────
 // 0. Errors & Type Registry
@@ -1350,6 +1351,29 @@ export interface IStorageDriver {
 }
 
 /**
+ * The bytes a signed URL's HMAC covers, length-prefixed per field.
+ *
+ * SECURITY (audit 2026-12-11): the old payload was colon-joined
+ * (`GET:<key>:<exp>:<ct>`), and keys may contain colons, so a signature
+ * issued for key `a:4102444800` expiring at 456 also verified as key
+ * `a` expiring in 2100 with a shifted content type — one issued URL
+ * could be re-read as a different, longer-lived one. Length prefixes
+ * make the field boundaries unambiguous. This is a breaking change by
+ * necessity: verifying the legacy shape would keep the ambiguity, so
+ * signed URLs issued before this change no longer verify and must be
+ * re-issued (they are short-lived by design).
+ */
+function signedUrlPayload(
+  method: string,
+  key: string,
+  exp: number,
+  contentType?: string,
+): string {
+  const ct = contentType ?? "";
+  return `v2:${method.length}:${method}:${key.length}:${key}:${exp}:${ct.length}:${ct}`;
+}
+
+/**
  * Storage driver operating directly on the local filesystem using Bun primitives (`Bun.file`, `Bun.write`).
  * Features atomic file staging (`.tmp.<uuid>`) to eliminate partially-written files on crash.
  */
@@ -1358,6 +1382,10 @@ export class LocalStorageDriver implements IStorageDriver {
   readonly baseDir: string;
   private secret: string;
   private publicBaseUrl: string;
+  // realpath(baseDir), resolved lazily once the directory exists and
+  // cached: the containment check in resolvePath compares real paths,
+  // and the root itself may sit behind a symlink (e.g. /tmp on macOS).
+  private realBaseDir: string | undefined;
 
   /**
    * The `/files/` route the signed endpoint is actually mounted at.
@@ -1408,7 +1436,72 @@ export class LocalStorageDriver implements IStorageDriver {
         `Path traversal attempt prevented: "${key}"`,
       );
     }
+    this.assertRealPathContained(resolved, key);
     return resolved;
+  }
+
+  /**
+   * Symlink containment for resolvePath.
+   *
+   * SECURITY (audit 2026-12-11): the lexical check above cannot see a
+   * symlink inside the tree pointing out of it — `link/secret.txt`
+   * resolved inside baseDir on paper and read, wrote and deleted
+   * outside it in fact. So the nearest existing ancestor of the target
+   * (the target itself when it exists) is realpath'd, the not-yet-
+   * existing remainder is re-attached, and the result must stay inside
+   * realpath(baseDir). A symlink to somewhere else inside the tree is
+   * fine; a broken symlink fails closed. This is a check-then-use
+   * guard: it stops planted links, it cannot stop a concurrent local
+   * attacker swapping a directory for a link mid-operation (that
+   * needs openat2-style resolution, which Bun does not expose).
+   */
+  private assertRealPathContained(resolved: string, key: string): void {
+    if (!this.realBaseDir) {
+      try {
+        this.realBaseDir = realpathSync(this.baseDir);
+      } catch {
+        // Root does not exist yet: nothing inside it can be a symlink,
+        // and the lexical check above already ran. Do not cache — the
+        // root may be created (possibly behind a link) before next use.
+        return;
+      }
+    }
+    let existing = resolved;
+    const remainder: string[] = [];
+    for (;;) {
+      try {
+        lstatSync(existing);
+        break;
+      } catch (err: any) {
+        if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+        const parent = path.dirname(existing);
+        if (parent === existing) return; // filesystem root; lexical check held
+        remainder.unshift(path.basename(existing));
+        existing = parent;
+      }
+    }
+    let real: string;
+    try {
+      real = realpathSync(existing);
+    } catch {
+      // Exists per lstat but does not resolve: a broken symlink.
+      throw new StorageSecurityError(
+        `Path traversal attempt prevented: "${key}"`,
+      );
+    }
+    const realTarget = remainder.length
+      ? path.join(real, ...remainder)
+      : real;
+    const rel = path.relative(this.realBaseDir, realTarget);
+    if (
+      rel === ".." ||
+      rel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(rel)
+    ) {
+      throw new StorageSecurityError(
+        `Path traversal attempt prevented: "${key}"`,
+      );
+    }
   }
 
   async upload(
@@ -1677,7 +1770,15 @@ export class LocalStorageDriver implements IStorageDriver {
 
     keys.sort();
     for (const cleanRel of keys.slice(offset, offset + limit)) {
-      const fullPath = path.join(this.baseDir, cleanRel);
+      // The glob walks symlinked directories too; an entry that
+      // resolves outside the tree is not listed (same containment as
+      // resolvePath — list must not leak outside metadata either).
+      let fullPath: string;
+      try {
+        fullPath = this.resolvePath(cleanRel);
+      } catch {
+        continue;
+      }
       const st = await statFile(fullPath);
       if (!st) continue; // removed mid-scan, or not a regular file
 
@@ -1704,7 +1805,7 @@ export class LocalStorageDriver implements IStorageDriver {
     // A PUT is signed over its Content-Type too. Without it, a URL issued for
     // text/plain accepted image/png, contradicting the documented requirement.
     const contentType = options?.contentType;
-    const payload = `${method}:${cleanKey}:${exp}${contentType ? `:${contentType}` : ""}`;
+    const payload = signedUrlPayload(method, cleanKey, exp, contentType);
     const sig = crypto
       .createHmac("sha256", this.secret)
       .update(payload)
@@ -1737,9 +1838,10 @@ export class LocalStorageDriver implements IStorageDriver {
     } catch {
       return false;
     }
-    // Same shape as signedUrl(): an absent contentType signs as absent, so a
-    // plain GET token still verifies.
-    const payload = `${method}:${cleanKey}:${exp}${contentType ? `:${contentType}` : ""}`;
+    // Same length-prefixed shape as signedUrl() (see signedUrlPayload):
+    // an absent contentType signs as empty, and no field can be
+    // re-read as part of another.
+    const payload = signedUrlPayload(method, cleanKey, exp, contentType);
     const expected = crypto
       .createHmac("sha256", this.secret)
       .update(payload)
@@ -3574,12 +3676,17 @@ export class StorageManager {
 
       // Bound the body as it streams in, so an undeclared or dishonest length
       // cannot be used to allocate without limit.
-      const form = await (declared === undefined
+      // SECURITY (audit 2026-12-11): this ternary was inverted — a
+      // chunked body (no Content-Length, the case the comment above is
+      // about) went to formData() uncapped and was fully buffered,
+      // while a declared-length body that had already passed the size
+      // check got the cap. The cap belongs on the undeclared case.
+      const form = await (declared !== undefined || !req.body
         ? req
         : new Request(req.url, {
             method: req.method,
             headers: req.headers,
-            body: createCappedStream(req.body!, maxBytes + 1024 * 1024),
+            body: createCappedStream(req.body, maxBytes + 1024 * 1024),
             // @ts-expect-error — Bun requires this when a body is supplied.
             duplex: "half",
           })
