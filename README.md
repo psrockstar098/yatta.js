@@ -126,13 +126,13 @@ document/graph model. Full method and history:
 <!-- BENCHMARKS:START -->
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
-| Yatta     |      70,685 |     1.00x |    18% | 1.44ms | 2.58ms | 3.20ms |
-| Raw Bun   |      67,132 |     0.95x |    15% | 1.40ms | 2.81ms | 3.93ms |
-| Hono      |      67,501 |     0.95x |    11% | 1.36ms | 2.66ms | 3.07ms |
-| Elysia    |      69,466 |     0.98x |    11% | 1.43ms | 2.53ms | 3.33ms |
-| Express   |      26,622 |     0.38x |     2% | 3.41ms | 6.50ms | 10.12ms |
-| Fastify   |      37,969 |     0.54x |     7% | 2.35ms | 4.45ms | 5.73ms |
-| Koa       |      30,547 |     0.43x |     9% | 3.07ms | 5.92ms | 7.33ms |
+| Yatta     |      66,429 |     1.00x |    12% | 1.56ms | 2.58ms | 3.43ms |
+| Raw Bun   |      73,123 |     1.10x |    20% | 1.28ms | 2.01ms | 2.46ms |
+| Hono      |      57,860 |     0.87x |     5% | 1.51ms | 2.86ms | 4.13ms |
+| Elysia    |      68,803 |     1.04x |     8% | 1.33ms | 2.39ms | 2.80ms |
+| Express   |      21,323 |     0.32x |     6% | 4.16ms | 7.78ms | 9.27ms |
+| Fastify   |      30,086 |     0.45x |     1% | 2.99ms | 6.39ms | 8.15ms |
+| Koa       |      23,247 |     0.35x |     2% | 3.86ms | 7.32ms | 8.44ms |
 <!-- BENCHMARKS:END -->
 
 `GET /json` head-to-head, 20,000 requests at 100 concurrent connections.
