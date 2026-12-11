@@ -444,7 +444,7 @@ export function createMCPHandler(options: McpOptions) {
   // Fallback only: the default router passes the package version, so
   // this should never be what a client sees. Kept in sync with the
   // package on release; a stale literal here was the 1.0.5 bug.
-  const serverVersion = options.serverVersion ?? "1.0.6";
+  const serverVersion = options.serverVersion ?? "1.1.0";
 
   async function loadTools(): Promise<Map<string, ToolDef>> {
     const surface = await options.getSurface();
