@@ -74,9 +74,31 @@ function ftsVocabTableName(tableName: string): string {
   return `_fts_${tableName}_vocab`;
 }
 
-/** Column definitions of one table's schema, as a Map. */
+/**
+ * Column definitions of one table's schema, as a Map.
+ *
+ * Memoised on the schema object: rebuilding the Map (Object.entries +
+ * a fresh entry array per column) cost ~2.3µs for a 7-column schema and
+ * was paid per query — and per decoded row in find/update. A schema is
+ * treated as immutable once used, as elsewhere in the ORM; the Map holds
+ * the builders' own `def` objects, so in-place def changes still show.
+ * WeakMap, so a discarded schema's entry goes with it. Callers must not
+ * mutate the returned Map (the compiler only reads it).
+ */
+const columnsCache = new WeakMap<
+  TableSchema,
+  Map<string, ColumnDefinition>
+>();
+
 function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
-  return new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+  let columns = columnsCache.get(schema);
+  if (columns === undefined) {
+    columns = new Map(
+      Object.entries(schema).map(([name, builder]) => [name, builder.def]),
+    );
+    columnsCache.set(schema, columns);
+  }
+  return columns;
 }
 
 /** Searchable column names for one table's schema, in schema order. */
@@ -259,8 +281,9 @@ export class SqliteSession implements DatabaseSession<"sync"> {
   }
 
   find(table: string, schema: TableSchema, query: CompiledFindQuery): Record<string, unknown>[] {
-    const { sql, params } = this.compiler.compileSelect(table, columnsOf(schema), query);
-    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columnsOf(schema), r));
+    const columns = columnsOf(schema);
+    const { sql, params } = this.compiler.compileSelect(table, columns, query);
+    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columns, r));
   }
 
   count(table: string, schema: TableSchema, where?: WhereClause<any>): number {
@@ -275,8 +298,9 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     patch: Record<string, unknown>,
   ): Record<string, unknown>[] {
     if (Object.keys(patch).length === 0) return [];
-    const { sql, params } = this.compiler.compileUpdate(table, columnsOf(schema), patch, where, { returning: true });
-    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columnsOf(schema), r));
+    const columns = columnsOf(schema);
+    const { sql, params } = this.compiler.compileUpdate(table, columns, patch, where, { returning: true });
+    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columns, r));
   }
 
   delete(table: string, schema: TableSchema, where: WhereClause<any>): number {

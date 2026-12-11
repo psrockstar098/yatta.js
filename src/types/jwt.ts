@@ -129,14 +129,18 @@ const CANONICAL_HEADER_PREFIX = `${CANONICAL_HEADER_B64}.`;
 /**
  * Create a fast HS256 verifier for `secret`.
  *
- * @throws `TypeError` if `secret` is not a non-empty string. This is
- *   construction-time only; verification itself never throws — every
- *   malformed input is a `{ ok: false, error }` result.
+ * @throws `TypeError` if `secret` is not a string of at least 32 bytes.
+ *   This is construction-time only; verification itself never throws —
+ *   every malformed input is a `{ ok: false, error }` result.
  */
 export function createJwtVerifier(secret: string): JwtVerifier {
-  if (typeof secret !== "string" || secret.length === 0) {
+  // SECURITY (audit 2026-12-11): a 1-character secret was accepted.
+  // HS256 is only as strong as its key, and a short human-chosen
+  // secret is brute-forceable offline against any captured token.
+  // 32 bytes (256 bits) is the floor; generate one, don't invent one.
+  if (typeof secret !== "string" || Buffer.byteLength(secret, "utf8") < 32) {
     throw new TypeError(
-      "createJwtVerifier requires a non-empty string secret",
+      "createJwtVerifier requires a secret of at least 32 bytes",
     );
   }
 
@@ -232,6 +236,12 @@ export function createJwtVerifier(secret: string): JwtVerifier {
     if (
       typeof payload.sub !== "string" ||
       !SUB_RE.test(payload.sub) ||
+      // SECURITY (audit 2026-12-11): userId is Number(sub), and past
+      // 2^53 distinct subs collapse onto one number
+      // (9007199254740992 and ...993 verified as the same user).
+      // A sub that cannot round-trip exactly is refused rather than
+      // silently aliased to a neighbouring account.
+      !Number.isSafeInteger(Number(payload.sub)) ||
       typeof payload.username !== "string"
     ) {
       return { ok: false, error: INVALID_PAYLOAD };

@@ -156,9 +156,15 @@ const grpc = createGrpcWebHandler({
 });
 ```
 
-Two limits worth knowing before you rely on them. `/dav` has **no
-authentication** of its own: pass `authenticate`, or keep it behind the auth
-wall you already run. WebDAV locks live in the process, so they are not shared
+Two limits worth knowing before you rely on them. The built-in `/dav` mount
+requires a signed-in Yatta session (cookie or bearer) by default;
+`WEBDAV_ALLOW_ANONYMOUS=1` restores open access as an explicit opt-in (only
+for a genuinely public tree or behind an authenticating proxy), and
+`WEBDAV_ENABLED=0` unmounts it. If you mount `yatta.js/webdav` yourself,
+pass `authenticate` — the handler alone does not decide who may use it.
+`/mcp` is **off by default**: set `MCP_ENABLED=1` to serve it, and only when
+every signed-in user having full CRUD tools over your collections is
+acceptable. WebDAV locks live in the process, so they are not shared
 between nodes and do not survive a restart. OAuth and OIDC state is in memory by
 default for the same reason.
 

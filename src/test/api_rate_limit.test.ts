@@ -98,7 +98,7 @@ describe("rateLimit refuses a limit that is not a number", () => {
 
 describe("rateLimit cannot be expanded past its key cap by forged keys", () => {
   /*
-   * The default key is the first `X-Forwarded-For` token, which is client-controlled
+   * With trustProxy opted into, the key comes from `X-Forwarded-For`, which is client-controlled
    * on any direct-to-internet deployment: every forged value is a brand-new key, and
    * a new key is a brand-new bucket. The cleanup that controlled map growth was
    * gated on `buckets.size > 10000` — a threshold an attacker never has to let the
@@ -115,7 +115,12 @@ describe("rateLimit cannot be expanded past its key cap by forged keys", () => {
   function cappedApp() {
     const api = createAPI();
     api.get("/x", () => new Response("ok"));
-    api.rateLimit({ maxRequests: 2, windowMs: 60_000, maxKeys: 2 });
+    // Forged keys now require the explicit trustProxy opt-in (audit
+    // 2026-12-11: the default key is the peer address, and XFF is
+    // ignored). trustedProxyCount: 0 makes the single header value the
+    // key, which is exactly the attacker-minted-key scenario the cap
+    // exists for.
+    api.rateLimit({ maxRequests: 2, windowMs: 60_000, maxKeys: 2, trustProxy: true, trustedProxyCount: 0 });
     return api;
   }
 

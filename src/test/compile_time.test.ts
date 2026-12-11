@@ -313,7 +313,7 @@ describe("compile-time: rate-limit compiled rules", () => {
 // ─── JWT fast paths ───────────────────────────────────────────────────────
 
 describe("compile-time: JWT fast paths", () => {
-  const SECRET = "twelve-dollar-challenge";
+  const SECRET = "twelve-dollar-challenge-secret!!";
   const jwt = createJwtVerifier(SECRET);
   const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64url");
   const sign = (hB64: string, pB64: string, secret = SECRET) =>
@@ -346,7 +346,7 @@ describe("compile-time: JWT fast paths", () => {
       }),
     );
     // Minted with the right secret; verify with a different one.
-    const other = createJwtVerifier("a-different-secret");
+    const other = createJwtVerifier("a-different-secret-that-is-long-enough");
     expect(other.verifyToken(validToken).ok).toBe(false);
     expect(jwt.verifyToken(validToken).ok).toBe(true);
   });

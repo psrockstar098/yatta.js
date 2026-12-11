@@ -183,11 +183,11 @@ describe("compileSelect", () => {
     expect(r.sql).toBe('SELECT * FROM "users" LIMIT -1 OFFSET 3;');
   });
 
-  test("explicit column list, including the quoted-star quirk", () => {
+  test("explicit column list, star expands unquoted", () => {
     expect(compiler.compileSelect("users", usersCols, { select: ["id", "name"] }).sql).toBe(
       'SELECT "id", "name" FROM "users";',
     );
-    expect(compiler.compileSelect("users", usersCols, { select: ["*"] }).sql).toBe('SELECT "*" FROM "users";');
+    expect(compiler.compileSelect("users", usersCols, { select: ["*"] }).sql).toBe('SELECT * FROM "users";');
   });
 });
 
