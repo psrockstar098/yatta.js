@@ -223,13 +223,26 @@ export class Table<
    */
   insertMany(items: TInsert[]): ModeResult<M, T[]> {
     if (items.length === 0) return modeValue(this.db.mode, []);
+    const payloads = items.map((item) => {
+      const payload = this.resolveAliases(item as Record<string, any>);
+      for (const [colName, def] of this.columns) {
+        if (def.isUuid && payload[colName] === undefined) payload[colName] = crypto.randomUUID();
+      }
+      return payload;
+    });
+    // One transaction, adapter bulk path (multi-row VALUES chunks on SQL
+    // drivers), then one batched FTS sync. Sequential throughout —
+    // concurrent savepoints corrupt each other on single-connection
+    // drivers (Turso: "no such savepoint").
     return this.db.transaction(() => {
-      // Sequential, not Promise.all: each insert opens its own nested
-      // savepoint transaction, and concurrent savepoints corrupt each
-      // other on single-connection drivers (Turso: "no such savepoint").
-      return collectSequential(
+      return chainResult(
         this.db.mode,
-        items.map((item) => () => this.insert(item)),
+        this.db.session.insertMany(this.name, this.requireSchema(), payloads),
+        (rows) => {
+          const decoded = (rows as any[]).map((r) => this.deserializeRow(r));
+          if (this.ftsColumns.length === 0) return modeValue(this.db.mode, decoded);
+          return chainResult(this.db.mode, this.db.ftsInsertMany(this.name, decoded as any[]), () => decoded);
+        },
       );
     });
   }

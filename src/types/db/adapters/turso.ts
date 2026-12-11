@@ -123,15 +123,30 @@ function ftsVocabTableName(tableName: string): string {
 }
 
 /** Column definitions of one table's schema, as a Map. */
+const columnsCache = new WeakMap<TableSchema, Map<string, ColumnDefinition>>();
+
+/** Memoized (audit pattern): callers must not mutate the returned Map. */
 function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
-  return new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+  let columns = columnsCache.get(schema);
+  if (columns === undefined) {
+    columns = new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+    columnsCache.set(schema, columns);
+  }
+  return columns;
 }
 
 /** Searchable column names for one table's schema, in schema order. */
+const searchableCache = new WeakMap<TableSchema, string[]>();
+
 function searchableColumns(schema: TableSchema): string[] {
-  return Object.entries(schema)
-    .filter(([, builder]) => builder.def.isSearchable)
-    .map(([colName]) => colName);
+  let cols = searchableCache.get(schema);
+  if (cols === undefined) {
+    cols = Object.entries(schema)
+      .filter(([, builder]) => builder.def.isSearchable)
+      .map(([colName]) => colName);
+    searchableCache.set(schema, cols);
+  }
+  return cols;
 }
 
 /**
@@ -398,11 +413,23 @@ export class TursoSession implements DatabaseSession<"async"> {
     rows: Record<string, unknown>[],
   ): Promise<Record<string, unknown>[]> {
     if (rows.length === 0) return [];
-    // One transaction, one insert at a time: the driver is single-connection
-    // and transaction concurrency is unverified — never Promise.all.
+    const columns = columnsOf(schema);
+    const batch = this.compiler.compileInsertBatch(table, columns, rows, Math.min(this.capabilities.maxBindParams, 8000));
+    if (batch === null) {
+      return this.transaction(async (tx) => {
+        const out: Record<string, unknown>[] = [];
+        for (const row of rows) out.push(await tx.insert(table, schema, row));
+        return out;
+      });
+    }
+    // Multi-row VALUES chunks in one transaction, sequential (single
+    // connection — never Promise.all).
     return this.transaction(async (tx) => {
       const out: Record<string, unknown>[] = [];
-      for (const row of rows) out.push(await tx.insert(table, schema, row));
+      for (const { sql, params } of batch) {
+        const inserted = (await tx.run(sql, params, "all")) as Record<string, unknown>[];
+        for (const r of inserted) out.push(this.compiler.decodeRow(columns, r));
+      }
       return out;
     });
   }
@@ -609,6 +636,42 @@ export class TursoSession implements DatabaseSession<"async"> {
       // A missing index is a repair-on-search situation, never a reason for
       // a write to fail: drop the stale cache entry and let the next search
       // rebuild. Any other error still propagates.
+      if (String(err?.message ?? err).includes("no such table")) {
+        this.ftsReady.delete(table);
+        this.ftsVerified.delete(table);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /** Batch FTS insert (insertMany): multi-row VALUES chunks, same guards as syncSearchRow. */
+  async syncSearchRows(table: string, schema: TableSchema, rows: Record<string, unknown>[]): Promise<void> {
+    const cols = searchableColumns(schema);
+    if (cols.length === 0 || rows.length === 0) return;
+    const pkCol = pkColumnName(schema);
+    if (pkCol === null) return;
+    if (!this.ftsReady.has(table)) {
+      if (!(await this.ftsTableExists(table))) return;
+      this.ftsReady.add(table);
+    }
+    const fts = this.dialect.quoteIdent(ftsTableName(table));
+    const colSql = cols.map((c) => this.dialect.quoteIdent(c)).join(", ");
+    const perChunk = Math.max(1, Math.floor(this.capabilities.maxBindParams / (cols.length + 1)));
+    try {
+      for (let i = 0; i < rows.length; i += perChunk) {
+        const chunk = rows.slice(i, i + perChunk).filter((r) => r[pkCol] !== null && r[pkCol] !== undefined);
+        if (chunk.length === 0) continue;
+        const tuples = chunk.map(() => `(${cols.map(() => "?").join(", ")}, ?)`).join(", ");
+        const params: unknown[] = [];
+        for (const row of chunk) {
+          for (const c of cols) params.push(row[c] === null || row[c] === undefined ? "" : String(row[c]));
+          params.push(String(row[pkCol]));
+        }
+        await this.run(`INSERT INTO ${fts} (${colSql}, "__yatta_pk") VALUES ${tuples};`, params, "run");
+      }
+      this.ftsVocabCache.delete(table);
+    } catch (err: any) {
       if (String(err?.message ?? err).includes("no such table")) {
         this.ftsReady.delete(table);
         this.ftsVerified.delete(table);

@@ -475,10 +475,9 @@ export class SqlCompiler {
   }
 
   /**
-   * One single-row INSERT per item, each numbered from $1: the current
-   * insertMany loops insert() inside one transaction, and the compiler
-   * keeps that shape. A dialect that can do a multi-row INSERT does it
-   * inside its own session method, not here.
+   * One single-row INSERT per item, each numbered from $1. Kept for
+   * callers that need per-row statements; insertMany uses
+   * compileInsertBatch below.
    */
   compileInsertMany(
     tableName: string,
@@ -486,6 +485,45 @@ export class SqlCompiler {
     items: Record<string, unknown>[],
   ): CompiledSql[] {
     return items.map((item) => this.compileInsert(tableName, columns, item, 1));
+  }
+
+  /**
+   * Multi-row INSERT chunks: one statement per chunk of homogeneous rows
+   * (same key set), sized so params stay under `maxParams`. Returns null
+   * when rows are heterogeneous or empty-payload — caller falls back to
+   * per-row insert(), preserving defaults/validation semantics exactly.
+   */
+  compileInsertBatch(
+    tableName: string,
+    columns: Map<string, ColumnDefinition>,
+    items: Record<string, unknown>[],
+    maxParams: number,
+  ): CompiledSql[] | null {
+    if (items.length === 0) return [];
+    const keys = Object.keys(items[0]!);
+    if (keys.length === 0) return null;
+    const keySet = new Set(keys);
+    for (const item of items) {
+      const ks = Object.keys(item);
+      if (ks.length !== keys.length || ks.some((k) => !keySet.has(k))) return null;
+    }
+    const perChunk = Math.max(1, Math.floor(maxParams / keys.length));
+    const qt = this.dialect.quoteIdent(tableName);
+    const cols = keys.map((k) => this.dialect.quoteIdent(k)).join(", ");
+    const returning = this.dialect.supportsReturning ? " RETURNING *" : "";
+    const out: CompiledSql[] = [];
+    for (let i = 0; i < items.length; i += perChunk) {
+      const chunk = items.slice(i, i + perChunk);
+      let nextParam = 1;
+      const tuples: string[] = [];
+      const params: unknown[] = [];
+      for (const item of chunk) {
+        tuples.push(`(${keys.map(() => this.dialect.placeholder(nextParam++)).join(", ")})`);
+        for (const k of keys) params.push(this.serializeValue(tableName, k, columns.get(k), item[k]));
+      }
+      out.push({ sql: `INSERT INTO ${qt} (${cols}) VALUES ${tuples.join(", ")}${returning};`, params });
+    }
+    return out;
   }
 
   // ── UPDATE / DELETE / COUNT / EXISTS ───────────────────────────────────

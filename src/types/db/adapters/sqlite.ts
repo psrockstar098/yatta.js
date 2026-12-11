@@ -102,10 +102,17 @@ function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
 }
 
 /** Searchable column names for one table's schema, in schema order. */
+const searchableCache = new WeakMap<TableSchema, string[]>();
+
 function searchableColumns(schema: TableSchema): string[] {
-  return Object.entries(schema)
-    .filter(([, builder]) => builder.def.isSearchable)
-    .map(([colName]) => colName);
+  let cols = searchableCache.get(schema);
+  if (cols === undefined) {
+    cols = Object.entries(schema)
+      .filter(([, builder]) => builder.def.isSearchable)
+      .map(([colName]) => colName);
+    searchableCache.set(schema, cols);
+  }
+  return cols;
 }
 
 /**
@@ -277,7 +284,17 @@ export class SqliteSession implements DatabaseSession<"sync"> {
   }
 
   insertMany(table: string, schema: TableSchema, rows: Record<string, unknown>[]): Record<string, unknown>[] {
-    return this.transaction(() => rows.map((row) => this.insert(table, schema, row)));
+    if (rows.length === 0) return [];
+    const columns = columnsOf(schema);
+    const batch = this.compiler.compileInsertBatch(table, columns, rows, Math.min(this.capabilities.maxBindParams, 8000));
+    if (batch === null) return this.transaction(() => rows.map((row) => this.insert(table, schema, row)));
+    return this.transaction(() => {
+      const out: Record<string, unknown>[] = [];
+      for (const { sql, params } of batch) {
+        for (const r of this.run(sql, params, "all") as any[]) out.push(this.compiler.decodeRow(columns, r));
+      }
+      return out;
+    });
   }
 
   find(table: string, schema: TableSchema, query: CompiledFindQuery): Record<string, unknown>[] {
@@ -466,6 +483,42 @@ export class SqliteSession implements DatabaseSession<"sync"> {
       // A missing index is a repair-on-search situation, never a reason for
       // a write to fail: drop the stale cache entry and let the next search
       // rebuild. Any other error still propagates.
+      if (String(err?.message ?? err).includes("no such table")) {
+        this.ftsReady.delete(table);
+        this.ftsVerified.delete(table);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /** Batch FTS insert (insertMany): multi-row VALUES chunks, same guards as syncSearchRow. */
+  syncSearchRows(table: string, schema: TableSchema, rows: Record<string, unknown>[]): void {
+    const cols = searchableColumns(schema);
+    if (cols.length === 0 || rows.length === 0) return;
+    const pkCol = pkColumnName(schema);
+    if (pkCol === null) return;
+    if (!this.ftsReady.has(table)) {
+      if (!this.ftsTableExists(table)) return;
+      this.ftsReady.add(table);
+    }
+    const fts = this.dialect.quoteIdent(ftsTableName(table));
+    const colSql = cols.map((c) => this.dialect.quoteIdent(c)).join(", ");
+    const perChunk = Math.max(1, Math.floor(this.capabilities.maxBindParams / (cols.length + 1)));
+    try {
+      for (let i = 0; i < rows.length; i += perChunk) {
+        const chunk = rows.slice(i, i + perChunk).filter((r) => r[pkCol] !== null && r[pkCol] !== undefined);
+        if (chunk.length === 0) continue;
+        const tuples = chunk.map(() => `(${cols.map(() => "?").join(", ")}, ?)`).join(", ");
+        const params: unknown[] = [];
+        for (const row of chunk) {
+          for (const c of cols) params.push(row[c] === null || row[c] === undefined ? "" : String(row[c]));
+          params.push(String(row[pkCol]));
+        }
+        this.run(`INSERT INTO ${fts} (${colSql}, "__yatta_pk") VALUES ${tuples};`, params, "run");
+      }
+      this.ftsVocabCache.delete(table);
+    } catch (err: any) {
       if (String(err?.message ?? err).includes("no such table")) {
         this.ftsReady.delete(table);
         this.ftsVerified.delete(table);
