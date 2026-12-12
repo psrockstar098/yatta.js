@@ -2,30 +2,57 @@
   <img src="https://raw.githubusercontent.com/psrockstar098/yatta.js/main/logo.png" alt="Yatta" width="640" />
 </p>
 
-# Yatta
+# Yatta — the backend framework for Bun
 
-**Backend framework for [Bun](https://bun.com) — batteries included.**
-
-Routing, a type-safe ORM over five embedded databases, auth, jobs, cache,
-storage, mail, realtime, and observability. No build step: TypeScript runs
-directly on Bun's native primitives (`Bun.serve`, `bun:sqlite`, WebSockets,
-`Bun.password`).
+Yatta is a batteries-included backend framework for [Bun](https://bun.com):
+routing, a type-safe ORM over five embedded databases, auth, jobs, cache,
+storage, mail, realtime, and observability in one package. No build step,
+no database server, no account — TypeScript runs directly on Bun's native
+primitives (`Bun.serve`, `bun:sqlite`, WebSockets, `Bun.password`).
 
 [![CI](https://github.com/psrockstar098/yatta.js/actions/workflows/ci.yml/badge.svg)](https://github.com/psrockstar098/yatta.js/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/yatta.js)](https://www.npmjs.com/package/yatta.js)
+[![downloads](https://img.shields.io/npm/dt/yatta.js)](https://www.npmjs.com/package/yatta.js)
+[![license](https://img.shields.io/npm/l/yatta.js)](./LICENSE)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-view_results-blue)](./BENCHMARKS.md)
 
+**v1.0.6 on npm · 1,934 downloads (checked 2026-12-10) · MIT**
 Docs: [yatta.js.org](https://yatta.js.org)
 
-## Install
+## Features
+
+- [x] **Routing** — onion middleware, typed params, schema validation (Zod/Valibot/ArkType), CORS, cookies, streaming, typed client. [Docs](https://yatta.js.org/docs)
+- [x] **Database** — one ORM, five embedded drivers (below): relations, transactions, FTS search, migrations, cross-driver copy, backup/restore. [Docs](docs/adapters.md)
+- [x] **Auth** — Argon2id, rotating JWTs, sessions, TOTP 2FA, WebAuthn passkeys, API keys, RBAC
+- [x] **Jobs** — queue, worker pools, cron, event bus, leases, DLQ, backoff
+- [x] **Cache** — L1 LRU + SQLite L2, singleflight, stale-while-revalidate, tag invalidation
+- [x] **Storage** — local + S3 drivers, range streaming, HMAC signed URLs
+- [x] **Mail** — SMTP / Resend / Postmark / SendGrid / SES / Gmail, templates, unsubscribe
+- [x] **Realtime** — SSE + WebSocket, topic pub/sub, backpressure
+- [x] **Observability** — tracing, metrics, logs, issue grouping, SLOs, dashboard at `/_yatta`
+- [x] **Runtime** — hardware-aware worker runtime; CPU work off the I/O loop
+
+Each engine imports on its own: `yatta.js/api`, `yatta.js/db`, `yatta.js/auth`, …
+
+Wire protocols mount before your routes: gRPC-Web (`/grpc-web`), WebDAV
+(`/dav`, session required by default), DNS-over-HTTPS (`/dns-query`),
+WebFinger, OAuth 2.0 + OIDC (`/oauth/*`), MCP (`/mcp`, off by default —
+set `MCP_ENABLED=1`). Details: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md).
+
+## Quick Start
+
+```bash
+bunx yatta.js new my-app
+cd my-app && bun install && bun run dev
+```
+
+Or add it to an existing project (requires Bun >= 1.4.0):
 
 ```bash
 bun add yatta.js
 ```
 
-Requires Bun >= 1.4.0.
-
-## Quickstart
+## Getting Started
 
 ```ts
 import { createAPI, API, HttpError } from "yatta.js/api";
@@ -42,7 +69,6 @@ const schema = {
 };
 
 const db = createDatabase({ path: "Database/app.db", schema });
-
 const api = createAPI("/api");
 
 api.get("/users/:id", async (ctx) => {
@@ -59,19 +85,14 @@ api.post("/users", async (ctx) => {
 Bun.serve({ port: 4000, fetch: (req) => api.handle(req, {}) });
 ```
 
-Scaffold a full app instead:
-
-```bash
-bunx yatta.js new my-app
-cd my-app && bun install && bun run dev
-```
+Run it, then `curl localhost:4000/api/users/1`.
 
 ## Databases
 
-One ORM, five embedded drivers — install Yatta, pick a driver in config.
-No database server, no account. Same schema, same calls
-(`insert`, `insertMany`, `findById`, `findMany`, `updateById`, `deleteById`,
-`count`, `search`, `transaction`, relations, migrations) on every driver.
+One ORM, five embedded drivers. Same schema, same calls (`insert`,
+`insertMany`, `findById`, `findMany`, `updateById`, `deleteById`, `count`,
+`search`, `transaction`, relations, migrations) on every driver.
+Switching is a config change; `migrateDatabase` copies data across drivers.
 
 | Driver | Config | Mode | Notes |
 |--------|--------|------|-------|
@@ -81,47 +102,13 @@ No database server, no account. Same schema, same calls
 | DuckDB | `{ driver: "duckdb", path }` | async | Analytics engine; defaults to `:memory:` |
 | SurrealDB | `{ driver: "surrealdb", url }` | async | `mem://` default (not persistent) or `rocksdb://path` |
 
-```ts
-const db = await createDatabase({ driver: "pglite", dataDir: "./pgdata", schema });
-```
-
-Switching drivers is a config change. Moving data between them:
-`migrateDatabase` copies a database across drivers.
-
-Details and per-driver limits: [docs/adapters.md](docs/adapters.md) ·
+Per-driver limits: [docs/adapters.md](docs/adapters.md) ·
 [docs/db-comparison.md](docs/db-comparison.md)
 
-### DB benchmark (2026-12-11)
+## Benchmarks
 
-Identical workload through the public ORM, searchable `users` table,
-file-backed (SurrealDB `mem://`), on a shared VM under heavy parallel load —
-absolute numbers are depressed; compare ordering and bulk gains, not the
-raw values. Ops/sec, higher is better.
-
-| Op | SQLite | Turso | PGlite | DuckDB | SurrealDB |
-|---|---:|---:|---:|---:|---:|
-| Open + schema sync | 136 ms | 754 ms | 17,109 ms | 6,080 ms | 1,474 ms |
-| Insert ×1,000 | 937 | 36 | 216 | 13 | 65 |
-| findById ×2,000 | 17,081 | 9,482 | 357 | 42 | 135 |
-| findMany where ×500 | 10,978 | 2,611 | 275 | 42 | 116 |
-| updateById ×1,000 | 444 | 28 | 329 | 16 | 85 |
-| **insertMany 5,000** | **27,688** | **11,143** | **8,108** | **1,586** | **1,184** |
-| Tx insert 1,000 | 9,492 | 1,304 | 450 | 55 | 83 |
-| Search ×200 | 93 | 31 | 8 | 4 | 2 |
-| deleteById ×1,000 | 193 | 25 | 63 | 18 | 28 |
-
-`insertMany` uses multi-row batching on every driver (2026-12-11):
-bulk throughput vs the previous per-row loop, same workload —
-SQLite 7,320 → 27,688 · Turso 2,043 → 11,143 · PGlite 1,141 → 8,108 ·
-DuckDB 136 → 1,586 · SurrealDB 428 → 1,184 rows/sec.
-
-SQLite is fastest at nearly everything and the zero-cost default.
-Turso is closest. PGlite gives real Postgres semantics embedded.
-DuckDB suits analytics, not row-at-a-time writes. SurrealDB gives a
-document/graph model. Full method and history:
-[docs/db-comparison.md](docs/db-comparison.md).
-
-## HTTP benchmark
+`GET /json` head-to-head, 20,000 requests at 100 concurrent connections.
+Full method and results: [BENCHMARKS.md](BENCHMARKS.md).
 
 <!-- BENCHMARKS:START -->
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
@@ -135,65 +122,53 @@ document/graph model. Full method and history:
 | Koa       |      23,247 |     0.35x |     2% | 3.86ms | 7.32ms | 8.44ms |
 <!-- BENCHMARKS:END -->
 
-`GET /json` head-to-head, 20,000 requests at 100 concurrent connections.
-Full results: [BENCHMARKS.md](BENCHMARKS.md).
+DB benchmark (2026-12-11, shared VM under load — compare ordering, not
+absolute values; full table in [docs/db-comparison.md](docs/db-comparison.md)):
+SQLite fastest at nearly everything and the zero-cost default; Turso
+closest; PGlite gives real Postgres semantics embedded; DuckDB suits
+analytics; SurrealDB gives a document/graph model.
 
-## Features
+## Architecture
 
-Each engine is importable on its own (`yatta.js/api`, `yatta.js/db`, …).
-
-| Module | What it does |
-|--------|--------------|
-| `yatta.js/api` | Router, onion middleware, typed params, schema validation (Zod/Valibot/ArkType), CORS, cookies, streaming, typed client |
-| `yatta.js/db` | ORM over SQLite / PGlite / Turso / DuckDB / SurrealDB — relations, transactions, search, migrations, cross-driver copy, backup/restore |
-| `yatta.js/auth` | Argon2id, rotating JWTs, sessions, TOTP 2FA, WebAuthn passkeys, API keys, RBAC |
-| `yatta.js/jobs` | Job queue, worker pools, cron, event bus, leases, DLQ, backoff |
-| `yatta.js/cache` | L1 LRU + SQLite L2, singleflight, stale-while-revalidate, tag invalidation |
-| `yatta.js/storage` | Local + S3 drivers, range streaming, HMAC signed URLs |
-| `yatta.js/mail` | SMTP / Resend / Postmark / SendGrid / SES / Gmail, templates, unsubscribe |
-| `yatta.js/realtime` | SSE + WebSocket, topic pub/sub, backpressure |
-| `yatta.js/observe` | Tracing, metrics, logs, issue grouping, SLOs, dashboard at `/_yatta` |
-| `yatta.js/runtime` | Hardware-aware worker runtime — CPU work off the I/O loop |
-
-Wire protocols mount before your routes: gRPC-Web (`/grpc-web`), WebDAV
-(`/dav`, session required by default), DNS-over-HTTPS (`/dns-query`),
-WebFinger, OAuth 2.0 + OIDC (`/oauth/*`), MCP (`/mcp`, off by default —
-set `MCP_ENABLED=1`). Details: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md).
-
-## Run it
+- **`src/`** — engines: api, db, auth, jobs, cache, storage, mail, realtime, observe
+- **`core_runtime/`** — hardware-aware worker runtime and cluster mode (`SO_REUSEPORT`, shared SQLite WAL)
+- **`bin/yatta.js`** — the `yatta` CLI: `new`, `doctor`, `migrate`, `db:backup`/`db:restore`, `deploy`
 
 | Command | What |
 |---------|------|
 | `bun run dev` | Watch mode |
 | `bun run start` | Production server |
-| `bun run cluster` | Multi-process (`SO_REUSEPORT`, shared SQLite WAL) |
+| `bun run cluster` | Multi-process |
 | `bun test` | Full suite |
 | `bun run check` | Typecheck + tests |
 
 Environment (validated at boot): `PORT` (4000), `NODE_ENV`,
 `STORAGE_SECRET` (required in production), `DATABASE_URL`
 (`Database/app.db`). Health: `/healthz` liveness, `/readyz` readiness.
-
-Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or plain
+Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 `docker build -t yatta .`
 
-## CLI
+## Honest limits
 
-| Command | What |
-|---------|------|
-| `yatta new <dir>` | Scaffold an app |
-| `yatta doctor` | Diagnose project health |
-| `yatta migrate` / `migrate:make` / `migrate:status` | Migrations |
-| `yatta db:backup` / `db:restore <file>` | Backup / restore |
-| `yatta deploy` | One-command deploy |
+- Bun only (>= 1.4.0) — no Node.js runtime support.
+- No PostgreSQL server adapter and no ScyllaDB; embedded drivers only.
+- DuckDB cascade deletes are not atomic; SurrealDB has no foreign keys;
+  PGlite is single-connection with a slow first open.
+- Raw Bun and Elysia beat Yatta on a bare `GET /json`; Yatta's win is the
+  full system (DB, auth, jobs, realtime) in one package.
 
-## Docs
+## Documentation
 
 - Website: [yatta.js.org](https://yatta.js.org)
-- DB drivers: [docs/adapters.md](docs/adapters.md) ·
-  [docs/db-comparison.md](docs/db-comparison.md)
+- DB drivers: [docs/adapters.md](docs/adapters.md) · [docs/db-comparison.md](docs/db-comparison.md)
 - Protocols: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md)
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
+
+## Community & Support
+
+- [GitHub Issues](https://github.com/psrockstar098/yatta.js/issues) — best for bugs and errors
+- [yatta.js.org](https://yatta.js.org) — best for guides and reference
+- Tips: [ko-fi.com/yattajs](https://ko-fi.com/yattajs)
 
 ## Contributing
 
@@ -202,9 +177,12 @@ bun install
 bun run check
 ```
 
-## Support
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Yatta is free and open source. Tips: [ko-fi.com/yattajs](https://ko-fi.com/yattajs)
+## Security
+
+Found a vulnerability? Do **not** open a public issue — report it
+privately through GitHub Security Advisories on this repo.
 
 ## License
 
