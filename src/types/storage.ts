@@ -1617,7 +1617,8 @@ export class LocalStorageDriver implements IStorageDriver {
   }
 
   async deleteMany(keys: string[]): Promise<void> {
-    await mapLimit(keys, 32, (k) => this.delete(k));
+    // Dedupe: concurrent deletes of the same key race on unlink.
+    await mapLimit([...new Set(keys)], 32, (k) => this.delete(k));
   }
 
   async copy(sourceKey: string, destKey: string): Promise<FileMetadata> {
@@ -1968,7 +1969,7 @@ export class S3StorageDriver implements IStorageDriver {
   }
 
   async deleteMany(keys: string[]): Promise<void> {
-    await mapLimit(keys, 16, (k) => this.delete(k));
+    await mapLimit([...new Set(keys)], 16, (k) => this.delete(k));
   }
 
   async copy(sourceKey: string, destKey: string): Promise<FileMetadata> {
@@ -2962,7 +2963,7 @@ export class StorageDisk {
    * Deletes multiple files concurrently.
    */
   async deleteMany(keys: string[]): Promise<void> {
-    return this.driver.deleteMany(keys.map(sanitizeKey));
+    return this.driver.deleteMany([...new Set(keys.map(sanitizeKey))]);
   }
 
   /**
