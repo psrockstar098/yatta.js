@@ -160,6 +160,7 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 ## Documentation
 
 - Website: [yatta.js.org](https://yatta.js.org)
+- API Reference: [Yatta JS Reference API](https://yatta-js-reference-api-docs.octri.dev) — generated SDKs, MCP server and monitoring by [Octri](https://octri.dev)
 - DB drivers: [docs/adapters.md](docs/adapters.md) · [docs/db-comparison.md](docs/db-comparison.md)
 - Protocols: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md)
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
