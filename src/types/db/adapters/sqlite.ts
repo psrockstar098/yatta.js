@@ -150,16 +150,45 @@ function renameTableInCreateSql(createSql: string, tableName: string, newName: s
   return `${createSql.slice(0, token.start)}${quotedNew}${createSql.slice(token.end)}`;
 }
 
-/** Column definitions of one table's schema, as a Map. */
+/**
+ * Column definitions of one table's schema, as a Map.
+ *
+ * Memoised on the schema object: rebuilding the Map (Object.entries +
+ * a fresh entry array per column) cost ~2.3µs for a 7-column schema and
+ * was paid per query — and per decoded row in find/update. A schema is
+ * treated as immutable once used, as elsewhere in the ORM; the Map holds
+ * the builders' own `def` objects, so in-place def changes still show.
+ * WeakMap, so a discarded schema's entry goes with it. Callers must not
+ * mutate the returned Map (the compiler only reads it).
+ */
+const columnsCache = new WeakMap<
+  TableSchema,
+  Map<string, ColumnDefinition>
+>();
+
 function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
-  return new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+  let columns = columnsCache.get(schema);
+  if (columns === undefined) {
+    columns = new Map(
+      Object.entries(schema).map(([name, builder]) => [name, builder.def]),
+    );
+    columnsCache.set(schema, columns);
+  }
+  return columns;
 }
 
 /** Searchable column names for one table's schema, in schema order. */
+const searchableCache = new WeakMap<TableSchema, string[]>();
+
 function searchableColumns(schema: TableSchema): string[] {
-  return Object.entries(schema)
-    .filter(([, builder]) => builder.def.isSearchable)
-    .map(([colName]) => colName);
+  let cols = searchableCache.get(schema);
+  if (cols === undefined) {
+    cols = Object.entries(schema)
+      .filter(([, builder]) => builder.def.isSearchable)
+      .map(([colName]) => colName);
+    searchableCache.set(schema, cols);
+  }
+  return cols;
 }
 
 /**
@@ -334,12 +363,23 @@ export class SqliteSession implements DatabaseSession<"sync"> {
   }
 
   insertMany(table: string, schema: TableSchema, rows: Record<string, unknown>[]): Record<string, unknown>[] {
-    return this.transaction(() => rows.map((row) => this.insert(table, schema, row)));
+    if (rows.length === 0) return [];
+    const columns = columnsOf(schema);
+    const batch = this.compiler.compileInsertBatch(table, columns, rows, Math.min(this.capabilities.maxBindParams, 8000));
+    if (batch === null) return this.transaction(() => rows.map((row) => this.insert(table, schema, row)));
+    return this.transaction(() => {
+      const out: Record<string, unknown>[] = [];
+      for (const { sql, params } of batch) {
+        for (const r of this.run(sql, params, "all") as any[]) out.push(this.compiler.decodeRow(columns, r));
+      }
+      return out;
+    });
   }
 
   find(table: string, schema: TableSchema, query: CompiledFindQuery): Record<string, unknown>[] {
-    const { sql, params } = this.compiler.compileSelect(table, columnsOf(schema), query);
-    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columnsOf(schema), r));
+    const columns = columnsOf(schema);
+    const { sql, params } = this.compiler.compileSelect(table, columns, query);
+    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columns, r));
   }
 
   count(table: string, schema: TableSchema, where?: WhereClause<any>): number {
@@ -354,8 +394,9 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     patch: Record<string, unknown>,
   ): Record<string, unknown>[] {
     if (Object.keys(patch).length === 0) return [];
-    const { sql, params } = this.compiler.compileUpdate(table, columnsOf(schema), patch, where, { returning: true });
-    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columnsOf(schema), r));
+    const columns = columnsOf(schema);
+    const { sql, params } = this.compiler.compileUpdate(table, columns, patch, where, { returning: true });
+    return (this.run(sql, params, "all") as any[]).map((r) => this.compiler.decodeRow(columns, r));
   }
 
   delete(table: string, schema: TableSchema, where: WhereClause<any>): number {
@@ -544,6 +585,42 @@ export class SqliteSession implements DatabaseSession<"sync"> {
       // A missing index is a repair-on-search situation, never a reason for
       // a write to fail: drop the stale cache entry and let the next search
       // rebuild. Any other error still propagates.
+      if (String(err?.message ?? err).includes("no such table")) {
+        this.ftsReady.delete(table);
+        this.ftsVerified.delete(table);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /** Batch FTS insert (insertMany): multi-row VALUES chunks, same guards as syncSearchRow. */
+  syncSearchRows(table: string, schema: TableSchema, rows: Record<string, unknown>[]): void {
+    const cols = searchableColumns(schema);
+    if (cols.length === 0 || rows.length === 0) return;
+    const pkCol = pkColumnName(schema);
+    if (pkCol === null) return;
+    if (!this.ftsReady.has(table)) {
+      if (!this.ftsTableExists(table)) return;
+      this.ftsReady.add(table);
+    }
+    const fts = this.dialect.quoteIdent(ftsTableName(table));
+    const colSql = cols.map((c) => this.dialect.quoteIdent(c)).join(", ");
+    const perChunk = Math.max(1, Math.floor(this.capabilities.maxBindParams / (cols.length + 1)));
+    try {
+      for (let i = 0; i < rows.length; i += perChunk) {
+        const chunk = rows.slice(i, i + perChunk).filter((r) => r[pkCol] !== null && r[pkCol] !== undefined);
+        if (chunk.length === 0) continue;
+        const tuples = chunk.map(() => `(${cols.map(() => "?").join(", ")}, ?)`).join(", ");
+        const params: unknown[] = [];
+        for (const row of chunk) {
+          for (const c of cols) params.push(row[c] === null || row[c] === undefined ? "" : String(row[c]));
+          params.push(String(row[pkCol]));
+        }
+        this.run(`INSERT INTO ${fts} (${colSql}, "__yatta_pk") VALUES ${tuples};`, params, "run");
+      }
+      this.ftsVocabCache.delete(table);
+    } catch (err: any) {
       if (String(err?.message ?? err).includes("no such table")) {
         this.ftsReady.delete(table);
         this.ftsVerified.delete(table);

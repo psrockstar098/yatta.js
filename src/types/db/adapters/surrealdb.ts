@@ -222,15 +222,30 @@ function sequenceName(table: string): string {
 }
 
 /** Column definitions of one table's schema, as a Map. */
+const columnsCache = new WeakMap<TableSchema, Map<string, ColumnDefinition>>();
+
+/** Memoized (audit pattern): callers must not mutate the returned Map. */
 function columnsOf(schema: TableSchema): Map<string, ColumnDefinition> {
-  return new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+  let columns = columnsCache.get(schema);
+  if (columns === undefined) {
+    columns = new Map(Object.entries(schema).map(([name, builder]) => [name, builder.def]));
+    columnsCache.set(schema, columns);
+  }
+  return columns;
 }
 
 /** Searchable column names for one table's schema, in schema order. */
+const searchableCache = new WeakMap<TableSchema, string[]>();
+
 function searchableColumns(schema: TableSchema): string[] {
-  return Object.entries(schema)
-    .filter(([, builder]) => builder.def.isSearchable)
-    .map(([colName]) => colName);
+  let cols = searchableCache.get(schema);
+  if (cols === undefined) {
+    cols = Object.entries(schema)
+      .filter(([, builder]) => builder.def.isSearchable)
+      .map(([colName]) => colName);
+    searchableCache.set(schema, cols);
+  }
+  return cols;
 }
 
 /**
@@ -1066,17 +1081,16 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
 
   // ── Session CRUD ─────────────────────────────────────────────────────────
 
-  async insert(
+  /** Builds one row's CONTENT object text (bindings allocated on `alloc`). */
+  protected async buildInsertContent(
     table: string,
     schema: TableSchema,
     row: Record<string, unknown>,
-    internal?: { skipIdentitySync?: boolean },
-  ): Promise<Record<string, unknown>> {
-    await this.ensureReady();
+    alloc: BindingAllocator,
+  ): Promise<string> {
     const columns = columnsOf(schema);
     const pkCol = pkColumnName(schema);
     const pkDef = pkCol !== null ? columns.get(pkCol) : undefined;
-    const alloc = new BindingAllocator();
     const contentParts: string[] = [];
 
     for (const [key, value] of Object.entries(row)) {
@@ -1114,9 +1128,23 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     }
     // A TEXT pk with no value, and a keyless table, omit "id": SurrealDB
     // generates a random string record id.
+    return `{ ${contentParts.join(", ")} }`;
+  }
 
+  async insert(
+    table: string,
+    schema: TableSchema,
+    row: Record<string, unknown>,
+    internal?: { skipIdentitySync?: boolean },
+  ): Promise<Record<string, unknown>> {
+    await this.ensureReady();
+    const columns = columnsOf(schema);
+    const pkCol = pkColumnName(schema);
+    const pkDef = pkCol !== null ? columns.get(pkCol) : undefined;
+    const alloc = new BindingAllocator();
+    const content = await this.buildInsertContent(table, schema, row, alloc);
     const created = await this.runQuery(
-      `CREATE ${qIdent(table)} CONTENT { ${contentParts.join(", ")} };`,
+      `CREATE ${qIdent(table)} CONTENT ${content};`,
       alloc.bindings,
     );
     const first = created[0];
@@ -1228,17 +1256,99 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
     rows: Record<string, unknown>[],
   ): Promise<Record<string, unknown>[]> {
     if (rows.length === 0) return [];
-    // One transaction, one insert at a time: the driver is
-    // single-connection — never Promise.all per-row work. The identity
-    // sync is batched: skipped per row, run once at the end with any
-    // row carrying an explicit id (the sync reads MAX(id) off the
-    // table, so the value itself does not matter).
-    return this.withTxIfNeeded(async (tx) => {
+    await this.ensureReady();
+    const columns = columnsOf(schema);
+    const pkCol = pkColumnName(schema);
+    const pkDef = pkCol !== null ? columns.get(pkCol) : undefined;
+    // One shape the bulk path cannot express: an explicit null
+    // needs insert()'s `none` handling (and its repair UPDATE when the
+    // column has a default — CREATE/INSERT applies the DEFAULT over a
+    // NONE/null, silently corrupting a copied null into the default).
+    // Batches carrying explicit nulls take the per-row path, with the
+    // identity sync batched to one call at the end; null-free batches
+    // keep the bulk INSERT below.
+    const hasExplicitNull = rows.some((row) =>
+      Object.entries(row).some(([key, value]) => value === null && key !== pkCol && columns.has(key)),
+    );
+    if (hasExplicitNull) {
+      return this.withTxIfNeeded(async (tx) => {
+        const out: Record<string, unknown>[] = [];
+        for (const row of rows) out.push(await tx.insert(table, schema, row, { skipIdentitySync: true }));
+        const explicitRow = pkCol === null ? undefined : rows.find((r) => r[pkCol] !== undefined);
+        if (explicitRow) await tx.syncIdentityAfterInsert?.(table, schema, explicitRow);
+        return out;
+      });
+    }
+    // Encode + validate every row up front (same errors as insert()).
+    const objects: Record<string, unknown>[] = rows.map((row) => {
+      const obj: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(row)) {
+        if (key === pkCol) continue;
+        if (!columns.has(key)) {
+          throw new YattaError(`Column "${key}" does not exist on table "${table}".`);
+        }
+        obj[key] = this.compiler.serializeValue(table, key, columns.get(key), value);
+      }
+      if (pkCol !== null && row[pkCol] !== undefined) {
+        const pkValue = row[pkCol];
+        if (pkDef?.type === "INTEGER" && (typeof pkValue !== "number" || !Number.isInteger(pkValue))) {
+          throw new YattaError(
+            `Cannot insert into "${table}": integer primary key "${pkCol}" needs an integer value, got ${JSON.stringify(pkValue)}.`,
+          );
+        }
+        if (pkDef?.type === "TEXT" && typeof pkValue !== "string") {
+          throw new YattaError(
+            `Cannot insert into "${table}": text primary key "${pkCol}" needs a string value, got ${JSON.stringify(pkValue)}.`,
+          );
+        }
+        obj.id = pkValue;
+      } else if (pkCol !== null && pkDef?.isUuid) {
+        obj.id = crypto.randomUUID();
+      } else if (pkCol !== null && pkDef?.type === "INTEGER" && !pkDef?.autoIncrement) {
+        throw new YattaError(
+          `Cannot insert into "${table}": integer primary key "${pkCol}" needs a value. ` +
+            `Use col.id() for an auto-incrementing key, or supply the id.`,
+        );
+      }
+      return obj;
+    });
+    const needsSequence = pkCol !== null && !!pkDef?.autoIncrement && rows.some((r) => r[pkCol] === undefined);
+    if (needsSequence) await this.ensureSequence(table);
+    // One bound-array INSERT per chunk. (Per-value bindings in an
+    // object-literal INSERT measured ~25x slower than one array binding;
+    // sequence ids are reserved in one RETURN [...] call per chunk.)
+    return this.withTxIfNeeded(async (txSession) => {
+      const tx = txSession as SurrealDBSession;
       const out: Record<string, unknown>[] = [];
-      for (const row of rows) out.push(await tx.insert(table, schema, row, { skipIdentitySync: true }));
-      const pkCol = pkColumnName(schema);
+      const CHUNK = 200;
+      for (let i = 0; i < objects.length; i += CHUNK) {
+        const chunk = objects.slice(i, i + CHUNK);
+        if (needsSequence) {
+          const missing = chunk.filter((o) => o.id === undefined).length;
+          if (missing > 0) {
+            const calls = Array.from(
+              { length: missing },
+              () => `sequence::nextval(${surqlStringLiteral(sequenceName(table))})`,
+            ).join(", ");
+            const ids = (await tx.runQuery(`RETURN [${calls}];`)) as unknown as number[];
+            let j = 0;
+            for (const obj of chunk) if (obj.id === undefined) obj.id = ids[j++];
+          }
+        }
+        const created = (await tx.run(`INSERT INTO ${qIdent(table)} $p0;`, [chunk], "all")) as Record<string, unknown>[];
+        if (created.length !== chunk.length) {
+          throw new YattaError(
+            `Insert into "${table}" returned ${created.length} rows for ${chunk.length} inputs.`,
+          );
+        }
+        for (const r of created) out.push(tx.decodeRow(table, schema, r));
+      }
+      // Identity sync once at the end: explicit ids in a bulk INSERT
+      // do not advance the sequence (see syncIdentityAfterInsert). The
+      // sync is MAX-based, so one call lands the sequence where N
+      // per-row syncs would.
       const explicitRow = pkCol === null ? undefined : rows.find((r) => r[pkCol] !== undefined);
-      if (explicitRow) await tx.syncIdentityAfterInsert?.(table, schema, explicitRow);
+      if (explicitRow) await tx.syncIdentityAfterInsert(table, schema, explicitRow);
       return out;
     });
   }

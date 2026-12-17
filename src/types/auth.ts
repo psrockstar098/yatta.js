@@ -2100,6 +2100,24 @@ export class Auth {
       throw new UnauthorizedError("Session has been revoked");
     }
 
+    /*
+     * SECURITY (audit 2026-12-11): refresh() was the one auth path that
+     * never checked session.expiresAt itself. The bundled stores filter
+     * expired sessions out of findSessionById, which made it look
+     * handled — but AuthStore is a published interface, and a custom
+     * store returning the expired row (a plain SELECT by id) let that
+     * session refresh forever: each rotation minted a fresh refresh
+     * token while expiresAt stayed in the past, so getSession kept
+     * refusing the access token and refresh kept succeeding. An
+     * expired session is dead; the user signs in again. On success
+     * below, expiresAt slides forward by sessionTtlSec, so an active
+     * session's expiry always means "idle too long", never "created
+     * too long ago while in daily use".
+     */
+    if (!this.isSessionLive(session)) {
+      throw new UnauthorizedError("Session has expired");
+    }
+
     const incomingHash = this.crypto.hash(refreshToken);
 
     const client = this.extractClient(req);
@@ -2190,12 +2208,20 @@ export class Auth {
     const newSessionHash = this.crypto.hash(newSessionToken);
     const newRefreshHash = this.crypto.hash(newRefreshJwt);
 
+    const sessionTtlSec = this.config.session?.sessionTtlSec ?? 30 * 24 * 3600;
     const updatedSession = await this.store.updateSession(session.id, {
       sessionTokenHash: newSessionHash,
       previousRefreshTokenHash: session.refreshTokenHash,
       refreshTokenHash: newRefreshHash,
       rotatedAt: new Date(),
       refreshVersion: nextVersion,
+      // Slide the session expiry with the refresh (see above). A
+      // session with no expiresAt keeps none — isSessionLive treats
+      // those as live by design, and inventing an expiry here would
+      // start killing them.
+      ...(session.expiresAt
+        ? { expiresAt: new Date(Date.now() + sessionTtlSec * 1000) }
+        : {}),
       lastSeenAt: new Date(),
       ip: client.ip ?? session.ip,
       userAgent: client.userAgent ?? session.userAgent,

@@ -1,0 +1,1 @@
+{"dependencies":{"yatta.js":"file:../.."},"description":"Reference/demo API built with Yatta JS — the app described by openapi.json","engines":{"bun":">=1.4.0"},"name":"yatta-reference-api","private":true,"scripts":{"dev":"bun --watch src/index.ts","lint:spec":"bunx @redocly/cli lint openapi.json","start":"bun src/index.ts","test":"bun test"},"type":"module","version":"1.0.0"}

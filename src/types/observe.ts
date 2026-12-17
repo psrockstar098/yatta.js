@@ -479,6 +479,10 @@ export class Span {
   }
 
   setAttribute(key: string, value: string | number | boolean): this {
+    // A non-sampled span is never recorded, so annotating it is pure cost
+    // (the sensitive-key regex test included). Same for addEvent/setStatus/
+    // fail/setHttpStatus below — the OTEL non-recording-span contract.
+    if (!this.sampled) return this;
     if (SENSITIVE_KEY_REGEX.test(key)) {
       this.attributes[key] = { string: "[REDACTED]" };
       return this;
@@ -499,6 +503,7 @@ export class Span {
     name: string,
     attributes: Record<string, string | number | boolean> = {},
   ): this {
+    if (!this.sampled) return this;
     if (this.events.length >= MAX_EVENTS_PER_SPAN) return this;
     const attrs: Record<string, SpanAttributeValue> = {};
     for (const [k, v] of Object.entries(attributes)) {
@@ -518,6 +523,7 @@ export class Span {
   }
 
   setStatus(status: SpanStatus): this {
+    if (!this.sampled) return this;
     this.status = status;
     return this;
   }
@@ -527,6 +533,7 @@ export class Span {
   }
 
   fail(error?: unknown): this {
+    if (!this.sampled) return this;
     this.status = "error";
     if (error instanceof Error) {
       this.setAttribute("error.type", error.name);
@@ -537,6 +544,7 @@ export class Span {
   }
 
   setHttpStatus(status: number): this {
+    if (!this.sampled) return this;
     // Direct assignment, not setAttribute(): the key "http.status_code"
     // never matches SENSITIVE_KEY_REGEX, so the per-key regex test was
     // pure waste — the same change startRequestSpan already made for its
@@ -1124,6 +1132,10 @@ export class ErrorReporter {
     data?: Record<string, unknown>,
     level: Breadcrumb["level"] = "info",
   ): void {
+    // Inside an unsampled request nothing is recorded — and without the
+    // crumbs ALS store (the instrument fast path skips it) the crumb would
+    // land in globalCrumbs and leak into a later error's trail.
+    if (this.observer.tracer.activeUnsampled) return;
     const list = this.crumbsStorage.getStore() ?? this.globalCrumbs;
     const sanitizedData = data ? maskPayload(data) : undefined;
     list.push({
@@ -1189,7 +1201,12 @@ export class ErrorReporter {
         status: statusCode,
         headers: req ? maskHeaders(req.headers) : undefined,
       },
-      breadcrumbs: [...(this.crumbsStorage.getStore() ?? this.globalCrumbs)],
+      // Error capture itself is NOT trace-sampled (a rate of 0 must not
+      // silence errors), but an unsampled request recorded no crumbs, and
+      // the global trail is not this request's — report none.
+      breadcrumbs: this.observer.tracer.activeUnsampled
+        ? []
+        : [...(this.crumbsStorage.getStore() ?? this.globalCrumbs)],
       handled: context.handled ?? true,
     };
 
@@ -1626,6 +1643,17 @@ export class Tracer {
     return this.active?.traceId;
   }
 
+  /**
+   * Whether the active span exists and was not sampled. Instrumentation
+   * wrappers check this to skip span/breadcrumb/record work entirely;
+   * with no active span the decision is not yet made (the next root span
+   * rolls it), so this is false.
+   */
+  get activeUnsampled(): boolean {
+    const active = this.active;
+    return active !== undefined && !active.sampled;
+  }
+
   /** Position in the deterministic sampling cycle. */
   private sampleCounter = 0;
 
@@ -1677,7 +1705,11 @@ export class Tracer {
       ai: options.ai,
     });
 
-    if (options.attributes) span.setAttributes(options.attributes);
+    // The span object still exists unsampled — callers need its traceId
+    // (x-trace-id, traceparent propagation, error correlation) and children
+    // inherit the decision through it — but it records nothing: no
+    // attributes here, and endSpan/recordSpan drop it.
+    if (sampled && options.attributes) span.setAttributes(options.attributes);
     return span;
   }
 
@@ -1716,6 +1748,16 @@ export class Tracer {
   startRequestSpan(req: Request, route?: string): Span {
     const parent = parseTraceparent(req.headers.get("traceparent"));
     const cleanRoute = route ?? sanitizeUrlString(new URL(req.url).pathname);
+
+    const span = this.startSpan(`${req.method} ${cleanRoute}`, {
+      kind: "server",
+      parent: parent ?? undefined,
+    });
+
+    // Unsampled: no URL sanitising, no proxy-header reads, no attribute
+    // map, no in-flight entry — nothing will be recorded for this request.
+    if (!span.sampled) return span;
+
     const sanitizedUrl = sanitizeUrlString(req.url);
 
     let ip = "127.0.0.1";
@@ -1726,11 +1768,6 @@ export class Tracer {
         req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
         "127.0.0.1";
     }
-
-    const span = this.startSpan(`${req.method} ${cleanRoute}`, {
-      kind: "server",
-      parent: parent ?? undefined,
-    });
 
     // Assign the attribute map directly instead of setAttributes(): the keys
     // are constants the sensitive-key regex can never match, so the per-key
@@ -1785,6 +1822,14 @@ export class Tracer {
     if (span.finished) return span;
     span.finished = true;
     span.end();
+
+    // Sampling is honored here, not just flagged: an unsampled span
+    // records no transaction and no span. (This used to record both
+    // unconditionally, so tracesSampleRate changed nothing but a flag.)
+    if (!span.sampled) {
+      this.inFlightMap.delete(span.spanId);
+      return span;
+    }
 
     const inFlightRecord = this.inFlightMap.get(span.spanId);
     if (inFlightRecord) {
@@ -1882,6 +1927,9 @@ export interface ObserveConfig {
    * request was not sampled, its spans are not sampled either, whatever this is
    * set to. That keeps a sampled caller from silently losing its trace, and an
    * unsampled one from flooding this service.
+   *
+   * Only tracing is sampled: error capture, logs and the x-trace-id
+   * response header happen at every rate, including 0.
    */
   tracesSampleRate?: number;
   subsystems?: Record<string, any>;
@@ -2458,6 +2506,7 @@ export class Observer {
   }
 
   recordSpan(span: Span): void {
+    if (!span.sampled) return;
     this.spans.push(span);
   }
 
@@ -2613,7 +2662,7 @@ export class Observer {
       table: string | undefined,
       span: Span,
     ) => {
-      if (duration < slowThreshold) return;
+      if (!span.sampled || duration < slowThreshold) return;
       self.recordSlowQuery({
         id: generateSpanId(),
         sql,
@@ -2628,15 +2677,32 @@ export class Observer {
     const origRun = db.run;
     if (typeof origRun === "function") {
       db.run = function (sql: string, params: any[] = [], mode = "all") {
+        // Unsampled request: no span, no SQL normalising, no breadcrumb,
+        // no slow-query record. Error capture stays — it is not sampled.
+        if (self.tracer.activeUnsampled) {
+          try {
+            return origRun.call(this, sql, params, mode);
+          } catch (err) {
+            self.errors.capture(err);
+            throw err;
+          }
+        }
+
         const start = performance.now();
-        const normSql = normalizeSql(sql);
-        const span = self.tracer.startSpan("db.query", {
-          kind: "client",
-          attributes: { "db.statement": normSql, "db.system": "sqlite" },
-        });
+        const span = self.tracer.startSpan("db.query", { kind: "client" });
+        // A root span can still roll unsampled; only then pay for the
+        // normalised SQL the span/breadcrumb/slow record would carry.
+        const normSql = span.sampled ? normalizeSql(sql) : "";
+        if (span.sampled) {
+          span.setAttributes({
+            "db.statement": normSql,
+            "db.system": "sqlite",
+          });
+        }
 
         try {
           const res = origRun.call(this, sql, params, mode);
+          if (!span.sampled) return res;
           const duration = performance.now() - start;
           span.ok();
           self.tracer.endSpan(span);
@@ -2678,6 +2744,23 @@ export class Observer {
             if (typeof methodFn !== "function") return methodFn;
 
             return function (this: unknown, ...args: any[]) {
+              // Unsampled request: call through with no span/breadcrumb/
+              // slow-query work; errors are still captured.
+              if (self.tracer.activeUnsampled) {
+                const failedFast = (err: any) => {
+                  self.errors.capture(err);
+                  throw err;
+                };
+                try {
+                  const res = methodFn.apply(this, args);
+                  if (res instanceof Promise)
+                    return res.then(undefined, failedFast);
+                  return res;
+                } catch (err) {
+                  return failedFast(err);
+                }
+              }
+
               const start = performance.now();
               const opName = `db.${prop}.${String(tableMethod)}`;
               const span = self.tracer.startSpan(opName, {
@@ -2690,6 +2773,7 @@ export class Observer {
               });
 
               const done = (data: any) => {
+                if (!span.sampled) return data;
                 const duration = performance.now() - start;
                 span.ok();
                 self.tracer.endSpan(span);
@@ -2734,6 +2818,14 @@ export class Observer {
       if (typeof orig !== "function") return;
 
       cache[methodName] = async function (...args: any[]) {
+        if (self.tracer.activeUnsampled) {
+          try {
+            return await orig.apply(this, args);
+          } catch (err) {
+            self.errors.capture(err);
+            throw err;
+          }
+        }
         const key = String(args[0] ?? "");
         const safeKey = key.includes(":") ? key.split(":")[0] + ":***" : key;
 
@@ -2744,6 +2836,7 @@ export class Observer {
 
         try {
           const res = await orig.apply(this, args);
+          if (!span.sampled) return res;
           if (category === "get") {
             const hit = res !== null && res !== undefined;
             span.setAttribute("cache.hit", hit);
@@ -2787,25 +2880,28 @@ export class Observer {
               kind: "consumer",
               attributes: { "job.name": name, "job.id": ctx.id },
             },
-            async () => {
-              self.errors.breadcrumb(
-                "job",
-                `Processing job "${name}" (#${ctx.id})`,
-              );
+            async (span) => {
+              if (span.sampled)
+                self.errors.breadcrumb(
+                  "job",
+                  `Processing job "${name}" (#${ctx.id})`,
+                );
               try {
                 const res = await handler(ctx);
-                self.errors.breadcrumb(
-                  "job",
-                  `Job "${name}" completed successfully`,
-                );
+                if (span.sampled)
+                  self.errors.breadcrumb(
+                    "job",
+                    `Job "${name}" completed successfully`,
+                  );
                 return res;
               } catch (err) {
-                self.errors.breadcrumb(
-                  "job",
-                  `Job "${name}" failed: ${String(err)}`,
-                  undefined,
-                  "error",
-                );
+                if (span.sampled)
+                  self.errors.breadcrumb(
+                    "job",
+                    `Job "${name}" failed: ${String(err)}`,
+                    undefined,
+                    "error",
+                  );
                 throw err;
               }
             },
@@ -2817,11 +2913,20 @@ export class Observer {
     const origEnqueue = jobs.enqueue;
     if (typeof origEnqueue === "function") {
       jobs.enqueue = async function (name: string, data: any, opts: any) {
+        if (self.tracer.activeUnsampled) {
+          try {
+            return await origEnqueue.call(this, name, data, opts);
+          } catch (err) {
+            self.errors.capture(err);
+            throw err;
+          }
+        }
         const span = self.tracer.startSpan(`job.enqueue:${name}`, {
           kind: "producer",
           attributes: { "job.name": name },
         });
-        self.errors.breadcrumb("job", `Enqueuing job "${name}"`);
+        if (span.sampled)
+          self.errors.breadcrumb("job", `Enqueuing job "${name}"`);
         try {
           const res = await origEnqueue.call(this, name, data, opts);
           span.ok();
@@ -2855,19 +2960,29 @@ export class Observer {
       const orig = auth[m];
       if (typeof orig === "function") {
         auth[m] = async function (...args: any[]) {
+          if (self.tracer.activeUnsampled) {
+            try {
+              return await orig.apply(this, args);
+            } catch (err) {
+              self.errors.capture(err);
+              throw err;
+            }
+          }
           const span = self.tracer.startSpan(`auth.${m}`, {
             kind: "internal",
             attributes: { "auth.action": m },
           });
-          self.errors.breadcrumb("auth", `Auth operation started: ${m}`);
+          if (span.sampled)
+            self.errors.breadcrumb("auth", `Auth operation started: ${m}`);
           try {
             const res = await orig.apply(this, args);
             span.ok();
-            self.errors.breadcrumb("auth", `Auth operation succeeded: ${m}`);
+            if (span.sampled)
+              self.errors.breadcrumb("auth", `Auth operation succeeded: ${m}`);
             return res;
           } catch (err) {
             span.recordError(err);
-            self.errors.breadcrumb(
+            if (span.sampled) self.errors.breadcrumb(
               "auth",
               `Auth operation failed: ${m}`,
               undefined,
@@ -2889,15 +3004,25 @@ export class Observer {
     const origSend = mail.send;
     if (typeof origSend === "function") {
       mail.send = async function (options: any) {
+        if (self.tracer.activeUnsampled) {
+          try {
+            return await origSend.call(this, options);
+          } catch (err) {
+            self.errors.capture(err);
+            throw err;
+          }
+        }
         const span = self.tracer.startSpan("mail.send", {
           kind: "client",
           attributes: { "mail.subject": options.subject },
         });
-        self.errors.breadcrumb("mail", `Sending mail: "${options.subject}"`);
+        if (span.sampled)
+          self.errors.breadcrumb("mail", `Sending mail: "${options.subject}"`);
         try {
           const res = await origSend.call(this, options);
           span.ok();
-          self.errors.breadcrumb("mail", `Mail dispatched: ${res.messageId}`);
+          if (span.sampled)
+            self.errors.breadcrumb("mail", `Mail dispatched: ${res.messageId}`);
           return res;
         } catch (err) {
           span.recordError(err);
@@ -2926,12 +3051,21 @@ export class Observer {
       const orig = storage[m];
       if (typeof orig === "function") {
         storage[m] = async function (...args: any[]) {
+          if (self.tracer.activeUnsampled) {
+            try {
+              return await orig.apply(this, args);
+            } catch (err) {
+              self.errors.capture(err);
+              throw err;
+            }
+          }
           const key = typeof args[0] === "string" ? args[0] : "";
           const span = self.tracer.startSpan(`storage.${m}`, {
             kind: "client",
             attributes: { "storage.action": m, "storage.key": key },
           });
-          self.errors.breadcrumb("storage", `Storage ${m}: "${key}"`);
+          if (span.sampled)
+            self.errors.breadcrumb("storage", `Storage ${m}: "${key}"`);
           try {
             const res = await orig.apply(this, args);
             span.ok();
@@ -2957,10 +3091,11 @@ export class Observer {
         const broadcaster = origTo.call(this, topic);
         const origSend = broadcaster.send;
         broadcaster.send = function (event: string, data: any, id?: string) {
-          self.errors.breadcrumb(
-            "realtime",
-            `Broadcast to "${topic}": ${event}`,
-          );
+          if (!self.tracer.activeUnsampled)
+            self.errors.breadcrumb(
+              "realtime",
+              `Broadcast to "${topic}": ${event}`,
+            );
           return origSend.call(this, event, data, id);
         };
         return broadcaster;
@@ -2988,9 +3123,7 @@ export class Observer {
       const span = this.tracer.startRequestSpan(req, route);
       const start = performance.now();
 
-      return this.errors.crumbsStorage.run([], async () => {
-        this.errors.breadcrumb("http", `${req.method} ${route}`);
-
+      const execute = async (): Promise<Response> => {
         try {
           const res = await this.tracer.activate(span, () => handler(req));
           /*
@@ -3040,11 +3173,33 @@ export class Observer {
               500,
           );
           span.recordError(err);
-          this.errors.capture(err, { request: req, route, handled: false });
+          // Capture inside the span's ALS context: the handler activation
+          // has already unwound here, so without this the occurrence got
+          // no traceId and, unsampled, would inherit the global crumbs.
+          this.tracer.activate(span, () =>
+            this.errors.capture(err, { request: req, route, handled: false }),
+          );
           throw err;
         } finally {
           this.tracer.endSpan(span);
         }
+      };
+
+      /*
+       * Unsampled fast path: no breadcrumb trail is opened (no crumbs ALS
+       * store, no http breadcrumb) and endSpan records nothing. The span
+       * ALS activation inside execute() stays: it is how the sampling
+       * decision reaches subsystem wrappers — without it a db/cache child
+       * would roll its own root decision and an unsampled request could
+       * still record orphan spans (at rate 0.1, most multi-call requests
+       * would). x-trace-id/server-timing are still set: clients and error
+       * occurrences correlate on the trace id whether or not it was kept.
+       */
+      if (!span.sampled) return execute();
+
+      return this.errors.crumbsStorage.run([], () => {
+        this.errors.breadcrumb("http", `${req.method} ${route}`);
+        return execute();
       });
     };
   }

@@ -483,7 +483,14 @@ export interface WorkerOptions {
  * @throws {@link QueueError} if the format or unit is invalid.
  */
 export function duration(value?: Duration, fallbackMs = 0): number {
-  if (value == null) return fallbackMs;
+  if (value == null) {
+    if (!Number.isFinite(fallbackMs) || fallbackMs < 0) {
+      throw new QueueError(
+        `Invalid duration fallback: expected a finite, non-negative number of milliseconds, got ${fallbackMs}.`,
+      );
+    }
+    return fallbackMs;
+  }
   if (typeof value === "number") {
     // A non-finite or negative number is not a duration: a NaN retry delay
     // makes run_at NaN so the job never becomes claimable, and a NaN lock
@@ -501,22 +508,25 @@ export function duration(value?: Duration, fallbackMs = 0): number {
   if (!match) throw new QueueError(`Invalid duration format: "${value}"`);
 
   const n = parseFloat(match[1]!);
-  switch (match[2]!.toLowerCase()) {
-    case "ms":
-      return n;
-    case "s":
-      return n * 1_000;
-    case "m":
-      return n * 60_000;
-    case "h":
-      return n * 3_600_000;
-    case "d":
-      return n * 86_400_000;
-    case "w":
-      return n * 604_800_000;
-    default:
-      throw new QueueError(`Invalid duration unit: "${match[2]}"`);
+  const multipliers: Record<string, number> = {
+    ms: 1,
+    s: 1_000,
+    m: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+    w: 604_800_000,
+  };
+  const multiplier = multipliers[match[2]!.toLowerCase()];
+  if (multiplier === undefined) {
+    throw new QueueError(`Invalid duration unit: "${match[2]}"`);
   }
+  const result = n * multiplier;
+  // A huge literal ("999…w") overflows to Infinity, which downstream reads
+  // as "never expires" / a runAt that never arrives. Reject it like NaN.
+  if (!Number.isFinite(result)) {
+    throw new QueueError(`Invalid duration: "${value}" overflows to a non-finite number of milliseconds.`);
+  }
+  return result;
 }
 
 /**
@@ -526,7 +536,15 @@ export function duration(value?: Duration, fallbackMs = 0): number {
  * @returns Numerical priority (100 = critical, 50 = high, 10 = normal, 0 = low).
  */
 export function parsePriority(p?: EnqueueOptions["priority"]): number {
-  if (typeof p === "number") return p;
+  if (p === undefined) return 10;
+  if (typeof p === "number") {
+    // NaN priority sorts unpredictably in SQL and Infinity pins a job at
+    // the head of the queue forever; neither is a priority.
+    if (!Number.isFinite(p)) {
+      throw new QueueError(`Invalid priority: expected a finite number or "low" | "normal" | "high" | "critical", got ${p}.`);
+    }
+    return p;
+  }
   switch (p) {
     case "critical":
       return 100;
@@ -537,7 +555,7 @@ export function parsePriority(p?: EnqueueOptions["priority"]): number {
     case "low":
       return 0;
     default:
-      return 10;
+      throw new QueueError(`Invalid priority: "${p}". Expected "low" | "normal" | "high" | "critical" or a finite number.`);
   }
 }
 
@@ -550,10 +568,17 @@ export function parsePriority(p?: EnqueueOptions["priority"]): number {
 export function normalizeRetryPolicy(
   config?: EnqueueOptions["retry"],
 ): RetryPolicy {
+  const factor = config?.factor ?? 2;
+  if (!Number.isFinite(factor) || factor <= 0) {
+    throw new QueueError(`Invalid retry factor: expected a finite number > 0, got ${factor}.`);
+  }
+  if (config?.type !== undefined && config.type !== "exponential" && config.type !== "fixed") {
+    throw new QueueError(`Invalid retry type: "${config.type}". Expected "exponential" or "fixed".`);
+  }
   return {
     type: config?.type ?? "exponential",
     delay: duration(config?.delay, 1_000), // Default: 1s base
-    factor: config?.factor ?? 2,
+    factor,
     jitter: config?.jitter ?? true,
     maxDelay: duration(config?.maxDelay, 3_600_000), // Default: 1h max
   };
@@ -580,7 +605,10 @@ export function calculateBackoff(attempt: number, policy: RetryPolicy): number {
     delay = Math.round(delay * jitterFactor);
   }
 
-  return delay;
+  // maxDelay is a cap, not a pre-jitter suggestion; and a hand-built policy
+  // with a NaN factor must not produce a NaN runAt (never claimable).
+  if (!Number.isFinite(delay)) return policy.maxDelay;
+  return Math.min(Math.max(0, delay), policy.maxDelay);
 }
 
 /**
@@ -692,9 +720,20 @@ export class CronExpression {
         isWildcard = true;
         for (let i = min; i <= max; i++) values.add(i);
       } else if (item.includes("/")) {
-        const [subExpr, stepStr] = item.split("/");
-        const step = parseInt(stepStr!, 10);
-        if (isNaN(step) || step <= 0)
+        const parts = item.split("/");
+        if (parts.length !== 2) {
+          throw new QueueError(`Invalid step in cron field ${name}: "${item}"`);
+        }
+        const [subExpr, stepStr] = parts;
+        // Strict integers: parseInt("2abc") === 2 and parseInt("5.9") === 5
+        // silently scheduled a different time than the one written.
+        let step: number;
+        try {
+          step = this.parseCronInt(stepStr!, name, item);
+        } catch {
+          throw new QueueError(`Invalid step in cron field ${name}: "${item}"`);
+        }
+        if (step <= 0)
           throw new QueueError(`Invalid step in cron field ${name}: "${item}"`);
 
         let start = min;
@@ -703,7 +742,12 @@ export class CronExpression {
           if (subExpr!.includes("-")) {
             [start, end] = this.parseRange(subExpr!, min, max, name);
           } else {
-            start = parseInt(subExpr!, 10);
+            start = this.parseCronInt(subExpr!, name, item);
+            if (start < min || start > max) {
+              throw new QueueError(
+                `Value "${subExpr}" out of bounds (${min}-${max}) in cron field ${name}`,
+              );
+            }
           }
         }
         for (let i = start; i <= end; i += step) values.add(i);
@@ -711,8 +755,8 @@ export class CronExpression {
         const [start, end] = this.parseRange(item, min, max, name);
         for (let i = start; i <= end; i++) values.add(i);
       } else {
-        const num = parseInt(item, 10);
-        if (isNaN(num) || num < min || num > max) {
+        const num = this.parseCronInt(item, name, item);
+        if (num < min || num > max) {
           throw new QueueError(
             `Value "${item}" out of bounds (${min}-${max}) in cron field ${name}`,
           );
@@ -721,7 +765,21 @@ export class CronExpression {
       }
     }
 
+    if (values.size === 0) {
+      throw new QueueError(`Cron field ${name} "${field}" matches no values.`);
+    }
+
     return { values, isWildcard };
+  }
+
+  /** A cron integer is digits only — no fractions, signs, or trailing junk. */
+  private parseCronInt(text: string, name: string, item: string): number {
+    if (!/^\d+$/.test(text)) {
+      throw new QueueError(
+        `Invalid value "${item}" in cron field ${name}: expected a whole number.`,
+      );
+    }
+    return Number(text);
   }
 
   private parseRange(
@@ -730,11 +788,16 @@ export class CronExpression {
     max: number,
     name: string,
   ): [number, number] {
-    const [startStr, endStr] = rangeStr.split("-");
-    const start = parseInt(startStr!, 10);
-    const end = parseInt(endStr!, 10);
+    const parts = rangeStr.split("-");
+    if (parts.length !== 2) {
+      throw new QueueError(
+        `Invalid range "${rangeStr}" in cron field ${name}. Must be within ${min}-${max} and start <= end.`,
+      );
+    }
+    const start = this.parseCronInt(parts[0]!, name, rangeStr);
+    const end = this.parseCronInt(parts[1]!, name, rangeStr);
 
-    if (isNaN(start) || isNaN(end) || start > end || start < min || end > max) {
+    if (start > end || start < min || end > max) {
       throw new QueueError(
         `Invalid range "${rangeStr}" in cron field ${name}. Must be within ${min}-${max} and start <= end.`,
       );
@@ -2325,7 +2388,23 @@ export class WorkerPool {
     private readonly store: JobStore,
     private readonly handlers: Map<string, JobHandler>,
     private readonly options: WorkerOptions,
-  ) {}
+  ) {
+    // `activeWorkers < NaN` is always false, so a NaN concurrency (e.g. from
+    // Number(process.env.X) with X unset) started a worker that never ran a
+    // job and never said why. Same for 0 / negative / fractional caps.
+    const concurrency = options.concurrency ?? 5;
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new QueueError(
+        `Invalid worker concurrency: expected a positive integer, got ${options.concurrency}.`,
+      );
+    }
+    // Validate the durations now too, so a bad poll/lock interval fails at
+    // worker() instead of inside the first tick.
+    duration(options.pollInterval, 1_000);
+    duration(options.lockDuration, 60_000);
+    duration(options.staleRecoveryInterval, 30_000);
+    duration(options.shutdownTimeout, 10_000);
+  }
 
   /**
    * Starts the worker polling loop and stale recovery timer.
@@ -2522,6 +2601,9 @@ export class WorkerPool {
      */
     let result: unknown;
     let handlerError: any;
+    // Explicit flag, not `handlerError === undefined`: a handler that throws
+    // `undefined` (or rejects with it) used to be recorded as a success.
+    let handlerFailed = false;
     try {
       result = await runWithTimeout(
         handler(context),
@@ -2529,13 +2611,14 @@ export class WorkerPool {
         timeoutMs,
       );
     } catch (err) {
+      handlerFailed = true;
       handlerError = err;
     }
 
     clearInterval(heartbeatTimer);
     if (timeoutTimer) clearTimeout(timeoutTimer);
 
-    if (handlerError === undefined) {
+    if (!handlerFailed) {
       // Flush a throttled progress update before the terminal write.
       if (pendingProgress) {
         try {
@@ -2753,11 +2836,29 @@ export class JobQueueManager {
     const queue = options.queue ?? "default";
     const id = crypto.randomUUID();
 
+    // Validate before anything is stored: an invalid Date / NaN runAt made
+    // the job permanently unclaimable, NaN/0 attempts broke the retry/DLQ
+    // accounting, and a NaN priority corrupted queue ordering — all silently.
+    if (
+      options.attempts !== undefined &&
+      (!Number.isInteger(options.attempts) || options.attempts < 1)
+    ) {
+      throw new QueueError(
+        `Invalid attempts: expected a positive integer, got ${options.attempts}.`,
+      );
+    }
+    const priority = parsePriority(options.priority);
+
     let runAt = Date.now();
-    if (options.runAt) {
+    if (options.runAt !== undefined) {
       runAt =
         options.runAt instanceof Date ? options.runAt.getTime() : options.runAt;
-    } else if (options.delay) {
+      if (typeof runAt !== "number" || !Number.isFinite(runAt)) {
+        throw new QueueError(
+          `Invalid runAt: expected a valid Date or finite epoch-millisecond number, got ${options.runAt}.`,
+        );
+      }
+    } else if (options.delay !== undefined) {
       runAt += duration(options.delay);
     }
 
@@ -2766,7 +2867,7 @@ export class JobQueueManager {
       queue,
       name,
       data,
-      priority: parsePriority(options.priority),
+      priority,
       runAt,
       maxAttempts: options.attempts ?? 3,
       timeout: options.timeout ? duration(options.timeout) : undefined,
@@ -2916,6 +3017,9 @@ export class CronScheduler {
     handler: () => Promise<void> | void,
     options: { timezone?: string; concurrency?: "skip" | "allow" } = {},
   ): this {
+    // Validate first: a bogus replacement expression used to stop the old
+    // task, throw while arming, and leave a zombie entry that never fired.
+    new CronExpression(cronExpression, options.timezone).getNextDate();
     // Re-scheduling a name stops the old task first: overwriting the map
     // entry alone left the old timer armed, so the old handler kept firing
     // on its old schedule and stop(name) could no longer reach it.
@@ -2947,6 +3051,15 @@ export class CronScheduler {
     handler: () => Promise<void> | void,
     name = `interval-${crypto.randomUUID().slice(0, 8)}`,
   ): this {
+    // A 0 interval re-arms with setTimeout(0) forever — a busy loop that
+    // starves the event loop. Reject it (and validate before replacing an
+    // existing task of the same name).
+    const intervalMs = duration(interval);
+    if (!(intervalMs > 0)) {
+      throw new QueueError(
+        `Invalid interval: expected a duration greater than 0, got ${interval}.`,
+      );
+    }
     // Re-scheduling a name stops the old task first: overwriting the map
     // entry alone left the old timer armed, so the old handler kept firing
     // on its old schedule and stop(name) could no longer reach it.
@@ -2964,6 +3077,55 @@ export class CronScheduler {
     return this;
   }
 
+  /*
+   * setTimeout overflows past 2^31-1 ms (~24.8 days): the delay wraps to ~1ms,
+   * so a monthly cron / "40d" interval fired immediately and then busy-looped.
+   * Arm in chunks of at most MAX_TIMER_MS, re-checking the generation at each
+   * hop so stop() during a long wait still cancels the task.
+   */
+  private static readonly MAX_TIMER_MS = 2_147_483_647;
+
+  private armChunked(
+    task: ScheduledTask,
+    delayMs: number,
+    generation: number,
+    fire: () => Promise<void>,
+  ): void {
+    if (delayMs > CronScheduler.MAX_TIMER_MS) {
+      task.timer = setTimeout(() => {
+        if (task.generation !== generation) return;
+        this.armChunked(task, delayMs - CronScheduler.MAX_TIMER_MS, generation, fire);
+      }, CronScheduler.MAX_TIMER_MS);
+    } else {
+      task.timer = setTimeout(() => void fire(), Math.max(0, delayMs));
+    }
+    // Never keeps a process alive on its own; a schedule is not a reason to
+    // block an exit.
+    task.timer.unref?.();
+  }
+
+  private async runTask(task: ScheduledTask, generation: number, rearm: () => void) {
+    if (task.isRunning && task.concurrency === "skip") {
+      console.warn(
+        `[Cron:${task.name}] Task skipped: previous execution is still running.`,
+      );
+    } else {
+      task.isRunning = true;
+      try {
+        await task.handler();
+      } catch (err) {
+        console.error(`[Cron:${task.name}] Task failed:`, err);
+      } finally {
+        task.isRunning = false;
+      }
+    }
+
+    // stop() ran while the handler was awaiting: do not resurrect the task.
+    if (task.generation !== generation) return;
+
+    rearm();
+  }
+
   private armCron(task: ScheduledTask) {
     const parser = new CronExpression(task.schedule as string, task.timezone);
     const nextDate = parser.getNextDate();
@@ -2972,59 +3134,23 @@ export class CronScheduler {
     // Captured at arm time; compared before re-arming.
     const generation = task.generation;
 
-    task.timer = setTimeout(async () => {
-      if (task.isRunning && task.concurrency === "skip") {
-        console.warn(
-          `[Cron:${task.name}] Task skipped: previous execution is still running.`,
-        );
-      } else {
-        task.isRunning = true;
-        try {
-          await task.handler();
-        } catch (err) {
-          console.error(`[Cron:${task.name}] Task failed:`, err);
-        } finally {
-          task.isRunning = false;
-        }
-      }
-
-      // stop() ran while the handler was awaiting: do not resurrect the task.
-      if (task.generation !== generation) return;
-
-      this.armCron(task);
-    }, delay);
-
-    // Never keeps a process alive on its own; a schedule is not a reason to
-    // block an exit.
-    task.timer.unref?.();
+    this.armChunked(task, delay, generation, () =>
+      this.runTask(task, generation, () => this.armCron(task)),
+    );
   }
 
   private armInterval(task: ScheduledTask) {
     const ms = duration(task.schedule as Duration);
+    if (!(ms > 0)) {
+      throw new QueueError(
+        `Invalid interval: expected a duration greater than 0, got ${task.schedule}.`,
+      );
+    }
     const generation = task.generation;
 
-    task.timer = setTimeout(async () => {
-      if (task.isRunning && task.concurrency === "skip") {
-        console.warn(
-          `[Cron:${task.name}] Task skipped: previous execution is still running.`,
-        );
-      } else {
-        task.isRunning = true;
-        try {
-          await task.handler();
-        } catch (err) {
-          console.error(`[Cron:${task.name}] Error:`, err);
-        } finally {
-          task.isRunning = false;
-        }
-      }
-
-      if (task.generation !== generation) return;
-
-      this.armInterval(task);
-    }, ms);
-
-    task.timer.unref?.();
+    this.armChunked(task, ms, generation, () =>
+      this.runTask(task, generation, () => this.armInterval(task)),
+    );
   }
 
   /**

@@ -81,16 +81,16 @@ methods need column definitions.
 | Capability | SQLite | PGlite | Turso (libSQL) | DuckDB | SurrealDB |
 |---|---|---|---|---|---|
 | Mode | sync | async | async | async | async |
-| Joins | no — relations are batched separate queries | no | no | no | no |
+| Joins | no — relations are batched separate queries | no | yes | yes | no |
 | Foreign keys | yes | yes | yes | emulated in `delete()` — DuckDB rejects `ON DELETE CASCADE` / `SET NULL` at parse, so the dialect emits bare `REFERENCES` and the adapter cascades from an FK registry built at `syncSchema` and persisted in the `_yatta_fk_registry` table (read verbatim on a reopen without `syncSchema`; rebuilt from the catalog only when that table is absent). `Table.delete` routes through the session for this driver, in autocommit — a cascade cannot run inside a transaction on DuckDB 2.0.1 (see the DuckDB limits below) | no — not enforced |
 | ACID transactions | yes | yes | yes | yes, but a failed statement aborts the whole transaction (Postgres-style) | yes, but nested `transaction()` throws (no savepoints) |
 | Savepoints | yes | yes (nested tx uses `SAVEPOINT`) | yes | **no** — `SAVEPOINT` is a parser error in DuckDB 2.0.1; a nested call joins the outer transaction and an inner failure rolls back everything | no |
 | RETURNING clause | yes | yes | yes | yes | yes (CREATE/UPDATE/UPSERT return records; DELETE returns nothing, so the adapter counts first) |
 | Full-text search | FTS5 | pg_fts (tsvector + GIN on a `__yatta_tsv` generated column) with ILIKE fallback | FTS5 incl. `bm25()` + `fts5vocab` | LIKE fallback ranked by (column, token) matches — the FTS extension cannot be installed offline | BM25 index per searchable column, rank = `-search::score` |
-| Vectors | sqlite-vec | pgvector | — | — | — |
+| Vectors | sqlite-vec | — | — | — | — |
 | Backup / restore | file copy (`VACUUM INTO`) | PGlite tar (`dumpDataDir("gzip")` / `loadDataDir`) | `VACUUM INTO` | `CHECKPOINT` + file copy; an in-memory database cannot be backed up or restored into | `EXPORT` / `IMPORT` snapshot |
-| Multi-process safe | yes (WAL + `busy_timeout`) | yes (single connection + FIFO gate) | yes (embedded, `concurrency: 1` + FIFO gate) | yes (single connection + FIFO mutex) | yes (embedded) |
-| Max bind params | 999 | 65535 | 999 | — | — |
+| Multi-process safe | yes (WAL + `busy_timeout`) | no (single connection + FIFO gate) | no (embedded, `concurrency: 1` + FIFO gate) | no (single connection + FIFO mutex) | no (embedded) |
+| Max bind params | 999 | 65535 | 999 | 999 | 999 |
 
 Backup files are **not interchangeable** between drivers: a SQLite backup
 restores only into SQLite, a PGlite backup only into PGlite, and so on.

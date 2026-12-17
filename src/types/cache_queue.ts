@@ -136,7 +136,14 @@ export type Duration =
  * ```
  */
 export function duration(value?: Duration, fallbackMs = 0): number {
-  if (value == null) return fallbackMs;
+  if (value == null) {
+    if (!Number.isFinite(fallbackMs) || fallbackMs < 0) {
+      throw new QueueError(
+        `Invalid duration fallback: expected a finite, non-negative number of milliseconds, got ${fallbackMs}.`,
+      );
+    }
+    return fallbackMs;
+  }
   if (typeof value === "number") {
     /*
      * A duration that is not a duration, rejected the same way a malformed string is.
@@ -165,22 +172,40 @@ export function duration(value?: Duration, fallbackMs = 0): number {
   if (!match) throw new QueueError(`Invalid duration format: "${value}"`);
 
   const n = parseFloat(match[1]!);
-  switch (match[2]!.toLowerCase()) {
-    case "ms":
-      return n;
-    case "s":
-      return n * 1_000;
-    case "m":
-      return n * 60_000;
-    case "h":
-      return n * 3_600_000;
-    case "d":
-      return n * 86_400_000;
-    case "w":
-      return n * 604_800_000;
-    default:
-      throw new QueueError(`Invalid duration unit: "${match[2]}"`);
+  const multipliers: Record<string, number> = {
+    ms: 1,
+    s: 1_000,
+    m: 60_000,
+    h: 3_600_000,
+    d: 86_400_000,
+    w: 604_800_000,
+  };
+  const multiplier = multipliers[match[2]!.toLowerCase()];
+  if (multiplier === undefined) {
+    throw new QueueError(`Invalid duration unit: "${match[2]}"`);
   }
+  const result = n * multiplier;
+  // "999…w" overflows to Infinity, and `ttlMs > 0 ? now + ttlMs : null`
+  // turns that into an entry that effectively never expires.
+  if (!Number.isFinite(result)) {
+    throw new QueueError(`Invalid duration: "${value}" overflows to a non-finite number of milliseconds.`);
+  }
+  return result;
+}
+
+/**
+ * Tags must be an array of strings. A bare string used to be iterated
+ * character by character (`new Set("users")` → u/s/e/r), so invalidation
+ * by "users" missed and invalidation by "u" hit.
+ */
+export function validateTags(tags?: string[]): string[] | undefined {
+  if (tags === undefined) return undefined;
+  if (!Array.isArray(tags) || tags.some((t) => typeof t !== "string")) {
+    throw new QueueError(
+      `Invalid tags: expected an array of strings, got ${Array.isArray(tags) ? "an array with non-string entries" : typeof tags}.`,
+    );
+  }
+  return tags;
 }
 
 /** Named discrete priority levels for background jobs. */
@@ -202,13 +227,16 @@ export const PRIORITY_LEVELS = [3, 2, 1, 0] as const;
  * @returns Normalized priority integer: 3, 2, 1, or 0.
  */
 export function parsePriority(p?: Priority | number): number {
+  if (p === undefined) return 1;
   if (typeof p === "number") {
-    if (p >= 3) return 3;
-    if (p === 2) return 2;
-    if (p === 1) return 1;
-    return 0;
+    if (!Number.isFinite(p)) {
+      throw new QueueError(`Invalid priority: expected a finite number or "low" | "normal" | "high" | "critical", got ${p}.`);
+    }
+    // Fractional tiers floor into their bucket (2.5 → 2) instead of
+    // falling through to 0; out-of-range values clamp as before.
+    return Math.min(3, Math.max(0, Math.floor(p)));
   }
-  switch (p) {
+  switch (typeof p === "string" ? p.toLowerCase() : p) {
     case "critical":
       return 3;
     case "high":
@@ -218,7 +246,7 @@ export function parsePriority(p?: Priority | number): number {
     case "low":
       return 0;
     default:
-      return 1;
+      throw new QueueError(`Invalid priority: "${p}". Expected "low" | "normal" | "high" | "critical" or a finite number.`);
   }
 }
 
@@ -621,6 +649,8 @@ export interface L2CacheRecord<T = unknown> {
   value: T;
   /** Absolute expiration epoch in milliseconds, or `null` if indefinite. */
   expiresAt: number | null;
+  /** Tags the entry was stored with, so L1 backfill keeps them indexed. */
+  tags?: string[];
 }
 
 /**
@@ -717,7 +747,41 @@ export class MemoryCacheEngine {
   private map = new Map<string, ListNode<CacheEntry>>();
   private list = new DoublyLinkedList<CacheEntry>();
   private tagIndex = new Map<string, Set<string>>();
-  private inFlight = new Map<string, Promise<any>>();
+  private inFlight = new Map<string, { promise: Promise<any>; tags: Set<string> }>();
+  /*
+   * Resurrection guard. A remember()/SWR refresh/backfill that started
+   * before a delete()/clear()/invalidateTags()/explicit set() for the same
+   * key must not write its (now stale) result back afterwards — the
+   * invalidation would be silently undone. Each async writer snapshots the
+   * key's generation (plus a global one for clear()) and only stores if it
+   * is unchanged when the factory/L2 read settles. The computed value is
+   * still returned to the caller; it just is not cached.
+   */
+  private generations = new Map<string, number>();
+  private globalGeneration = 0;
+
+  private generationOf(key: string): [number, number] {
+    return [this.globalGeneration, this.generations.get(key) ?? 0];
+  }
+
+  private isCurrentGeneration(key: string, snapshot: [number, number]): boolean {
+    const [global, perKey] = this.generationOf(key);
+    return global === snapshot[0] && perKey === snapshot[1];
+  }
+
+  private bumpGeneration(key: string): void {
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+    // Bound the map: generations for keys with nothing in flight and no
+    // stored entry can be forgotten (a future writer snapshots fresh).
+    if (this.generations.size > 10_000) {
+      for (const k of this.generations.keys()) {
+        if (this.generations.size <= 10_000) break;
+        if (!this.inFlight.has(k) && !this.map.has(k)) {
+          this.generations.delete(k);
+        }
+      }
+    }
+  }
   private hits = 0;
   private misses = 0;
   private writes = 0;
@@ -742,7 +806,16 @@ export class MemoryCacheEngine {
    * @param options Cache configuration options.
    */
   constructor(options: CacheOptions = {}) {
-    this.maxItems = options.maxItems ?? 10_000;
+    // NaN maxItems made every eviction comparison false (unbounded L1);
+    // 2.5 silently behaved like 3. A capacity is a non-negative integer
+    // (0 = hold nothing, as before).
+    const maxItems = options.maxItems ?? 10_000;
+    if (!Number.isInteger(maxItems) || maxItems < 0) {
+      throw new CacheError(
+        `Invalid maxItems: expected a non-negative integer, got ${options.maxItems}.`,
+      );
+    }
+    this.maxItems = maxItems;
     this.defaultTtlMs = duration(options.defaultTtl, 0);
     this.l2 = options.l2Storage;
     this.serializer = options.serializer ?? JSONSerializer;
@@ -771,9 +844,13 @@ export class MemoryCacheEngine {
       const entry = node.value;
       const now = Date.now();
 
-      // Check Expiration
+      // Check Expiration. Inside the SWR grace window the entry is kept:
+      // deleting it here destroyed the stale value remember() would have
+      // served while refreshing. get() still reports a miss.
       if (entry.expiresAt !== null && now > entry.expiresAt) {
-        this.deleteInternal(key);
+        if (entry.swrUntil === null || now > entry.swrUntil) {
+          this.deleteInternal(key);
+        }
         this.misses++;
         return null;
       }
@@ -804,16 +881,39 @@ export class MemoryCacheEngine {
    */
   private async backfillFromL2<T = unknown>(key: string): Promise<T | null> {
     if (!this.l2) return null;
+    const snapshot = this.generationOf(key);
     const l2Record = await this.l2.get<T>(key);
     if (l2Record === null) return null;
+    // A custom L2 may hand back an already-expired record (the SQLite store
+    // filters its own). remainingTtl 0 used to mean "no expiry" in set(),
+    // so the ghost entry lived forever in L1.
+    if (l2Record.expiresAt !== null && l2Record.expiresAt <= Date.now()) {
+      return null;
+    }
+    if (
+      l2Record.expiresAt !== null &&
+      !Number.isFinite(l2Record.expiresAt)
+    ) {
+      return null;
+    }
+    // Deleted/invalidated/cleared while the L2 read was in flight: do not
+    // resurrect it into L1.
+    if (!this.isCurrentGeneration(key, snapshot)) return null;
     const remainingTtl =
       l2Record.expiresAt !== null
-        ? Math.max(0, l2Record.expiresAt - Date.now())
+        ? Math.max(1, l2Record.expiresAt - Date.now())
         : undefined;
-    await this.set(key, l2Record.value, {
-      ttl: remainingTtl,
+    // Preserve the stored tags (backfill used to drop them, so
+    // invalidateTags could not evict the backfilled copy) and do not write
+    // back to L2 — the record is already there, and the rewrite reset its
+    // TTL/tags from this engine's possibly-stale view.
+    await this.setInternal(key, l2Record.value, {
+      // 0 = indefinite, matching a null L2 expiry (undefined would
+      // silently substitute this engine's default TTL).
+      ttl: remainingTtl ?? 0,
+      tags: validateTags(l2Record.tags),
       consistency: "async",
-    });
+    }, false);
     return l2Record.value;
   }
 
@@ -840,6 +940,19 @@ export class MemoryCacheEngine {
     value: T,
     options?: SetOptions,
   ): Promise<void> {
+    validateTags(options?.tags);
+    // An explicit set supersedes any remember/SWR/backfill still in flight
+    // for this key: their older result must not overwrite this value.
+    this.bumpGeneration(key);
+    return this.setInternal(key, value, options, true);
+  }
+
+  private async setInternal<T = unknown>(
+    key: string,
+    value: T,
+    options: SetOptions | undefined,
+    writeL2: boolean,
+  ): Promise<void> {
     const now = Date.now();
     const ttlMs =
       options?.ttl !== undefined ? duration(options.ttl) : this.defaultTtlMs;
@@ -848,7 +961,7 @@ export class MemoryCacheEngine {
     const swrMs = options?.swr !== undefined ? duration(options.swr) : 0;
     const swrUntil = expiresAt !== null && swrMs > 0 ? expiresAt + swrMs : null;
 
-    const tags = new Set(options?.tags ?? []);
+    const tags = new Set(validateTags(options?.tags) ?? []);
 
     // A fresh set re-admits the key: an eviction tombstone must not outlive it.
     this.evictedKeys.delete(key);
@@ -886,7 +999,7 @@ export class MemoryCacheEngine {
 
     this.writes++;
 
-    if (this.l2) {
+    if (this.l2 && writeL2) {
       const consistency = options?.consistency ?? "async";
       if (consistency === "sync") {
         await this.l2.set(key, value, ttlMs, options?.tags);
@@ -927,6 +1040,12 @@ export class MemoryCacheEngine {
     factory: () => Promise<T> | T,
     options?: Omit<RememberOptions, "ttl">,
   ): Promise<T> {
+    // Validate before serving a hit or running the factory: an invalid ttl
+    // used to run the factory and only then throw inside set().
+    duration(ttl);
+    if (options?.swr !== undefined) duration(options.swr);
+    validateTags(options?.tags);
+
     if (!options?.force) {
       const existing = this.map.get(key);
       const now = Date.now();
@@ -941,9 +1060,11 @@ export class MemoryCacheEngine {
           return entry.value as T;
         }
 
-        // SWR Hit: Return stale value immediately, refresh in background
+        // SWR Hit: Return stale value immediately, refresh in background.
+        // The refresh inherits swr/tags/consistency — dropping swr here
+        // meant the refreshed entry had no grace window next time.
         if (entry.swrUntil !== null && now <= entry.swrUntil) {
-          this.triggerBackgroundRefresh(key, ttl, factory, options?.tags);
+          this.triggerBackgroundRefresh(key, ttl, factory, options);
           this.hits++;
           return entry.value as T;
         }
@@ -962,26 +1083,38 @@ export class MemoryCacheEngine {
     }
 
     // Singleflight coalescing: exactly one execution runs
-    if (this.inFlight.has(key)) {
-      return this.inFlight.get(key)! as Promise<T>;
+    const existingFlight = this.inFlight.get(key);
+    if (existingFlight) {
+      return existingFlight.promise as Promise<T>;
     }
 
-    const task = (async () => {
+    const snapshot = this.generationOf(key);
+    let task!: Promise<T>;
+    task = (async () => {
       try {
         const fresh = await factory();
-        await this.set(key, fresh, {
-          ttl,
-          swr: options?.swr,
-          tags: options?.tags,
-          consistency: options?.consistency,
-        });
+        // Deleted/cleared/invalidated/superseded while computing: return
+        // the value to the caller but do not resurrect the entry.
+        if (this.isCurrentGeneration(key, snapshot)) {
+          await this.setInternal(key, fresh, {
+            ttl,
+            swr: options?.swr,
+            tags: options?.tags,
+            consistency: options?.consistency,
+          }, true);
+        }
         return fresh;
       } finally {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(key)?.promise === task) {
+          this.inFlight.delete(key);
+        }
       }
     })();
 
-    this.inFlight.set(key, task);
+    this.inFlight.set(key, {
+      promise: task,
+      tags: new Set(options?.tags ?? []),
+    });
     return task;
   }
 
@@ -989,25 +1122,39 @@ export class MemoryCacheEngine {
     key: string,
     ttl: Duration,
     factory: () => any,
-    tags?: string[],
+    options?: Omit<RememberOptions, "ttl">,
   ): void {
     if (this.inFlight.has(key)) return;
 
-    const task = (async () => {
+    const snapshot = this.generationOf(key);
+    let task!: Promise<unknown>;
+    task = (async () => {
       try {
         const fresh = await factory();
-        await this.set(key, fresh, { ttl, tags });
+        if (this.isCurrentGeneration(key, snapshot)) {
+          await this.setInternal(key, fresh, {
+            ttl,
+            swr: options?.swr,
+            tags: options?.tags,
+            consistency: options?.consistency,
+          }, true);
+        }
       } catch (err) {
         console.error(
           `[Cache] Background SWR refresh failed for "${key}":`,
           err,
         );
       } finally {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(key)?.promise === task) {
+          this.inFlight.delete(key);
+        }
       }
     })();
 
-    this.inFlight.set(key, task);
+    this.inFlight.set(key, {
+      promise: task,
+      tags: new Set(options?.tags ?? []),
+    });
   }
 
   /**
@@ -1017,6 +1164,9 @@ export class MemoryCacheEngine {
    * @returns `true` if key was present in L1 memory.
    */
   async delete(key: string): Promise<boolean> {
+    // Bump even when nothing is stored: an in-flight remember for this key
+    // must not resurrect it after the delete.
+    this.bumpGeneration(key);
     const existed = this.deleteInternal(key);
     this.evictedKeys.delete(key);
     if (this.l2) await this.l2.delete(key);
@@ -1052,16 +1202,27 @@ export class MemoryCacheEngine {
    * ```
    */
   async invalidateTags(tags: string | string[]): Promise<number> {
-    const targetTags = Array.isArray(tags) ? tags : [tags];
+    const targetTags = validateTags(Array.isArray(tags) ? tags : [tags])!;
     let evictedCount = 0;
 
     for (const tag of targetTags) {
       const keys = this.tagIndex.get(tag);
       if (keys) {
         for (const key of Array.from(keys)) {
+          // Bump so an in-flight SWR refresh/remember for this key cannot
+          // resurrect the invalidated entry when it settles.
+          this.bumpGeneration(key);
           if (this.deleteInternal(key)) evictedCount++;
         }
         this.tagIndex.delete(tag);
+      }
+    }
+
+    // Also catch in-flight writers whose entry is not stored yet but whose
+    // declared tags match the invalidation.
+    for (const [key, flight] of this.inFlight) {
+      if (targetTags.some((tag) => flight.tags.has(tag))) {
+        this.bumpGeneration(key);
       }
     }
 
@@ -1111,6 +1272,9 @@ export class MemoryCacheEngine {
    * Clears all keys, tags, and inflight tasks from L1 memory and wipes L2 persistent storage.
    */
   async clear(): Promise<void> {
+    // In-flight writers snapshot the global generation; bumping it stops
+    // every one of them from resurrecting entries after the clear.
+    this.globalGeneration++;
     this.map.clear();
     this.list.clear();
     this.tagIndex.clear();
@@ -1282,9 +1446,14 @@ export class SQLiteL2CacheStore implements L2CacheStore {
       return null;
     }
 
+    const tagRows = this.db
+      .query(`SELECT tag FROM "_yatta_cache_tags" WHERE cache_key = ?`)
+      .all(key) as Array<{ tag: string }>;
+    const tags = tagRows.map((r) => r.tag);
     return {
       value: this.serializer.decode<T>(row.value),
       expiresAt: row.expires_at,
+      ...(tags.length > 0 ? { tags } : {}),
     };
   }
 
@@ -1317,6 +1486,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
         `ttlMs must be a finite, non-negative number of milliseconds, got ${ttlMs}.`,
       );
     }
+    validateTags(tags);
 
     const expiresAt = ttlMs !== undefined && ttlMs > 0 ? Date.now() + ttlMs : null;
     const rawVal = this.serializer.encode(value);
@@ -1366,6 +1536,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
    * @returns Total number of cache keys deleted.
    */
   async invalidateTags(tags: string[]): Promise<number> {
+    validateTags(tags);
     if (tags.length === 0) return 0;
     const placeholders = tags.map(() => "?").join(",");
 

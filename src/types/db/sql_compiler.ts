@@ -52,7 +52,7 @@ export interface SelectOptions {
   take?: number;
   /** Already validated by Table.rowCount. */
   skip?: number;
-  /** undefined = `*`. A literal "*" inside the list is quoted, as before. */
+  /** undefined = the schema columns, explicitly (never `*` — see returningColumns). A literal "*" inside the list expands to `*`. */
   select?: string[];
 }
 
@@ -157,6 +157,25 @@ export class SqlCompiler {
     const params: unknown[] = [];
     let nextParam = startAt;
     const ph = () => this.dialect.placeholder(nextParam++);
+    // A null member is pinned semantics, handled by the split below
+    // (it matches the null rows — SurrealDB pins the same split, so the
+    // drivers agree). Undefined and NaN/Infinity are not: undefined
+    // never matches anything, and NaN/Infinity bind as NULL in SQLite.
+    // Reject those.
+    const assertInList = (list: unknown[], opName: string) => {
+      for (const v of list) {
+        if (v === undefined) {
+          throw new YattaError(
+            `"${opName}" filter list cannot contain undefined — it never matches. Use { isNull: true } for NULL rows.`,
+          );
+        }
+        if (typeof v === "number" && !Number.isFinite(v)) {
+          throw new YattaError(
+            `"${opName}" filter list must contain only finite numbers, got ${v}.`,
+          );
+        }
+      }
+    };
 
     for (const [key, val] of Object.entries(where)) {
       /*
@@ -203,7 +222,17 @@ export class SqlCompiler {
         continue;
       }
 
-      if (val === null) {
+      if (val === undefined) {
+        // `{ role: undefined }` used to compile to `"role" = NULL`, which
+        // matches nothing — a silently empty result instead of an error.
+        throw new YattaError(
+          `Filter value for "${tableName}.${key}" is undefined. Use null to match NULL, or omit the key.`,
+        );
+      } else if (typeof val === "number" && !Number.isFinite(val)) {
+        throw new YattaError(
+          `Filter value for "${tableName}.${key}" must be a finite number, got ${val}.`,
+        );
+      } else if (val === null) {
         clauses.push(`${safeKey} IS NULL`);
       } else if (
         typeof val === "object" &&
@@ -232,6 +261,55 @@ export class SqlCompiler {
             );
           }
         }
+
+        /*
+         * An operator object that contributes no clause must throw, not
+         * vanish: `{ role: {} }`, `{ role: { eq: undefined } }` and
+         * `{ name: { isNull: "yes" } }` (e.g. straight from a query string)
+         * all used to drop the filter entirely, widening the query to
+         * every row — including for update()/delete().
+         */
+        const opKeys = Object.keys(op);
+        if (opKeys.length === 0) {
+          throw new YattaError(
+            `Empty filter operator object on "${tableName}.${key}". ` +
+              `Give an operator (e.g. { eq: value }, { isNull: true }) or omit the key.`,
+          );
+        }
+        for (const opKey of opKeys) {
+          const opVal = (op as Record<string, unknown>)[opKey];
+          if (opVal === undefined) {
+            throw new YattaError(
+              `Filter operator "${opKey}" on "${tableName}.${key}" is undefined. ` +
+                `Use null where supported, or omit the operator.`,
+            );
+          }
+          if (typeof opVal === "number" && !Number.isFinite(opVal)) {
+            throw new YattaError(
+              `Filter operator "${opKey}" on "${tableName}.${key}" must be a finite number, got ${opVal}.`,
+            );
+          }
+        }
+        if (op.isNull !== undefined && typeof op.isNull !== "boolean") {
+          throw new YattaError(
+            `"isNull" filter on "${tableName}.${key}" must be a boolean, got ${typeof op.isNull}.`,
+          );
+        }
+        for (const rangeOp of ["gt", "gte", "lt", "lte"] as const) {
+          if (op[rangeOp] === null) {
+            throw new YattaError(
+              `"${rangeOp}" filter on "${tableName}.${key}" cannot be null (it would match nothing). Use { isNull: true } to match NULL.`,
+            );
+          }
+        }
+        for (const likeOp of ["like", "contains", "startsWith", "endsWith"] as const) {
+          if (op[likeOp] !== undefined && typeof op[likeOp] !== "string") {
+            throw new YattaError(
+              `"${likeOp}" filter on "${tableName}.${key}" must be a string, got ${op[likeOp] === null ? "null" : typeof op[likeOp]}.`,
+            );
+          }
+        }
+        const clausesBefore = clauses.length;
 
         if (op.eq !== undefined) {
           if (op.eq === null) clauses.push(`${safeKey} IS NULL`);
@@ -273,6 +351,7 @@ export class SqlCompiler {
 
         if (op.in !== undefined) {
           if (!Array.isArray(op.in)) throw new YattaError(`"in" filter on "${key}" must be an array`);
+          assertInList(op.in, "in");
           if (op.in.length === 0) {
             clauses.push("0 = 1");
           } else {
@@ -302,6 +381,7 @@ export class SqlCompiler {
         }
         if (op.notIn !== undefined) {
           if (!Array.isArray(op.notIn)) throw new YattaError(`"notIn" filter on "${key}" must be an array`);
+          assertInList(op.notIn, "notIn");
           if (op.notIn.length === 0) {
             clauses.push("1 = 1");
           } else {
@@ -327,6 +407,13 @@ export class SqlCompiler {
               params.push(...op.notIn.map((v) => this.serializeValue(tableName, key, columns.get(key), v)));
             }
           }
+        }
+
+        if (clauses.length === clausesBefore) {
+          throw new YattaError(
+            `Filter on "${tableName}.${key}" produced no condition. ` +
+              `Check the operator values, or omit the key.`,
+          );
         }
       } else {
         clauses.push(`${safeKey} = ${ph()}`);
@@ -379,9 +466,29 @@ export class SqlCompiler {
     // syntax error there). See SqlDialect.compileLimitOffset.
     const limitOffsetSql = this.dialect.compileLimitOffset(options.take, options.skip);
 
-    const selectedCols = options.select === undefined
-      ? this.returningColumns(columns)
-      : options.select.map((c) => this.dialect.quoteIdent(c)).join(", ");
+    let selectedCols: string;
+    if (options.select === undefined) {
+      selectedCols = this.returningColumns(columns);
+    } else {
+      if (!Array.isArray(options.select) || options.select.length === 0) {
+        throw new YattaError(
+          `select for "${tableName}" must be a non-empty array of column names (or omit it for all columns).`,
+        );
+      }
+      const parts: string[] = [];
+      for (const c of options.select) {
+        if (typeof c !== "string" || c.length === 0) {
+          throw new YattaError(
+            `select for "${tableName}" must contain only non-empty column names.`,
+          );
+        }
+        // "*" expands to the wildcard; quoting it ('"*"') selected the
+        // literal string "*" as a column in SQLite.
+        const rendered = c === "*" ? "*" : this.dialect.quoteIdent(c);
+        if (!parts.includes(rendered)) parts.push(rendered);
+      }
+      selectedCols = parts.join(", ");
+    }
 
     const sql = [
       `SELECT ${selectedCols} FROM ${this.dialect.quoteIdent(tableName)}`,
@@ -430,10 +537,9 @@ export class SqlCompiler {
   }
 
   /**
-   * One single-row INSERT per item, each numbered from $1: the current
-   * insertMany loops insert() inside one transaction, and the compiler
-   * keeps that shape. A dialect that can do a multi-row INSERT does it
-   * inside its own session method, not here.
+   * One single-row INSERT per item, each numbered from $1. Kept for
+   * callers that need per-row statements; insertMany uses
+   * compileInsertBatch below.
    */
   compileInsertMany(
     tableName: string,
@@ -441,6 +547,45 @@ export class SqlCompiler {
     items: Record<string, unknown>[],
   ): CompiledSql[] {
     return items.map((item) => this.compileInsert(tableName, columns, item, 1));
+  }
+
+  /**
+   * Multi-row INSERT chunks: one statement per chunk of homogeneous rows
+   * (same key set), sized so params stay under `maxParams`. Returns null
+   * when rows are heterogeneous or empty-payload — caller falls back to
+   * per-row insert(), preserving defaults/validation semantics exactly.
+   */
+  compileInsertBatch(
+    tableName: string,
+    columns: Map<string, ColumnDefinition>,
+    items: Record<string, unknown>[],
+    maxParams: number,
+  ): CompiledSql[] | null {
+    if (items.length === 0) return [];
+    const keys = Object.keys(items[0]!);
+    if (keys.length === 0) return null;
+    const keySet = new Set(keys);
+    for (const item of items) {
+      const ks = Object.keys(item);
+      if (ks.length !== keys.length || ks.some((k) => !keySet.has(k))) return null;
+    }
+    const perChunk = Math.max(1, Math.floor(maxParams / keys.length));
+    const qt = this.dialect.quoteIdent(tableName);
+    const cols = keys.map((k) => this.dialect.quoteIdent(k)).join(", ");
+    const returning = this.dialect.supportsReturning ? " RETURNING *" : "";
+    const out: CompiledSql[] = [];
+    for (let i = 0; i < items.length; i += perChunk) {
+      const chunk = items.slice(i, i + perChunk);
+      let nextParam = 1;
+      const tuples: string[] = [];
+      const params: unknown[] = [];
+      for (const item of chunk) {
+        tuples.push(`(${keys.map(() => this.dialect.placeholder(nextParam++)).join(", ")})`);
+        for (const k of keys) params.push(this.serializeValue(tableName, k, columns.get(k), item[k]));
+      }
+      out.push({ sql: `INSERT INTO ${qt} (${cols}) VALUES ${tuples.join(", ")}${returning};`, params });
+    }
+    return out;
   }
 
   // ── UPDATE / DELETE / COUNT / EXISTS ───────────────────────────────────

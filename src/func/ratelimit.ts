@@ -7,7 +7,10 @@
 //
 // How a request is judged, in plain terms:
 //   - One bucket per route, per client. The route is part of every key, so
-//     exhausting one route never affects another.
+//     exhausting one route never affects another. Parameter segments are
+//     collapsed (`/users/100` and `/users/101` share the `/users/:param`
+//     bucket) — keying on the raw pathname let an attacker mint a fresh
+//     bucket per id. See collapseRouteParams.
 //   - By default the client is its IP address. When an authenticated user
 //     is known (see `userId`, below) that user gets a second, separate
 //     bucket, checked as well. A request must pass every bucket that
@@ -200,6 +203,71 @@ export function normalizeRoutePath(pathname: string): string {
   return path || "/";
 }
 
+// Segments that look like a per-resource identifier rather than a route
+// name: pure numbers, UUIDs, long hex, and long mixed alphanumeric ids
+// (cuid/nanoid-style). A static segment that happens to match (a route
+// literally named by a 24+ char id) merges into the :param bucket of
+// its siblings — that fails closed (shared budget), never open.
+const PARAM_LIKE_SEGMENT =
+  /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|(?=[a-z0-9_-]{24,}$)(?=.*\d)(?=.*[a-z])[a-z0-9_-]+)$/;
+
+/**
+ * The bucket route for a pathname: normalised, with parameter segments
+ * collapsed to `:param`.
+ *
+ * SECURITY (audit 2026-12-11): buckets used to key on the raw pathname,
+ * so `/users/100`, `/users/101`, ... each minted a fresh bucket and a
+ * per-route limit on a parameterised route never fired. The middleware
+ * has no route-pattern registry to consult, so it collapses (a) any
+ * segment equal to a known `ctx.params` value, (b) pattern segments
+ * (`:id`, `[id]`, `{id}` — so `routes` override keys can be written as
+ * patterns), and (c) identifier-looking segments (see above). Slug
+ * params that look like words still need (a) to collapse; when the
+ * limiter runs inside the matched route, ctx.params provides it.
+ */
+export function collapseRouteParams(
+  pathname: string,
+  paramValues: Iterable<string> = [],
+): string {
+  let path = normalizeRoutePath(pathname);
+  const values = new Set<string>();
+  for (const value of paramValues) {
+    if (!value) continue;
+    const lower = value.toLowerCase();
+    values.add(lower);
+    // Catch-all params span segments; collapse the whole span first.
+    if (lower.includes("/")) {
+      path = path.split(`/${lower}/`).join("/:param/");
+      if (path.endsWith(`/${lower}`)) {
+        path = `${path.slice(0, -lower.length)}:param`;
+      }
+    }
+  }
+  const segments = path.split("/").map((segment) => {
+    if (!segment) return segment;
+    if (
+      segment.startsWith(":") ||
+      /^\[.*\]$/.test(segment) ||
+      /^\{.*\}$/.test(segment) ||
+      values.has(segment) ||
+      PARAM_LIKE_SEGMENT.test(segment)
+    ) {
+      return ":param";
+    }
+    // ctx.params values arrive decoded; the pathname may carry the
+    // percent-encoded spelling of the same value.
+    if (segment.includes("%")) {
+      try {
+        if (values.has(decodeURIComponent(segment))) return ":param";
+      } catch {
+        // Malformed escape: leave the segment as-is.
+      }
+    }
+    return segment;
+  });
+  return segments.join("/") || "/";
+}
+
 // The 429 body never varies: one pre-serialized constant instead of a
 // JSON.stringify per refused request.
 const RATE_LIMIT_429_BODY = '{"error":"Too many requests"}';
@@ -351,7 +419,9 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
   const overrides = new Map<string, RateLimitRule>();
   for (const [path, rule] of Object.entries(options.routes ?? {})) {
     validateRule(rule, `route "${path}"`);
-    overrides.set(normalizeRoutePath(path), rule);
+    // Override keys are patterns: "/users/:id" (or "/users/[id]") names
+    // the same bucket route every /users/<id> request collapses to.
+    overrides.set(collapseRouteParams(path), rule);
   }
   const maxKeys = options.maxKeys ?? 100_000;
   if (!Number.isFinite(maxKeys) || maxKeys < 1) {
@@ -400,14 +470,19 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
     compiled: CompiledRule;
   }
   const routeCache = new Map<string, RouteEntry>();
-  function routeEntry(pathname: string): RouteEntry {
-    let entry = routeCache.get(pathname);
+  function routeEntry(pathname: string, paramValues: string[]): RouteEntry {
+    // Param values change the collapsed route, so they are part of the
+    // cache key; without them the key is just the pathname, as before.
+    const cacheKey = paramValues.length
+      ? `${pathname}\0${paramValues.join("\0")}`
+      : pathname;
+    let entry = routeCache.get(cacheKey);
     if (entry) return entry;
-    const route = normalizeRoutePath(pathname);
+    const route = collapseRouteParams(pathname, paramValues);
     const compiled = compiledOverrides.get(route) ?? defaultCompiled;
     entry = { route, encodedRoute: encodeURIComponent(route), compiled };
     if (routeCache.size >= ROUTE_CACHE_CAP) routeCache.clear();
-    routeCache.set(pathname, entry);
+    routeCache.set(cacheKey, entry);
     return entry;
   }
   // Fallback bucket for keys past the cap. One per route and dimension,
@@ -416,7 +491,12 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
   const SHARED = "__shared__";
 
   return (async (ctx, next) => {
-    const entry = routeEntry(ctx.url.pathname);
+    const paramValues = ctx.params
+      ? Object.values(ctx.params).filter(
+          (value): value is string => typeof value === "string" && !!value,
+        )
+      : [];
+    const entry = routeEntry(ctx.url.pathname, paramValues);
     const route = entry.route;
     const compiled = entry.compiled;
     const ip = resolveClientIp(ctx.req, options);

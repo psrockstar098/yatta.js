@@ -16,7 +16,7 @@ import { describe, it, expect } from "bun:test";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createJwtVerifier } from "../types/jwt";
 
-const SECRET = "twelve-dollar-challenge";
+const SECRET = "twelve-dollar-challenge-secret!!";
 const jwt = createJwtVerifier(SECRET);
 
 // ─── Token minting (test-only; mirrors feed-profile.ts) ────────────────────
@@ -611,7 +611,7 @@ describe("jwt-fast: factory", () => {
   });
 
   it("two verifiers with different secrets disagree (no shared state)", () => {
-    const other = createJwtVerifier("another-secret");
+    const other = createJwtVerifier("another-secret-that-is-long-enough");
     const token = mint();
     expect(jwt.verifyToken(token).ok).toBe(true);
     expect(other.verifyToken(token).ok).toBe(false);

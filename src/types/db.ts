@@ -1,11 +1,12 @@
 /**
  * ============================================================================
- *  YATTA DB — Fast, Type-Safe, English-Like Embedded SQLite Layer for Bun
+ *  YATTA DB — Fast, Type-Safe, English-Like Embedded Database Layer for Bun
  * ============================================================================
  *
  *  OVERVIEW:
- *  Provides an embedded, zero-overhead SQLite database engine powered by `bun:sqlite`
- *  with WAL mode, foreign keys, schema generation, English-like query filtering DSL,
+ *  One ORM, five embedded drivers — SQLite (default, sync, `bun:sqlite`),
+ *  PGlite, Turso (libSQL), DuckDB, SurrealDB (async) — switched by config.
+ *  WAL mode, foreign keys, schema generation, English-like query filtering DSL,
  *  relations (`hasMany`, `belongsTo`), transactions with savepoints, pagination,
  *  and hot-backup/restore capabilities.
  *

@@ -19,8 +19,30 @@ import {
 // One shared handler so WebDAV locks survive across requests.
 // storage.disk() is the raw disk API (upload/download/head/list);
 // the manager facade on its own does not expose those methods.
+//
+// SECURITY (audit 2026-12-11): this mount used to pass no `authenticate`,
+// so anyone who could reach /dav could read, write and delete the whole
+// storage tree with no login at all. It now requires a Yatta session
+// (cookie or bearer, same check as /realtime) by default. The old open
+// behaviour is still reachable, but only as an explicit operator opt-in:
+// WEBDAV_ALLOW_ANONYMOUS=1 — for a tree that is genuinely public or
+// already behind an authenticating proxy. WEBDAV_ENABLED=0 removes the
+// mount entirely (falls through to file routing). Both are read per
+// request so they can be toggled without rebuilding the handler; the
+// auth engine is imported lazily so importing this router still never
+// pulls the DB in early, and a store error fails closed.
 const webdavHandler = createWebDAVHandler(createStorageDavStore(storage.disk()), {
   basePath: "/dav",
+  authenticate: async (req) => {
+    if (process.env.WEBDAV_ALLOW_ANONYMOUS === "1") return true;
+    try {
+      const { auth } = await import("./auth");
+      const session = await auth.getSession(req, { autoRefresh: false });
+      return Boolean(session);
+    } catch {
+      return false;
+    }
+  },
 });
 
 // gRPC-Web services, shared across requests.
@@ -372,7 +394,12 @@ export default async function routers(
   }
 
   // 2b. WebDAV file operations (1.0.6), backed by the storage engine.
-  if (url.pathname === "/dav" || url.pathname.startsWith("/dav/")) {
+  // Session-authenticated by default (see webdavHandler above);
+  // WEBDAV_ENABLED=0 unmounts it.
+  if (
+    process.env.WEBDAV_ENABLED !== "0" &&
+    (url.pathname === "/dav" || url.pathname.startsWith("/dav/"))
+  ) {
     return withSecurityHeaders(await webdavHandler(req), isHttps);
   }
 
@@ -386,15 +413,21 @@ export default async function routers(
   // 2f. OAuth 2.0 + OpenID Connect (1.0.6).
   // (All handled by the EXACT_BUILTINS map above.)
 
-  // 2g. MCP server (1.0.6): every app serves /mcp, on by default.
-  // One line turns it off: MCP_ENABLED=0. Tools come from the app's
+  // 2g. MCP server (1.0.6): OFF by default (audit 2026-12-11).
+  // It used to serve /mcp in every app unless MCP_ENABLED=0, and any
+  // signed-in user — no admin check, no authorize hook wired here —
+  // got full list/get/create/update/delete tools over every
+  // non-auth collection. That is an operator decision, not a default:
+  // set MCP_ENABLED=1 to turn it on. Tools come from the app's
   // own database collections (auth tables are never exposed); the
   // caller must be signed in with a Yatta session or an OAuth token
-  // from this same server.
+  // from this same server. Even when enabled, every signed-in user
+  // can use the collection tools — only enable it when that is
+  // acceptable for the app's data.
   // The handler is built once and shared (see getMcpHandler): building
   // it per request re-imported two modules and re-read package.json
   // (~47µs) every time.
-  if (url.pathname === "/mcp" && process.env.MCP_ENABLED !== "0") {
+  if (url.pathname === "/mcp" && process.env.MCP_ENABLED === "1") {
     const handler = await getMcpHandler();
     return withSecurityHeaders(await handler(req), isHttps);
   }

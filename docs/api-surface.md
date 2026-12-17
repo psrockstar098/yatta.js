@@ -110,13 +110,10 @@ options/report types, and the batch/sample-size constants (9 names,
   (`driver?: "sqlite"`, path, schema, relations, autoMigrate, debug,
   searchSynonyms, forceNew) | `PgliteDatabaseOptions` (`driver: "pglite"`,
   dataDir, pool, acquireTimeoutMs, plus the shared fields). The members
-  are NOT exported — users write `DatabaseOptions` only. `createDatabase`
-  with `driver: "pglite"` throws until Phase 2 implements it.
-- There is **no** `MaybePromise` / `TypedDatabase<S, M>` dual-mode type.
-  The ORM is fully synchronous today. The mode-generic core (`YattaDB<M>` /
-  `Table<M>` with `ModeResult`, so sync callers are unaffected) lands in
-  Phase 2 with the first async driver — Phase 1 is the sync seam only.
-  The adapter *interface* is already mode-generic (`DatabaseSession<M>`).
+  are NOT exported — users write `DatabaseOptions` only. All five
+  drivers (sqlite, pglite, turso, duckdb, surrealdb) are implemented.
+- The ORM is mode-generic (`YattaDB<M>` / `Table<M>` with `ModeResult`):
+  SQLite is sync, the other four drivers are async.
 - `YattaError` is `constructor(message: string, sql?: string)` — it has
   **no `code` field**. Adapters throw it with a message (and the SQL as
   the second argument where one exists).
