@@ -126,7 +126,12 @@ export async function connectBeatClient(
   const specifier = options.module ?? "beat-js";
   let mod: any;
   try {
-    mod = await import(specifier);
+    // Literal specifier for the default so bundlers/manifest scans see
+    // the optional peer; `as string` keeps tsc from requiring it.
+    mod =
+      specifier === "beat-js"
+        ? await import("beat-js" as string)
+        : await import(specifier);
   } catch {
     throw new Error(
       `BEAT support needs the optional "beat-js" client. Install it from the BEAT repo (bun add ./path/to/BEAT/sdk/js) or pass a connected client via { client }.`,
