@@ -74,7 +74,8 @@
     "./replay": "./src/types/replay.ts",
     "./replication": "./src/types/replication.ts",
     "./raft": "./src/types/raft.ts",
-    "./outbox": "./src/types/outbox.ts"
+    "./outbox": "./src/types/outbox.ts",
+    "./beat": "./src/types/beat.ts"
   },
   "bin": {
     "yatta": "bin/yatta.js"
@@ -125,7 +126,13 @@
     "koa": "^2.15.0"
   },
   "peerDependencies": {
+    "beat-js": "^0.1.0",
     "typescript": "^7"
+  },
+  "peerDependenciesMeta": {
+    "beat-js": {
+      "optional": true
+    }
   },
   "dependencies": {
     "@duckdb/node-api": "^2.0.1-r.1",
