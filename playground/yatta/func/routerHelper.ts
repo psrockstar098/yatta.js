@@ -62,7 +62,7 @@ export default async function routers(
   // A *new* file is picked up; an *edited* one is not, because import() caches the
   // module. Use "bun run dev" (bun --watch) for edits — the two are not
   // interchangeable, and the distinction is not otherwise visible.
-  if (process.env.NODE_ENV !== "production") throttledReload(router);
+  if (process.env.NODE_ENV === "development") throttledReload(router);
 
   // 4. Match the route.
   let match = router.match(req);

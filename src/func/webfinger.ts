@@ -11,6 +11,16 @@
 // Browsers: the RFC requires `Access-Control-Allow-Origin: *` so web
 // pages can ask too. It is sent on every answer, errors included
 // (a browser cannot even read a 404 without it).
+//
+// Rate limited per IP by default (30/minute): WebFinger answers
+// account-existence questions, and unmetered it is an enumeration
+// oracle. Tune or disable via options.rateLimit.
+
+import {
+  createIpRateLimiter,
+  rateLimitedResponse,
+  type IpRateLimitOptions,
+} from "./ip_rate_limit";
 
 /** One link in a JRD document, keyed by `rel`. */
 export interface WebFingerLink {
@@ -65,13 +75,32 @@ function plain(
  */
 export function createWebFingerHandler(
   lookup: WebFingerLookup,
-  options: { path?: string } = {},
+  options: {
+    path?: string;
+    /**
+     * Per-IP rate limit. Default 30 requests/minute: discovery is a
+     * rare lookup, enumeration is not. `false` disables it (only
+     * behind a limiter of your own).
+     */
+    rateLimit?: Partial<IpRateLimitOptions> | false;
+  } = {},
 ): (req: Request) => Promise<Response> {
   const path = options.path ?? "/.well-known/webfinger";
+  const limiter =
+    options.rateLimit === false
+      ? null
+      : createIpRateLimiter({
+          limit: options.rateLimit?.limit ?? 30,
+          windowMs: options.rateLimit?.windowMs ?? 60_000,
+          getClientIp: options.rateLimit?.getClientIp,
+        });
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if (url.pathname !== path) {
       return new Response("Not Found", { status: 404 });
+    }
+    if (limiter && !limiter.allow(req)) {
+      return rateLimitedResponse(limiter, req, CORS);
     }
     // Before, any method got an answer, POST and DELETE included.
     if (req.method === "OPTIONS") {

@@ -86,7 +86,12 @@ describe("A scaffolded project is complete", () => {
 
     // The scripts and the file have to agree. They did not: the scripts ran
     // `yatta/main.ts` and the file was written to `src/main.ts`.
-    const entry = pkg.scripts.dev.replace("bun --watch ", "");
+    // The dev script opts into development by name (unset NODE_ENV
+    // is production-like); the entrypoint follows the env assignment.
+    expect(pkg.scripts.dev).toContain("NODE_ENV=development");
+    const entry = pkg.scripts.dev
+      .replace("NODE_ENV=development ", "")
+      .replace("bun --watch ", "");
     expect(existsSync(join(dir, entry))).toBe(true);
     expect(pkg.scripts.start.replace("bun ", "")).toBe(entry);
   });

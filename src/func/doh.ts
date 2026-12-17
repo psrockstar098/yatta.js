@@ -9,6 +9,16 @@
 //     or passed base64url-encoded as GET ?dns=...
 //   - JSON shape: GET ?name=example.com&type=A returns
 //     application/dns-json, the shape browsers and tools expect.
+//
+// Rate limited per IP by default (120/minute): an unmetered open
+// resolver is free infrastructure for whoever finds it. Tune or
+// disable via options.rateLimit.
+
+import {
+  createIpRateLimiter,
+  rateLimitedResponse,
+  type IpRateLimitOptions,
+} from "./ip_rate_limit";
 
 export type DnsRecordType = "A" | "AAAA";
 
@@ -300,13 +310,32 @@ function jsonResponse(query: DnsQuery, rcode: number, answers: DnsAnswer[]): Res
 
 export function createDoHHandler(
   resolver: DnsResolver = systemResolver,
-  options: { path?: string } = {},
+  options: {
+    path?: string;
+    /**
+     * Per-IP rate limit. Default 120 requests/minute — generous for
+     * a browser, useless as an open resolver. `false` disables it
+     * (only behind a limiter of your own).
+     */
+    rateLimit?: Partial<IpRateLimitOptions> | false;
+  } = {},
 ): (req: Request) => Promise<Response> {
   const path = options.path ?? "/dns-query";
+  const limiter =
+    options.rateLimit === false
+      ? null
+      : createIpRateLimiter({
+          limit: options.rateLimit?.limit ?? 120,
+          windowMs: options.rateLimit?.windowMs ?? 60_000,
+          getClientIp: options.rateLimit?.getClientIp,
+        });
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if (url.pathname !== path) {
       return new Response("Not Found", { status: 404 });
+    }
+    if (limiter && !limiter.allow(req)) {
+      return rateLimitedResponse(limiter, req);
     }
     const wantsJson =
       (req.headers.get("accept") ?? "").includes("application/dns-json") ||

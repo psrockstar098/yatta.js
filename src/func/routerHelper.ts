@@ -10,6 +10,7 @@ import { createDoHHandler } from "./doh";
 import { createOAuthServer, clientsFromEnv } from "./oauth";
 import { createOIDC } from "./oidc";
 import { oauthTokenRateLimit } from "./ratelimit";
+import { isProductionLike } from "../types/env_mode";
 import {
   createFileRouter,
   loadRouteModule,
@@ -53,8 +54,11 @@ const dohHandler = createDoHHandler();
 
 // OAuth 2.0 + OpenID Connect (1.0.6), shared across requests.
 // Clients come from OAUTH_CLIENTS (JSON) when set; more can be
-// registered in code. The auth engine is loaded lazily inside the
-// callbacks so importing this router never pulls the DB in early.
+// registered in code. Authorize requires user consent by default
+// (built-in consent page); a client entry with "trusted": true is a
+// first-party client that skips it. The auth engine is loaded lazily
+// inside the callbacks so importing this router never pulls the DB
+// in early.
 const oauthIssuer = process.env.APP_URL || "http://localhost:4000";
 const oauthServer = createOAuthServer({
   issuer: oauthIssuer,
@@ -165,23 +169,48 @@ let mcpHandlerPromise: Promise<SharedHandler> | null = null;
 function getMcpHandler(): Promise<SharedHandler> {
   if (!mcpHandlerPromise) {
     mcpHandlerPromise = (async () => {
-      const { createMCPHandler, surfaceFromTables } = await import("./mcp");
+      const { createMCPHandler, surfaceFromTables, mcpPrincipalCanWrite } =
+        await import("./mcp");
       const { db } = await import("./db");
       return createMCPHandler({
         serverVersion: pkgVersion(),
-        resolveUser: async (req) => {
+        resolveUser: async () => null,
+        resolvePrincipal: async (req) => {
           const { auth } = await import("./auth");
           const user = await auth.getUser(req);
-          if (user) return user.id;
+          if (user) return { userId: user.id, roles: user.roles };
           const bearer = (req.headers.get("authorization") ?? "").match(
             /^Bearer\s+(.+)$/i,
           );
           const token = bearer?.[1];
           if (token) {
             const info = oauthServer.getAccessToken(token);
-            if (info?.userId) return info.userId;
+            if (info?.userId) {
+              return { userId: info.userId, scopes: info.scope };
+            }
           }
           return null;
+        },
+        // Write tools are admin/scope-gated by default (see the /mcp
+        // mount comment). MCP_ALLOW_WRITE_FOR_ALL=1 is the operator's
+        // explicit acknowledgement that any signed-in user may write.
+        // Read per request so the env can be toggled without a rebuild.
+        canWrite: (principal) =>
+          process.env.MCP_ALLOW_WRITE_FOR_ALL === "1" ||
+          mcpPrincipalCanWrite(principal),
+        authorize: ({ roles, scopes }) => {
+          if (process.env.MCP_REQUIRE_ADMIN === "1") {
+            return (
+              (roles?.includes("admin") ?? false) ||
+              (scopes?.some((scope) =>
+                ["mcp:read", "mcp:write", "mcp:admin", "mcp:*", "*"].includes(
+                  scope,
+                ),
+              ) ??
+                false)
+            );
+          }
+          return true;
         },
         getSurface: () => {
           const tables: Record<string, never> = {};
@@ -373,7 +402,8 @@ export default async function routers(
   const url = requestUrlCache.get(req) ?? new URL(req.url);
   const isHttps =
     url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
-  const isProduction = process.env.NODE_ENV === "production";
+  // Unset NODE_ENV is production-like: dispatch cache on, hot reload off.
+  const isProduction = isProductionLike();
 
   // 1. Realtime endpoint (handles WebSockets or SSE automatically)
   if (url.pathname === "/realtime") {
@@ -421,9 +451,13 @@ export default async function routers(
   // set MCP_ENABLED=1 to turn it on. Tools come from the app's
   // own database collections (auth tables are never exposed); the
   // caller must be signed in with a Yatta session or an OAuth token
-  // from this same server. Even when enabled, every signed-in user
-  // can use the collection tools — only enable it when that is
-  // acceptable for the app's data.
+  // from this same server. Signed-in users get the read tools
+  // (list/get); the write tools (create/update/delete) require an
+  // admin role or an mcp:write OAuth scope and are not listed for
+  // anyone else. MCP_ALLOW_WRITE_FOR_ALL=1 explicitly acknowledges
+  // write access for every signed-in user; MCP_REQUIRE_ADMIN=1 also
+  // gates reads. Only enable MCP at all when read access to every
+  // non-auth collection is acceptable for the app's data.
   // The handler is built once and shared (see getMcpHandler): building
   // it per request re-imported two modules and re-read package.json
   // (~47µs) every time.

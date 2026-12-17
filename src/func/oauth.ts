@@ -24,9 +24,18 @@
 //   - Scopes are NOT limited unless you set `scopes` (server-wide) or
 //     `allowedScopes` (per client). Set one of them: without it a
 //     client may ask for any scope string.
-//   - There is no consent screen. Any signed-in user who opens an
-//     authorize link for a registered client approves it. Pass
-//     `approve` if third-party clients can exist.
+//   - Consent is required by default. Opening an authorize link does
+//     NOT approve it: the user gets a consent page and must submit it
+//     (a POST carrying a single-use token bound to the user, client
+//     and request parameters), so a cross-site GET — a link, an image,
+//     a redirect chain — cannot silently grant a client access to a
+//     signed-in victim's account (login CSRF). First-party clients
+//     that should skip the page opt in explicitly: `trusted: true`
+//     on the client, `trustedClients: [...]` on the server, or
+//     `"trusted": true` in OAUTH_CLIENTS. Pass `approve` to replace
+//     the built-in page with your own consent decision, or
+//     `requireConsent: false` to restore the old auto-approve
+//     behaviour for every client (not recommended).
 //   - There is no rate limiting built in. Put one in front of /oauth/token:
 //     `oauthTokenRateLimit()` from yatta.js/ratelimit is a ready-made
 //     middleware for the API pipeline (5 token requests per minute per
@@ -86,6 +95,10 @@ export interface OAuthClient {
   name?: string;
   // Scopes this client may ask for. Overrides the server-wide `scopes`.
   allowedScopes?: string[];
+  // First-party client: authorize requests skip the consent page.
+  // Only for clients you operate yourself — a trusted client is
+  // approved by any signed-in user who merely opens its link.
+  trusted?: boolean;
 }
 
 /**
@@ -101,6 +114,8 @@ export interface OAuthClientInput {
   redirectUris: string[];
   name?: string;
   allowedScopes?: string[];
+  /** First-party client: skip the consent page. See OAuthClient.trusted. */
+  trusted?: boolean;
 }
 
 interface AuthCode {
@@ -232,12 +247,21 @@ export interface OAuthServerOptions {
   // Accept the weak "plain" PKCE method. Off by default.
   allowPlainPkce?: boolean;
   // Consent hook, run after sign-in and before a code is issued.
-  // Return false to refuse (the client gets access_denied).
+  // Return false to refuse (the client gets access_denied). When set,
+  // it replaces the built-in consent page.
   approve?: (info: {
     userId: string;
     client: OAuthClient;
     scope: string[];
   }) => Promise<boolean> | boolean;
+  // Require user consent before issuing a code. Default true: the
+  // user sees a consent page and must submit it. Set false only when
+  // every registered client is first-party and auto-approval is the
+  // intended behaviour — that is the old, login-CSRF-able default.
+  requireConsent?: boolean;
+  // Client ids that skip the consent page (first-party clients).
+  // Equivalent to `trusted: true` on each named client.
+  trustedClients?: string[];
 }
 
 /** What `getAccessToken` returns for a live token. */
@@ -392,6 +416,7 @@ export function createOAuthServer(options: OAuthServerOptions) {
       redirectUris: [...input.redirectUris],
       name: input.name,
       allowedScopes: input.allowedScopes ? [...input.allowedScopes] : undefined,
+      trusted: input.trusted === true ? true : undefined,
     };
     store.saveClient(client);
     return client;
@@ -620,27 +645,145 @@ export function createOAuthServer(options: OAuthServerOptions) {
     return redirectTo(target);
   }
 
+  /*
+   * Pending consent decisions, keyed by the hash of a single-use
+   * token. The token is minted when the consent page is rendered and
+   * bound to the user, the client and a fingerprint of the exact
+   * authorize parameters, so a consent POST cannot be replayed, cannot
+   * be spent by another signed-in user, and cannot be redirected at
+   * different scopes/redirect URIs than the ones the user saw. Kept
+   * next to the store like token families: after a restart pending
+   * pages simply expire and the user restarts the flow.
+   */
+  const pendingConsent = new Map<
+    string,
+    { userId: string; clientId: string; fingerprint: string; expiresAt: number }
+  >();
+  const CONSENT_TTL_MS = 10 * 60 * 1000;
+
+  function consentFingerprint(parts: {
+    clientId: string;
+    redirectUri: string;
+    scope: string[];
+    state?: string;
+    codeChallenge?: string;
+    codeChallengeMethod: string;
+    nonce?: string;
+  }): string {
+    return sha256Hex(
+      JSON.stringify([
+        parts.clientId,
+        parts.redirectUri,
+        [...parts.scope].sort(),
+        parts.state ?? "",
+        parts.codeChallenge ?? "",
+        parts.codeChallenge ? parts.codeChallengeMethod : "",
+        parts.nonce ?? "",
+      ]),
+    );
+  }
+
+  function escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function consentPage(args: {
+    actionPath: string;
+    client: OAuthClient;
+    scope: string[];
+    redirectUri: string;
+    fields: Record<string, string>;
+    consentToken: string;
+  }): Response {
+    const clientLabel = args.client.name ?? args.client.id;
+    let redirectHost = args.redirectUri;
+    try {
+      redirectHost = new URL(args.redirectUri).host || args.redirectUri;
+    } catch {
+      // Custom-scheme redirect (mobile app): show it as registered.
+    }
+    const hidden = Object.entries(args.fields)
+      .map(
+        ([name, value]) =>
+          `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`,
+      )
+      .join("\n      ");
+    const scopes =
+      args.scope.length > 0
+        ? `<ul>${args.scope.map((sc) => `<li>${escapeHtml(sc)}</li>`).join("")}</ul>`
+        : "<p>No specific scopes requested.</p>";
+    const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Authorize ${escapeHtml(clientLabel)}</title></head>
+<body>
+  <main>
+    <h1>Authorize ${escapeHtml(clientLabel)}?</h1>
+    <p><strong>${escapeHtml(clientLabel)}</strong> is asking for access to your account.
+    Approving sends you to <strong>${escapeHtml(redirectHost)}</strong> with an authorization code.</p>
+    <p>Requested scopes:</p>
+    ${scopes}
+    <form method="post" action="${escapeHtml(args.actionPath)}">
+      ${hidden}
+      <input type="hidden" name="consent_token" value="${escapeHtml(args.consentToken)}">
+      <button type="submit" name="decision" value="approve">Approve</button>
+      <button type="submit" name="decision" value="deny">Deny</button>
+    </form>
+  </main>
+</body>
+</html>`;
+    return new Response(html, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        // The page must not be framed (clickjacking the Approve
+        // button) and must not load or post anywhere else.
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
   // GET /oauth/authorize — the user must already be signed in to Yatta.
+  // POST /oauth/authorize — the consent page's decision submission.
   async function handleAuthorize(req: Request): Promise<Response> {
-    if (req.method !== "GET") {
+    if (req.method !== "GET" && req.method !== "POST") {
       return new Response("Use GET", {
         status: 405,
-        headers: { Allow: "GET" },
+        headers: { Allow: "GET, POST" },
       });
     }
     maybeSweep();
+    const now = Date.now();
+    for (const [hash, pending] of pendingConsent) {
+      if (pending.expiresAt <= now) pendingConsent.delete(hash);
+    }
     const url = new URL(req.url);
-    const clientId = url.searchParams.get("client_id") ?? "";
-    const redirectUri = url.searchParams.get("redirect_uri") ?? "";
-    const responseType = url.searchParams.get("response_type") ?? "";
-    const scope = parseScope(url.searchParams.get("scope"));
-    const state = url.searchParams.get("state") ?? undefined;
-    const codeChallenge = url.searchParams.get("code_challenge") ?? undefined;
+    let params = url.searchParams;
+    if (req.method === "POST") {
+      const form = await readForm(req);
+      if (form instanceof Response) return form;
+      params = form;
+    }
+    const clientId = params.get("client_id") ?? "";
+    const redirectUri = params.get("redirect_uri") ?? "";
+    const responseType = params.get("response_type") ?? "";
+    const scope = parseScope(params.get("scope"));
+    const state = params.get("state") ?? undefined;
+    const codeChallenge = params.get("code_challenge") ?? undefined;
     // RFC 7636: no method means "plain". That is refused below unless
     // allowPlainPkce is on, so clients must send S256.
     const codeChallengeMethod =
-      url.searchParams.get("code_challenge_method") ?? "plain";
-    const nonce = url.searchParams.get("nonce") ?? undefined;
+      params.get("code_challenge_method") ?? "plain";
+    const nonce = params.get("nonce") ?? undefined;
+    const prompt = params.get("prompt") ?? undefined;
 
     // These two must never redirect: the redirect URI is not trusted yet.
     const client = store.getClient(clientId);
@@ -689,6 +832,21 @@ export function createOAuthServer(options: OAuthServerOptions) {
     if (!userId) {
       return oauthError("login_required", 401, "Sign in to Yatta first");
     }
+
+    /*
+     * Consent. The old default approved on GET, so any site that got a
+     * signed-in victim to open an authorize link (login CSRF) granted
+     * the client access. Now: an `approve` hook decides if the app
+     * supplied one; trusted first-party clients and an explicit
+     * `requireConsent: false` keep auto-approval; everyone else must
+     * submit the consent page. A bare GET — cross-site or not — only
+     * ever renders that page.
+     */
+    const trusted =
+      client.trusted === true ||
+      (options.trustedClients?.includes(client.id) ?? false);
+    const consentRequired =
+      !options.approve && options.requireConsent !== false && !trusted;
     if (options.approve) {
       let approved = false;
       try {
@@ -698,6 +856,72 @@ export function createOAuthServer(options: OAuthServerOptions) {
         return fail("server_error", "Could not check consent");
       }
       if (!approved) return fail("access_denied", "The user did not approve");
+    } else if (consentRequired) {
+      const fingerprint = consentFingerprint({
+        clientId: client.id,
+        redirectUri,
+        scope,
+        state,
+        codeChallenge,
+        codeChallengeMethod,
+        nonce,
+      });
+      if (req.method === "GET") {
+        if (prompt === "none") {
+          return fail(
+            "interaction_required",
+            "User consent is required and prompt=none forbids asking",
+          );
+        }
+        const consentToken = randomToken();
+        pendingConsent.set(sha256Hex(consentToken), {
+          userId,
+          clientId: client.id,
+          fingerprint,
+          expiresAt: Date.now() + CONSENT_TTL_MS,
+        });
+        const fields: Record<string, string> = {
+          response_type: responseType,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+        };
+        if (scope.length > 0) fields.scope = scope.join(" ");
+        if (state) fields.state = state;
+        if (codeChallenge) {
+          fields.code_challenge = codeChallenge;
+          fields.code_challenge_method = codeChallengeMethod;
+        }
+        if (nonce) fields.nonce = nonce;
+        return consentPage({
+          actionPath: url.pathname,
+          client,
+          scope,
+          redirectUri,
+          fields,
+          consentToken,
+        });
+      }
+      // POST: the decision must carry the single-use token minted for
+      // this exact user/client/request. Consume it either way.
+      const consentToken = params.get("consent_token") ?? "";
+      const pending = pendingConsent.get(sha256Hex(consentToken));
+      if (pending) pendingConsent.delete(sha256Hex(consentToken));
+      if (
+        !pending ||
+        pending.expiresAt <= Date.now() ||
+        pending.userId !== userId ||
+        pending.clientId !== client.id ||
+        !safeEqual(pending.fingerprint, fingerprint)
+      ) {
+        return oauthError(
+          "invalid_request",
+          400,
+          "Consent token is missing, expired or does not match this request; restart the authorize flow",
+        );
+      }
+      if (params.get("decision") !== "approve") {
+        return fail("access_denied", "The user did not approve");
+      }
     }
 
     const codeRaw = randomToken();
@@ -1010,6 +1234,7 @@ export function clientsFromEnv(
         e.allowedScopes.every((s) => typeof s === "string")
           ? (e.allowedScopes as string[])
           : undefined,
+      trusted: e.trusted === true ? true : undefined,
     });
   });
   return out;

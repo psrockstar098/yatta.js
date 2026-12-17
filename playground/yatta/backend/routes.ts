@@ -75,7 +75,7 @@ api.onError((error, ctx) => {
   return Response.json(
     {
       error:
-        status === 500 && process.env.NODE_ENV === "production"
+        status === 500 && process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test"
           ? "Internal Server Error"
           : (error as Error).message,
     },

@@ -57,6 +57,7 @@ import nodemailer, {
   type Attachment,
 } from "nodemailer";
 import crypto from "node:crypto";
+import { isProductionLike } from "./env_mode";
 
 // ──────────────────────────────────────────────────────────────────────────
 // 0. Errors, Types & Registry
@@ -1501,7 +1502,10 @@ export class YattaMailer<TTemplates extends Record<string, Record<string, unknow
     };
 
     // Mode determination
-    const isProd = process.env.NODE_ENV === "production";
+    // Fail closed: unset/unknown NODE_ENV is production-like, so mail
+    // is never silently diverted to a terminal/ethereal transport
+    // (which would print or swallow magic links) by omission.
+    const isProd = isProductionLike();
     const envMode = (process.env.YATTA_MAIL_MODE ?? process.env.MAIL_MODE) as typeof this.mode | undefined;
 
     if (options.mode) {

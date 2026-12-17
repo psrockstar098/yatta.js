@@ -34,6 +34,11 @@ function spawnChild(slot: number): void {
   const child = Bun.spawn({
     // execPath instead of "bun": works even when bun isn't on PATH.
     cmd: [process.execPath, ENTRY],
+    // Full env on purpose, unlike fleet worker threads: a cluster
+    // child is a replica of this same app (same trust boundary, it
+    // serves the same routes and needs the same secrets to do so),
+    // not a tenant host. Stripping keys here would break the app,
+    // not isolate anything.
     env: { ...process.env, CLUSTER_WORKER_ID: String(slot) },
     stdout: "inherit",
     stderr: "inherit",

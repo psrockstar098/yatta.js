@@ -102,7 +102,7 @@
     "!**/fixtures"
   ],
   "scripts": {
-    "dev": "bun --watch src/main.ts",
+    "dev": "NODE_ENV=development bun --watch src/main.ts",
     "start": "bun src/main.ts",
     "cluster": "bun run core_runtime/cluster.ts",
     "test": "bun test",

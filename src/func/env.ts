@@ -125,10 +125,15 @@ function parsePort(raw: string | undefined): Parsed<number> {
 }
 
 function parseNodeEnv(raw: string | undefined): Parsed<NodeEnv> {
-  if (raw === undefined || raw === "") return { value: "development" };
+  // Fail closed: unset used to mean "development", so a production
+  // deploy that forgot NODE_ENV got every dev-only surface (observe
+  // dashboard without a token, terminal mail, fallback secrets).
+  // Unset now means production; local development opts in by name
+  // (the scaffolded `dev` script sets NODE_ENV=development).
+  if (raw === undefined || raw.trim() === "") return { value: "production" };
   if (!VALID_NODE_ENVS.includes(raw)) {
     return {
-      value: "development",
+      value: "production",
       error: `NODE_ENV must be one of ${VALID_NODE_ENVS.join(", ")}, received "${raw}"`,
     };
   }
@@ -141,13 +146,18 @@ interface SecretResult {
   valid: boolean;
 }
 
-function parseSecret(raw: string | undefined): SecretResult {
+function parseSecret(
+  raw: string | undefined,
+  nodeEnv: NodeEnv,
+): SecretResult {
   if (raw && raw.length > 0) return { secret: raw, ephemeral: false, valid: true };
 
-  // A missing secret is only tolerable outside production: signed URLs or
-  // encrypted payloads created with it would silently stop verifying, and
-  // every restart would invalidate whatever was already issued.
-  if (process.env.NODE_ENV === "production") {
+  // A missing secret is only tolerable in explicit development/test:
+  // signed URLs or encrypted payloads created with it would silently
+  // stop verifying, and every restart would invalidate whatever was
+  // already issued. Unset NODE_ENV parses as production (above), so it
+  // is refused here too.
+  if (nodeEnv === "production") {
     return { secret: "", ephemeral: false, valid: false };
   }
 
@@ -172,15 +182,15 @@ export function loadEnv(): Env {
   const nodeEnv = parseNodeEnv(process.env.NODE_ENV);
   if (nodeEnv.error) issues.push(nodeEnv.error);
 
-  const secret = parseSecret(process.env.STORAGE_SECRET);
+  const secret = parseSecret(process.env.STORAGE_SECRET, nodeEnv.value);
   if (!secret.valid) {
-    issues.push("STORAGE_SECRET is required when NODE_ENV=production");
+    issues.push("STORAGE_SECRET is required when NODE_ENV=production (or unset — unset is treated as production; set NODE_ENV=development for local development)");
   }
 
   const authSecret = process.env.AUTH_SECRET;
   if (!authSecret && nodeEnv.value === "production") {
     issues.push(
-      "AUTH_SECRET is required when NODE_ENV=production. " +
+      "AUTH_SECRET is required when NODE_ENV=production (or unset — unset is treated as production; set NODE_ENV=development for local development). " +
       "Without it, JWTs can be forged and encrypted 2FA secrets decrypted. " +
       "Generate one with: openssl rand -base64 32"
     );

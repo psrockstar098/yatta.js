@@ -6,6 +6,7 @@
  */
 import path from "node:path";
 import { peerAddress } from "../func/peer";
+import { isExplicitDevelopment, isProductionLike } from "./env_mode";
 
 // ──────────────────────────────────────────────────────────────────────────
 // Public types
@@ -2145,7 +2146,8 @@ export async function routeRequest(req: Request): Promise<Response> {
     );
   }
 
-  if (process.env.NODE_ENV !== "production") throttledReload(router);
+  // Hot reload is explicit development only (unset = production-like).
+  if (isExplicitDevelopment()) throttledReload(router);
 
   let match = router.match(req);
   let basePath: string | undefined;
@@ -2178,7 +2180,7 @@ export async function routeRequest(req: Request): Promise<Response> {
 
   let api = moduleCache.get(match.filePath);
 
-  if (!api || process.env.NODE_ENV !== "production") {
+  if (!api || !isProductionLike()) {
     const module = await import(match.filePath);
     const candidate: any = module.default ?? module.api ?? module;
     api =
@@ -2190,7 +2192,7 @@ export async function routeRequest(req: Request): Promise<Response> {
             ? candidate
             : candidate?.default;
 
-    if (api && process.env.NODE_ENV === "production") {
+    if (api && isProductionLike()) {
       moduleCache.set(match.filePath, api);
     }
   }

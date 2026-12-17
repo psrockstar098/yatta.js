@@ -16,6 +16,7 @@ import {
   type AuthenticatorTransport,
 } from "@simplewebauthn/server";
 import { Mail, type YattaMailer, type EmailAddress } from "./mail";
+import { isProductionLike } from "./env_mode";
 
 // ──────────────────────────────────────────────────────────────────────────
 // 0. Errors
@@ -189,6 +190,13 @@ export interface AuthChallenge {
   challenge: string;
   type: "registration" | "authentication";
   userId?: string;
+  /**
+   * Session that started this challenge, when it must be finished by
+   * the same session. Passkey enrolment sets it: a registration
+   * challenge is bound to the authenticated session that asked for
+   * it, not merely to a user id a caller supplied.
+   */
+  sessionId?: string;
   /**
    * Extra payload, for a challenge whose key is not its own payload.
    *
@@ -377,6 +385,22 @@ export interface AuthConfig {
     rpName: string;
     rpID: string;
     origin: string;
+    /**
+     * Allow passkey enrolment from a bare user id, with no
+     * authenticated session request. Default false: enrolment binds
+     * to the caller's session (see AuthPasskey), because a route that
+     * passes a user id from the request body would otherwise let
+     * anyone enrol their passkey on someone else's account. Set true
+     * only for trusted server-side provisioning that never takes the
+     * user id from the client.
+     */
+    allowUnboundRegistration?: boolean;
+    /**
+     * Require a recent authentication (security.recentAuthWindowSec,
+     * default 600s) to enrol a passkey. Default true: a hijacked
+     * session should not silently mint a permanent credential.
+     */
+    requireRecentAuth?: boolean;
   };
   roles?: RoleDefinitions;
 }
@@ -402,6 +426,23 @@ export interface AuthStore {
     id: string,
     updates: Partial<AuthSession>,
   ): Promise<AuthSession>;
+  /**
+   * Atomic compare-and-swap rotation: apply `updates` only if the
+   * stored session still has `expected.refreshVersion` (and
+   * `expected.refreshTokenHash`, when given). Returns the updated
+   * session, or null when the row moved underneath the caller —
+   * another rotation won the race.
+   *
+   * Optional so existing custom stores keep working, but refresh
+   * rotation through a store without it is check-then-write: two
+   * concurrent refreshes of one token can both succeed. The bundled
+   * Memory and SQLite stores implement it (a conditional UPDATE).
+   */
+  rotateSession?(
+    id: string,
+    expected: { refreshVersion: number; refreshTokenHash?: string },
+    updates: Partial<AuthSession>,
+  ): Promise<AuthSession | null>;
   deleteSession(id: string): Promise<void>;
   deleteSessionsByUserId(userId: string): Promise<void>;
 
@@ -635,6 +676,30 @@ export class MemoryAuthStore implements AuthStore {
     this.sessions.set(id, updated);
     // A rotation changes the hash: refresh both sides so the index never
     // points at a stale hash or misses the new one.
+    if (updated.sessionTokenHash !== s.sessionTokenHash) {
+      this.refreshTokenIndex(s.sessionTokenHash);
+      this.refreshTokenIndex(updated.sessionTokenHash);
+    }
+    return updated;
+  }
+  async rotateSession(
+    id: string,
+    expected: { refreshVersion: number; refreshTokenHash?: string },
+    updates: Partial<AuthSession>,
+  ): Promise<AuthSession | null> {
+    // No await between check and write: the body runs synchronously,
+    // so a concurrent rotation cannot interleave inside the swap.
+    const s = this.sessions.get(id);
+    if (!s) return null;
+    if (s.refreshVersion !== expected.refreshVersion) return null;
+    if (
+      expected.refreshTokenHash !== undefined &&
+      s.refreshTokenHash !== expected.refreshTokenHash
+    ) {
+      return null;
+    }
+    const updated = { ...s, ...updates };
+    this.sessions.set(id, updated);
     if (updated.sessionTokenHash !== s.sessionTokenHash) {
       this.refreshTokenIndex(s.sessionTokenHash);
       this.refreshTokenIndex(updated.sessionTokenHash);
@@ -2147,144 +2212,193 @@ export class Auth {
       throw new UnauthorizedError("Invalid or expired refresh token");
     }
 
-    // An access token without a session id cannot identify one.
-    const session = claims.sid ? await this.store.findSessionById(claims.sid) : null;
-    if (!session) {
-      throw new UnauthorizedError("Session has been revoked");
-    }
-
-    /*
-     * SECURITY (audit 2026-12-11): refresh() was the one auth path that
-     * never checked session.expiresAt itself. The bundled stores filter
-     * expired sessions out of findSessionById, which made it look
-     * handled — but AuthStore is a published interface, and a custom
-     * store returning the expired row (a plain SELECT by id) let that
-     * session refresh forever: each rotation minted a fresh refresh
-     * token while expiresAt stayed in the past, so getSession kept
-     * refusing the access token and refresh kept succeeding. An
-     * expired session is dead; the user signs in again. On success
-     * below, expiresAt slides forward by sessionTtlSec, so an active
-     * session's expiry always means "idle too long", never "created
-     * too long ago while in daily use".
-     */
-    if (!this.isSessionLive(session)) {
-      throw new UnauthorizedError("Session has expired");
-    }
-
     const incomingHash = this.crypto.hash(refreshToken);
-
     const client = this.extractClient(req);
 
     /*
-     * Replay detection, with a short grace window for concurrent refreshes.
+     * Rotation is a compare-and-swap, with one retry.
      *
-     * The window exists because a client that fires two refreshes at once — a page load
-     * racing a background poll, a retry over a slow link — legitimately presents the
-     * same token twice, and revoking on that logs the user out for a race they did not
-     * cause. It is bounded to one extra use, because each rotation moves the previous
-     * slot along.
-     *
-     * What it must not do is accept a replay from *anybody*. A stolen token presented
-     * within the window was previously enough: the check compared hashes and nothing
-     * else, so an attacker who stole a token and used it 2 seconds after the victim's
-     * own refresh got a session. The window now also requires the same client — same
-     * address and same user agent — because the case it exists for is the same client
-     * retrying, and an attacker's retry is not. And "same client" only counts when
-     * the client is positively identified (see below): in a deployment without
-     * `getClientIp`, every client looks like 127.0.0.1, so the address leg would
-     * match for anyone and the window would be open to whoever copied the user
-     * agent. There the window stays shut and a previous token is a replay.
+     * The old code read the session, checked the hash, then wrote the
+     * rotation unconditionally: two concurrent refreshes of the same
+     * token both passed the check and both minted sessions (the
+     * second write silently overwrote the first, and reuse detection
+     * never fired). Now the write itself is conditional on the
+     * version/hash that was read (`store.rotateSession`); the loser
+     * re-reads the session and is judged again — a same-client retry
+     * inside the grace window rotates once more, anything else is a
+     * replay and revokes the session. Custom stores without
+     * rotateSession fall back to the old check-then-write; the
+     * bundled Memory/SQLite stores are atomic.
      */
-    if (
-      session.refreshTokenHash &&
-      !this.crypto.timingSafeEqual(session.refreshTokenHash, incomingHash)
-    ) {
-      /*
-       * The grace window only opens for a client that is positively identified:
-       * `getClientIp` must be configured AND the resolved address must not be the
-       * loopback fallback. Without that, every client resolves to 127.0.0.1, the
-       * address leg always matches, and the binding collapses to the user agent
-       * alone — which an attacker copies. A previous token presented by a client
-       * that cannot be positively identified is a replay, not a retry: it falls
-       * through to the revoke below.
-       *
-       * `extractClient` always returns a string ip (never undefined), and the
-       * session stores one at sign-in, so the undefined branches below are
-       * belt-and-braces for stores written by older code.
-       */
-      const clientIdentified =
-        !!this.config.security?.getClientIp && client.ip !== "127.0.0.1";
+    let session = claims.sid
+      ? await this.store.findSessionById(claims.sid)
+      : null;
 
-      const sameClient =
-        clientIdentified &&
-        (client.ip === undefined || session.ip === undefined || client.ip === session.ip) &&
-        (client.userAgent === undefined ||
-          session.userAgent === undefined ||
-          client.userAgent === session.userAgent);
-
-      const isWithinGraceWindow =
-        sameClient &&
-        session.previousRefreshTokenHash &&
-        this.crypto.timingSafeEqual(
-          session.previousRefreshTokenHash,
-          incomingHash,
-        ) &&
-        session.rotatedAt &&
-        Date.now() - session.rotatedAt.getTime() < 30000;
-
-      if (!isWithinGraceWindow) {
-        await this.store.deleteSession(session.id);
-        await this.emit(
-          "security.token_replay",
-          { userId: session.userId, sessionId: session.id },
-          req,
-        );
-        throw new UnauthorizedError(
-          "Refresh token reuse detected. Session revoked for security.",
-        );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!session) {
+        throw new UnauthorizedError("Session has been revoked");
       }
+
+      /*
+       * SECURITY (audit 2026-12-11): refresh() was the one auth path that
+       * never checked session.expiresAt itself. The bundled stores filter
+       * expired sessions out of findSessionById, which made it look
+       * handled — but AuthStore is a published interface, and a custom
+       * store returning the expired row (a plain SELECT by id) let that
+       * session refresh forever. An expired session is dead; the user
+       * signs in again. On success below, expiresAt slides forward by
+       * sessionTtlSec, so an active session's expiry always means
+       * "idle too long", never "created too long ago while in daily use".
+       */
+      if (!this.isSessionLive(session)) {
+        throw new UnauthorizedError("Session has expired");
+      }
+
+      // A token claiming a version the session has not reached was
+      // never issued by this session's rotation chain.
+      if (
+        typeof claims.ver === "number" &&
+        claims.ver > session.refreshVersion
+      ) {
+        throw new UnauthorizedError("Invalid or expired refresh token");
+      }
+
+      /*
+       * Replay detection, with a short grace window for concurrent
+       * refreshes. The window exists because a client that fires two
+       * refreshes at once legitimately presents the same token twice,
+       * and revoking on that logs the user out for a race they did not
+       * cause. It is bounded to one extra use, because each rotation
+       * moves the previous slot along.
+       *
+       * What it must not do is accept a replay from *anybody*: the
+       * window requires the same positively-identified client (same
+       * address and user agent, and `getClientIp` configured — without
+       * it every client looks like 127.0.0.1 and the address leg would
+       * match for anyone who copied the user agent). There the window
+       * stays shut and a previous token is a replay.
+       */
+      if (
+        session.refreshTokenHash &&
+        !this.crypto.timingSafeEqual(session.refreshTokenHash, incomingHash)
+      ) {
+        const clientIdentified =
+          !!this.config.security?.getClientIp && client.ip !== "127.0.0.1";
+
+        const sameClient =
+          clientIdentified &&
+          (client.ip === undefined ||
+            session.ip === undefined ||
+            client.ip === session.ip) &&
+          (client.userAgent === undefined ||
+            session.userAgent === undefined ||
+            client.userAgent === session.userAgent);
+
+        const rotatedAt =
+          session.rotatedAt instanceof Date
+            ? session.rotatedAt
+            : session.rotatedAt
+              ? new Date(session.rotatedAt)
+              : undefined;
+        const isWithinGraceWindow =
+          sameClient &&
+          session.previousRefreshTokenHash &&
+          this.crypto.timingSafeEqual(
+            session.previousRefreshTokenHash,
+            incomingHash,
+          ) &&
+          rotatedAt &&
+          Date.now() - rotatedAt.getTime() < 30000;
+
+        if (!isWithinGraceWindow) {
+          await this.store.deleteSession(session.id);
+          await this.emit(
+            "security.token_replay",
+            { userId: session.userId, sessionId: session.id },
+            req,
+          );
+          throw new UnauthorizedError(
+            "Refresh token reuse detected. Session revoked for security.",
+          );
+        }
+      }
+
+      const user = await this.store.findUserById(session.userId);
+      if (!user) throw new UnauthorizedError("User no longer exists");
+
+      const nextVersion = session.refreshVersion + 1;
+      const newRefreshJwt = this.jwt.sign({
+        sub: user.id,
+        sid: session.id,
+        type: "refresh",
+        ver: nextVersion,
+        expInSec: this.config.session?.refreshTokenTtlSec ?? 30 * 24 * 3600,
+      });
+
+      const newSessionToken = this.crypto.randomToken(32);
+      const newSessionHash = this.crypto.hash(newSessionToken);
+      const newRefreshHash = this.crypto.hash(newRefreshJwt);
+
+      const sessionTtlSec =
+        this.config.session?.sessionTtlSec ?? 30 * 24 * 3600;
+      const updates: Partial<AuthSession> = {
+        sessionTokenHash: newSessionHash,
+        previousRefreshTokenHash: session.refreshTokenHash,
+        refreshTokenHash: newRefreshHash,
+        rotatedAt: new Date(),
+        refreshVersion: nextVersion,
+        // Slide the session expiry with the refresh (see above). A
+        // session with no expiresAt keeps none — isSessionLive treats
+        // those as live by design, and inventing an expiry here would
+        // start killing them.
+        ...(session.expiresAt
+          ? { expiresAt: new Date(Date.now() + sessionTtlSec * 1000) }
+          : {}),
+        lastSeenAt: new Date(),
+        ip: client.ip ?? session.ip,
+        userAgent: client.userAgent ?? session.userAgent,
+      };
+
+      let updatedSession: AuthSession | null;
+      if (this.store.rotateSession) {
+        updatedSession = await this.store.rotateSession(
+          session.id,
+          {
+            refreshVersion: session.refreshVersion,
+            refreshTokenHash: session.refreshTokenHash,
+          },
+          updates,
+        );
+        if (!updatedSession) {
+          // Another rotation won. Re-read and let the loop judge this
+          // token against the new state (grace retry or replay).
+          session = await this.store.findSessionById(session.id);
+          continue;
+        }
+      } else {
+        updatedSession = await this.store.updateSession(session.id, updates);
+      }
+
+      return this.buildAuthResult(
+        user,
+        updatedSession,
+        newSessionToken,
+        newRefreshJwt,
+      );
     }
 
-    const user = await this.store.findUserById(session.userId);
-    if (!user) throw new UnauthorizedError("User no longer exists");
-
-    const nextVersion = session.refreshVersion + 1;
-    const newRefreshJwt = this.jwt.sign({
-      sub: user.id,
-      sid: session.id,
-      type: "refresh",
-      ver: nextVersion,
-      expInSec: this.config.session?.refreshTokenTtlSec ?? 30 * 24 * 3600,
-    });
-
-    const newSessionToken = this.crypto.randomToken(32);
-    const newSessionHash = this.crypto.hash(newSessionToken);
-    const newRefreshHash = this.crypto.hash(newRefreshJwt);
-
-    const sessionTtlSec = this.config.session?.sessionTtlSec ?? 30 * 24 * 3600;
-    const updatedSession = await this.store.updateSession(session.id, {
-      sessionTokenHash: newSessionHash,
-      previousRefreshTokenHash: session.refreshTokenHash,
-      refreshTokenHash: newRefreshHash,
-      rotatedAt: new Date(),
-      refreshVersion: nextVersion,
-      // Slide the session expiry with the refresh (see above). A
-      // session with no expiresAt keeps none — isSessionLive treats
-      // those as live by design, and inventing an expiry here would
-      // start killing them.
-      ...(session.expiresAt
-        ? { expiresAt: new Date(Date.now() + sessionTtlSec * 1000) }
-        : {}),
-      lastSeenAt: new Date(),
-      ip: client.ip ?? session.ip,
-      userAgent: client.userAgent ?? session.userAgent,
-    });
-
-    return this.buildAuthResult(
-      user,
-      updatedSession,
-      newSessionToken,
-      newRefreshJwt,
+    // Both attempts lost the CAS race: the token has been rotated at
+    // least twice since it was presented. Treat as reuse.
+    if (session) {
+      await this.store.deleteSession(session.id);
+      await this.emit(
+        "security.token_replay",
+        { userId: session.userId, sessionId: session.id },
+        req,
+      );
+    }
+    throw new UnauthorizedError(
+      "Refresh token reuse detected. Session revoked for security.",
     );
   }
 
@@ -2806,8 +2920,9 @@ export class Auth {
     value: string,
     opts: { maxAge: number; httpOnly?: boolean },
   ): string {
-    const secure =
-      this.config.cookies?.secure ?? process.env.NODE_ENV === "production";
+    // Secure by default outside explicit development/test: unset
+    // NODE_ENV used to produce non-Secure session cookies.
+    const secure = this.config.cookies?.secure ?? isProductionLike();
     const sameSite = this.config.cookies?.sameSite ?? "Lax";
     const path = this.config.cookies?.path ?? "/";
 
@@ -3230,7 +3345,58 @@ export class AuthPasskey {
     return this.auth.config.passkeys;
   }
 
-  async generateRegistrationOptions(userId: string) {
+  /*
+   * Enrolment is bound to an authenticated session, not to a user id
+   * parameter. Before, generate/verify took only `userId`: any route
+   * that passed a client-supplied id (the obvious way to wire this
+   * up) let an attacker enrol their own passkey on a victim's
+   * account and sign in as them forever. Now the caller passes the
+   * request, the session must belong to `userId`, the challenge
+   * records the session id, and verification must come from that
+   * same session. Recent authentication is also required by default
+   * (passkeys.requireRecentAuth): a hijacked session should not
+   * silently mint a permanent credential.
+   *
+   * Trusted server-side provisioning that never takes the user id
+   * from the client can opt out with
+   * `passkeys.allowUnboundRegistration: true`.
+   */
+  private async requireEnrolmentSession(
+    userId: string,
+    req?: Request,
+  ): Promise<string | undefined> {
+    if (!req) {
+      if (this.rpConfig.allowUnboundRegistration) return undefined;
+      throw new UnauthorizedError(
+        "Passkey enrolment requires the authenticated session request: " +
+          "pass req to generateRegistrationOptions/verifyRegistration, " +
+          "or set passkeys.allowUnboundRegistration for trusted server-side provisioning.",
+      );
+    }
+    const authState = await this.auth.getSession(req, {
+      autoRefresh: false,
+    });
+    if (!authState) throw new UnauthorizedError("Sign in first");
+    if (authState.user.id !== userId) {
+      throw new ForbiddenError(
+        "Passkey enrolment session does not belong to this user",
+      );
+    }
+    if (this.rpConfig.requireRecentAuth !== false) {
+      const windowMs =
+        (this.auth.config.security?.recentAuthWindowSec ?? 600) * 1000;
+      const last = authState.session.lastAuthenticatedAt;
+      if (!last || Date.now() - new Date(last).getTime() > windowMs) {
+        throw new SecurityReauthRequiredError(
+          "Recent authentication required to enrol a passkey",
+        );
+      }
+    }
+    return authState.session.id;
+  }
+
+  async generateRegistrationOptions(userId: string, req?: Request) {
+    const sessionId = await this.requireEnrolmentSession(userId, req);
     const user = await this.auth.store.findUserById(userId);
     if (!user) throw new AuthError("User not found", 404);
 
@@ -3257,6 +3423,7 @@ export class AuthPasskey {
       challenge: options.challenge,
       type: "registration",
       userId: user.id,
+      sessionId,
       expiresAt: new Date(Date.now() + 300 * 1000),
     });
 
@@ -3268,8 +3435,14 @@ export class AuthPasskey {
     response: RegistrationResponseJSON,
     expectedChallenge: string,
     name?: string,
+    req?: Request,
   ) {
-    const challengeData = await this.auth.challengeStore.get(expectedChallenge);
+    // Spend the challenge atomically where the store supports it, so
+    // two concurrent verifications cannot both enrol from one
+    // challenge. Fall back to get+delete for older custom stores.
+    const challengeData = this.auth.challengeStore.consume
+      ? await this.auth.challengeStore.consume(expectedChallenge)
+      : await this.auth.challengeStore.get(expectedChallenge);
     if (
       !challengeData ||
       challengeData.type !== "registration" ||
@@ -3277,7 +3450,18 @@ export class AuthPasskey {
     ) {
       throw new AuthError("Passkey challenge expired or invalid", 400);
     }
-    await this.auth.challengeStore.delete(expectedChallenge);
+    if (!this.auth.challengeStore.consume) {
+      await this.auth.challengeStore.delete(expectedChallenge);
+    }
+    // The session that finishes enrolment must be the session that
+    // started it. A challenge minted for one session presented by
+    // another (even for the same user) is refused.
+    const sessionId = await this.requireEnrolmentSession(userId, req);
+    if (challengeData.sessionId && challengeData.sessionId !== sessionId) {
+      throw new ForbiddenError(
+        "Passkey enrolment must finish in the session that started it",
+      );
+    }
 
     const verification = await verifyRegistrationResponse({
       response,
@@ -3293,6 +3477,17 @@ export class AuthPasskey {
     const { registrationInfo } = verification;
     const legacyInfo = registrationInfo as any;
     const cred = legacyInfo.credential ?? registrationInfo;
+
+    // A credential id already registered to someone else must not be
+    // re-enrolled (or silently upserted) under this user.
+    const existing = await this.auth.store.findPasskeyById(
+      cred.id ?? legacyInfo.credentialID,
+    );
+    if (existing && existing.userId !== userId) {
+      throw new ForbiddenError(
+        "This passkey is already registered to another account",
+      );
+    }
 
     await this.auth.store.savePasskey({
       id: cred.id ?? legacyInfo.credentialID,

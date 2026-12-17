@@ -1,4 +1,5 @@
 import { createMailer } from "../types/mail";
+import { isExplicitNonProduction } from "../types/env_mode";
 
 export interface AppTemplates {
   welcome: {
@@ -15,7 +16,10 @@ declare module "../types/mail" {
 
 export const mailer = createMailer({
   defaultFrom: "Yatta App <hello@yatta.dev>",
-  mode: process.env.NODE_ENV === "production" ? "smtp" : "terminal",
+  // Terminal mode prints mail (magic links included) to the log, so
+  // it is explicit development/test only. Unset NODE_ENV is
+  // production-like and uses smtp.
+  mode: isExplicitNonProduction() ? "terminal" : "smtp",
 });
 
 mailer.registerLayout(

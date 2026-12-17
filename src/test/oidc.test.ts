@@ -13,6 +13,7 @@ describe("OpenID Connect", () => {
     resolveUser: async () => "user-1",
   });
   oauth.registerClient({
+    trusted: true, // first-party: consent page tested separately
     id: "web-app",
     secret: "s3cret",
     redirectUris: ["http://localhost:3000/callback"],

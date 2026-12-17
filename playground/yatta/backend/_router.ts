@@ -32,7 +32,7 @@ function resolveApi(module: Record<string, unknown>): any {
 }
 
 export async function routers(req: Request, server: any): Promise<Response> {
-  if (process.env.NODE_ENV !== "production") throttledReload(fileRouter);
+  if (process.env.NODE_ENV === "development") throttledReload(fileRouter);
 
   let match = fileRouter.match(req);
   let basePath: string | undefined;

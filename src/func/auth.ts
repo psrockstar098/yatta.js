@@ -11,6 +11,7 @@ import {
 import { db } from "./db";
 import { mailer } from "./mail";
 import { peerAddress } from "./peer";
+import { isExplicitNonProduction } from "../types/env_mode";
 
 // ── Persistent SQLite Auth Store ──────────────────────────────────────────
 
@@ -79,6 +80,34 @@ export class SQLiteAuthStore implements AuthStore {
     const row = db.sessions.updateById(id, updates as any);
     if (!row) throw new Error("Session not found");
     return this.toSession(row);
+  }
+
+
+  /**
+   * Atomic refresh rotation: one conditional UPDATE keyed on the
+   * version (and hash) the caller read. Two concurrent refreshes of
+   * the same token race here; exactly one matches, the other gets
+   * null and is handled as a grace-window retry or a replay.
+   */
+  async rotateSession(
+    id: string,
+    expected: { refreshVersion: number; refreshTokenHash?: string },
+    updates: Partial<AuthSession>,
+  ): Promise<AuthSession | null> {
+    const where: Record<string, unknown> = {
+      id,
+      refreshVersion: expected.refreshVersion,
+    };
+    if (expected.refreshTokenHash !== undefined) {
+      where.refreshTokenHash = expected.refreshTokenHash;
+    }
+    const { changes } = db.sessions.update({
+      where: where as any,
+      data: updates as any,
+    });
+    if (changes !== 1) return null;
+    const row = db.sessions.findById(id);
+    return row ? this.toSession(row) : null;
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -265,6 +294,14 @@ export class SQLiteAuthStore implements AuthStore {
   private toSession(row: any): AuthSession {
     return {
       ...row,
+      // Nullable rotation columns: undefined, not null, and rotatedAt
+      // is a Date (the grace-window check calls getTime() on it; the
+      // raw string from SQLite would have thrown).
+      refreshTokenHash: row.refreshTokenHash ?? undefined,
+      previousRefreshTokenHash: row.previousRefreshTokenHash ?? undefined,
+      rotatedAt: row.rotatedAt ? new Date(row.rotatedAt) : undefined,
+      deviceId: row.deviceId ?? undefined,
+      deviceName: row.deviceName ?? undefined,
       expiresAt: new Date(row.expiresAt),
       lastSeenAt: new Date(row.lastSeenAt),
       lastAuthenticatedAt: new Date(row.lastAuthenticatedAt),
@@ -314,10 +351,15 @@ export class SQLiteAuthStore implements AuthStore {
 
 const AUTH_SECRET = process.env.AUTH_SECRET;
 if (!AUTH_SECRET) {
-  if (process.env.NODE_ENV === "production") {
+  // Fail closed: the insecure fallback is explicit development/test
+  // only. Unset NODE_ENV used to fall through to it, so a production
+  // deploy that forgot both variables signed JWTs with a known secret.
+  if (!isExplicitNonProduction()) {
     throw new Error(
-      "AUTH_SECRET environment variable is required in production. " +
-      "Generate one with: openssl rand -base64 32"
+      "AUTH_SECRET environment variable is required outside explicit " +
+      "development/test (unset NODE_ENV counts as production). " +
+      "Generate one with: openssl rand -base64 32, " +
+      "or set NODE_ENV=development for local development."
     );
   }
   console.warn(

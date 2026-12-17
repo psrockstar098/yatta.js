@@ -15,7 +15,10 @@ declare module "yatta.js/mail" {
 
 export const mailer = createMailer({
   defaultFrom: process.env.MAIL_FROM || "Yatta App <hello@localhost>",
-  mode: process.env.NODE_ENV === "production" ? "smtp" : "terminal",
+  mode:
+    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test"
+      ? "terminal"
+      : "smtp",
 });
 
 mailer.registerLayout(

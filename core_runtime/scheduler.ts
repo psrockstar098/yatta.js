@@ -29,7 +29,12 @@ let fleetDevSecret: string | null = null;
 
 function ensureFleetSigningSecret(): void {
   if (process.env.STORAGE_SECRET?.trim()) return;
-  if (process.env.NODE_ENV === "production") return;
+  // Fail closed: only explicit development/test mints an ephemeral
+  // fleet secret. Unset NODE_ENV is production-like. (Inlined rather
+  // than imported from src/types/env_mode: core_runtime stays
+  // independent of src/.)
+  const mode = (process.env.NODE_ENV ?? "").trim().toLowerCase();
+  if (mode !== "development" && mode !== "dev" && mode !== "test") return;
   if (!fleetDevSecret) {
     fleetDevSecret = randomBytes(32).toString("hex");
     process.env.STORAGE_SECRET = fleetDevSecret;
@@ -191,9 +196,75 @@ export interface ManagedWorker {
   epoch: number;
 }
 
+
+/*
+ * Env a fleet worker thread inherits: an allowlist, not the host's
+ * whole process.env.
+ *
+ * Before, spawn spread `...process.env`, so every fleet thread held
+ * every host secret (AUTH_SECRET, database URLs, API keys). Tenant
+ * graphs are supposed to see only their own subsystem `env` (see
+ * moduleGraph.ts), but when Bun.ModuleGraph is unavailable the graph
+ * fallback shares the worker's module registry — and its
+ * process.env — so tenant code could read the host's secrets
+ * directly. The allowlist closes that chain.
+ *
+ * What crosses: mode (NODE_ENV/YATTA_ENV), locale/TZ, PATH/HOME and
+ * temp dirs (subprocesses and native tooling), and STORAGE_SECRET —
+ * the one secret fleet code legitimately needs, so a URL signed in a
+ * worker verifies on the host (ensureFleetSigningSecret). Everything
+ * else a subsystem needs belongs in its own `env` definition; a
+ * subsystem that truly needs a host variable names it via
+ * SchedulerOptions.envAllowlist or YATTA_FLEET_ENV_ALLOW.
+ */
+const FLEET_ENV_ALLOWLIST = [
+  "NODE_ENV",
+  "YATTA_ENV",
+  "TZ",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "STORAGE_SECRET",
+] as const;
+
+export function fleetWorkerEnv(
+  extraAllowlist: string[] = [],
+  source: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const fromEnv = (source.YATTA_FLEET_ENV_ALLOW ?? "")
+    .split(",")
+    .map((key) => key.trim())
+    .filter(Boolean);
+  const allowed = new Set<string>([
+    ...FLEET_ENV_ALLOWLIST,
+    ...fromEnv,
+    ...extraAllowlist,
+  ]);
+  const out: Record<string, string> = {};
+  for (const key of allowed) {
+    const value = source[key];
+    if (value !== undefined) out[key] = value;
+  }
+  out.YATTA_FLEET_THREAD = "1";
+  return out;
+}
+
 export interface SchedulerOptions {
   cpuWorkers?: number;
   ioWorkers?: number;
+  /**
+   * Extra host env keys fleet workers may inherit, beyond the
+   * built-in allowlist (mode/locale/PATH and STORAGE_SECRET — see
+   * fleetWorkerEnv). Name keys explicitly, e.g.
+   * `envAllowlist: ["DATABASE_URL"]`. Equivalent env:
+   * YATTA_FLEET_ENV_ALLOW=DATABASE_URL,APP_URL.
+   */
+  envAllowlist?: string[];
   /**
    * Default per-task execution deadline in milliseconds.
    * Individual subsystems may override via `SubsystemDefinition.timeoutMs`.
@@ -237,9 +308,12 @@ export class HardwareAwareScheduler {
   /** Round-robin cursor per graph for fast dispatch. */
   private roundRobinCursor = new Map<string, number>();
 
+  private envAllowlist: string[];
+
   constructor(options?: SchedulerOptions) {
     this.topology = this.computeTopology(options);
     this.defaultTaskTimeoutMs = options?.taskTimeoutMs ?? 30_000;
+    this.envAllowlist = options?.envAllowlist ?? [];
   }
 
   public computeTopology(options?: SchedulerOptions): HardwareTopology {
@@ -350,7 +424,10 @@ export class HardwareAwareScheduler {
        * identical lines per thread on a multi-worker fleet read as accidental
        * re-bootstrapping. See src/test/boot_warning.test.ts.
        */
-      env: { ...process.env, YATTA_FLEET_THREAD: "1" },
+      // Allowlisted env, not the host's whole process.env: fleet
+      // threads host tenant graphs, and secrets must not ride along
+      // (see fleetWorkerEnv).
+      env: fleetWorkerEnv(this.envAllowlist),
     });
 
     const managed: ManagedWorker = {

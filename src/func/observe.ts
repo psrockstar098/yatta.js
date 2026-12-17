@@ -4,6 +4,7 @@
 // what a scaffolded project gets.
 
 import { createObserver } from "../types/observe";
+import { isExplicitDevelopment, isExplicitNonProduction } from "../types/env_mode";
 
 export const observer = createObserver({
   service: "yatta",
@@ -13,11 +14,13 @@ export const observer = createObserver({
   logLevel: "debug",
 
   // Served by src/main.ts on the observer's own paths.
-  dashboard: process.env.NODE_ENV !== "production",
+  // Fail closed: only explicit development gets the dashboard.
+  // Unset NODE_ENV used to count as development here.
+  dashboard: isExplicitDevelopment(),
 
   // Process and event-loop metrics, off in production by default because
   // they cost a background sample every ten seconds.
-  runtimeMetrics: process.env.NODE_ENV !== "production",
+  runtimeMetrics: isExplicitNonProduction(),
 });
 
 /**

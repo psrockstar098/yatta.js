@@ -410,7 +410,7 @@ function resolveApi(module: Record<string, unknown>): any {
 }
 
 export async function routers(req: Request, server: any): Promise<Response> {
-  if (process.env.NODE_ENV !== "production") throttledReload(getFileRouter());
+  if (process.env.NODE_ENV === "development") throttledReload(getFileRouter());
 
   let match = getFileRouter().match(req);
   let basePath: string | undefined;
@@ -485,7 +485,7 @@ const TEMPLATE_PKG = (name: string) =>
       private: true,
       type: "module",
       scripts: {
-        dev: "bun --watch yatta/main.ts",
+        dev: "NODE_ENV=development bun --watch yatta/main.ts",
         start: "bun yatta/main.ts",
         check: "bun x tsc --noEmit",
       },
@@ -524,8 +524,17 @@ export const schema = {
     userId: col.text().references("users.id", { onDelete: "CASCADE" }),
     sessionTokenHash: col.text().unique(),
     refreshTokenHash: col.text().nullable(),
+    // Rotation bookkeeping. These columns were missing, so the ORM
+    // silently dropped previousRefreshTokenHash/rotatedAt on write
+    // and refresh-token reuse detection never saw them after a
+    // restart (or at all, through the SQLite store). autoMigrate
+    // adds them to existing databases on open.
+    previousRefreshTokenHash: col.text().nullable(),
+    rotatedAt: col.date().nullable(),
     expiresAt: col.date(),
     refreshVersion: col.integer().default(0),
+    deviceId: col.text().nullable(),
+    deviceName: col.text().nullable(),
     userAgent: col.text().nullable(),
     ip: col.text().nullable(),
     lastSeenAt: col.createdAt(),
@@ -616,7 +625,12 @@ declare module "yatta.js/mail" {
 
 export const mailer = createMailer({
   defaultFrom: process.env.MAIL_FROM || "Yatta App <hello@localhost>",
-  mode: process.env.NODE_ENV === "production" ? "smtp" : "terminal",
+  // Terminal prints mail (magic links included): explicit
+  // development/test only. Unset NODE_ENV is production-like.
+  mode:
+    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test"
+      ? "terminal"
+      : "smtp",
 });
 
 mailer.registerLayout(
@@ -777,11 +791,14 @@ export const observer = createObserver({
   logLevel: process.env.NODE_ENV === "production" ? "warn" : "info",
 
   // Serve the dashboard. Off by default so it cannot leak in production.
-  dashboard: process.env.NODE_ENV !== "production",
+  // Fail closed: only explicit development gets the dashboard.
+  // Unset NODE_ENV used to count as development here.
+  dashboard: process.env.NODE_ENV === "development",
 
   // Process memory, CPU and event-loop delay. Sampled on a timer, so it is on
   // while developing and off in production unless you turn it on.
-  runtimeMetrics: process.env.NODE_ENV !== "production",
+  runtimeMetrics:
+    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test",
   runtimeSampleMs: 10_000,
 
   // Only queries slower than this are kept in the slow-query list.
@@ -1106,7 +1123,9 @@ api.onError((error, ctx) => {
   return Response.json(
     {
       error:
-        status === 500 && process.env.NODE_ENV === "production"
+        status === 500 &&
+          process.env.NODE_ENV !== "development" &&
+          process.env.NODE_ENV !== "test"
           ? "Internal Server Error"
           : (error as Error).message,
     },
@@ -1258,6 +1277,34 @@ export class SQLiteAuthStore implements AuthStore {
     return this.toSession(row);
   }
 
+
+  /**
+   * Atomic refresh rotation: one conditional UPDATE keyed on the
+   * version (and hash) the caller read. Two concurrent refreshes of
+   * the same token race here; exactly one matches, the other gets
+   * null and is handled as a grace-window retry or a replay.
+   */
+  async rotateSession(
+    id: string,
+    expected: { refreshVersion: number; refreshTokenHash?: string },
+    updates: Partial<AuthSession>,
+  ): Promise<AuthSession | null> {
+    const where: Record<string, unknown> = {
+      id,
+      refreshVersion: expected.refreshVersion,
+    };
+    if (expected.refreshTokenHash !== undefined) {
+      where.refreshTokenHash = expected.refreshTokenHash;
+    }
+    const { changes } = db.sessions.update({
+      where: where as any,
+      data: updates as any,
+    });
+    if (changes !== 1) return null;
+    const row = db.sessions.findById(id);
+    return row ? this.toSession(row) : null;
+  }
+
   async deleteSession(id: string): Promise<void> {
     db.sessions.deleteById(id);
   }
@@ -1402,6 +1449,11 @@ export class SQLiteAuthStore implements AuthStore {
   private toSession(row: any): AuthSession {
     return {
       ...row,
+      refreshTokenHash: row.refreshTokenHash ?? undefined,
+      previousRefreshTokenHash: row.previousRefreshTokenHash ?? undefined,
+      rotatedAt: row.rotatedAt ? new Date(row.rotatedAt) : undefined,
+      deviceId: row.deviceId ?? undefined,
+      deviceName: row.deviceName ?? undefined,
       expiresAt: new Date(row.expiresAt),
       lastSeenAt: new Date(row.lastSeenAt),
       lastAuthenticatedAt: new Date(row.lastAuthenticatedAt),
@@ -1440,8 +1492,23 @@ export class SQLiteAuthStore implements AuthStore {
   }
 }
 
+// Fail closed: the known fallback secret is explicit development/test
+// only. Unset NODE_ENV counts as production and refuses to boot.
+const AUTH_SECRET =
+  process.env.AUTH_SECRET ||
+  (process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test"
+    ? "change-me-to-a-real-32-char-secret"
+    : "");
+if (!AUTH_SECRET) {
+  throw new Error(
+    "AUTH_SECRET is required outside explicit development/test. " +
+      "Generate one with: openssl rand -base64 32, " +
+      "or set NODE_ENV=development for local development.",
+  );
+}
+
 export const auth = createAuth({
-  secret: process.env.AUTH_SECRET || "change-me-to-a-real-32-char-secret",
+  secret: AUTH_SECRET,
   store: new SQLiteAuthStore(),
   email: {
     mailer,
@@ -1458,7 +1525,9 @@ export const auth = createAuth({
     // emailVerificationRequired, no session is issued, and the verification
     // email goes nowhere because the mailer has no real transport. Turn it on
     // in production once you have a working mailer.
-    allowUnverifiedSession: process.env.NODE_ENV === "production" ? false : true,
+    // Explicit development only: unset NODE_ENV is production-like
+    // and must not issue sessions to unverified accounts.
+    allowUnverifiedSession: process.env.NODE_ENV === "development",
 
     /*
      * Without this every request is seen as 127.0.0.1 and the per-IP rate limits
@@ -1611,7 +1680,7 @@ export default async function routers(
   // A *new* file is picked up; an *edited* one is not, because import() caches the
   // module. Use "bun run dev" (bun --watch) for edits — the two are not
   // interchangeable, and the distinction is not otherwise visible.
-  if (process.env.NODE_ENV !== "production") throttledReload(router);
+  if (process.env.NODE_ENV === "development") throttledReload(router);
 
   // 4. Match the route.
   let match = router.match(req);
@@ -2503,7 +2572,7 @@ function wireUpProjectPackage(root: string, skipDependency = false): {
   const devIsStock = scripts.dev === undefined || STOCK.test(scripts.dev.trim());
 
   if (devIsStock) {
-    scripts.dev = "bun --watch yatta/main.ts";
+    scripts.dev = "NODE_ENV=development bun --watch yatta/main.ts";
     result.devUpdated = true;
   }
 

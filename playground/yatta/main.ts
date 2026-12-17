@@ -77,7 +77,7 @@ const server = Bun.serve({
 
   websocket: realtime.websocket,
 
-  development: process.env.NODE_ENV !== "production",
+  development: process.env.NODE_ENV === "development",
 
   error(err) {
     console.error("[server:error]", err);

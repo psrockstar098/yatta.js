@@ -1,6 +1,7 @@
 export { FrameworkRuntime, createRuntime, type RuntimeConfig } from "./runtime";
 export {
   HardwareAwareScheduler,
+  fleetWorkerEnv,
   type FleetHealth,
   WorkerCrashError,
   TaskTimeoutError,

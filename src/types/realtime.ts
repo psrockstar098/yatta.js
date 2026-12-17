@@ -1651,6 +1651,57 @@ export interface RealtimeHandlers<TData = Record<string, unknown>> {
   ) => void | Promise<void>;
 }
 
+
+/**
+ * Topic prefixes that name a private audience. A topic starting with
+ * one of these is never public by default: `user:<id>` is one person's
+ * feed, `admin`/`private:`/`dm:` say what they are. The list is a
+ * floor, not a proof — an app with private topics under other names
+ * needs its own `authorize.join`.
+ */
+const PRIVATE_TOPIC_RE =
+  /^(user|users|account|accounts|admin|private|dm|direct|inbox|org|organization|tenant|session|auth|internal|system)([:/._-]|$)/i;
+
+/** True when a topic names a private audience by convention. */
+export function isPrivateTopic(topic: string): boolean {
+  return PRIVATE_TOPIC_RE.test(topic.trim());
+}
+
+/**
+ * The no-guard default for topic joins.
+ *
+ * Allowed: `global`, `public:`/`public/` topics, explicitly listed
+ * public prefixes, and the client's own `user:<userId>` topic
+ * (including subtopics like `user:<userId>:notifications`). Other
+ * private-looking topics are refused. Non-private topics (a plain
+ * `room:101`, `orders`) stay joinable at the engine level for
+ * compatibility — the shipped `/realtime` export is stricter and
+ * allowlists. Apps that publish private data to non-private-looking
+ * names must set `authorize.join`; no name check can know that.
+ */
+export function defaultTopicJoinAllowed(
+  userId: unknown,
+  topic: string,
+  publicTopics?: string[],
+): boolean {
+  const name = topic.trim();
+  if (!name) return false;
+  if (name === "global") return true;
+  if (name.startsWith("public:") || name.startsWith("public/")) return true;
+  if (publicTopics?.some((prefix) => prefix && name.startsWith(prefix))) {
+    return true;
+  }
+  if (typeof userId === "string" && userId) {
+    const own = `user:${userId}`;
+    if (name === own || name.startsWith(`${own}:`) || name.startsWith(`${own}/`)) {
+      return true;
+    }
+    const ownSlash = `user/${userId}`;
+    if (name === ownSlash || name.startsWith(`${ownSlash}/`)) return true;
+  }
+  return !isPrivateTopic(name);
+}
+
 /**
  * Top-level configuration for {@link RealtimeServer} / {@link createRealtime}.
  * All fields are optional — a zero-config instance works out of the box.
@@ -1692,6 +1743,23 @@ export interface RealtimeConfig<TData = Record<string, unknown>> {
       client: SocketClient<TData>,
       topic: string,
     ) => boolean | Promise<boolean>;
+    /**
+     * Topic prefixes any authenticated client may join without a
+     * `join` guard, e.g. `["room:", "lobby"]`. Without a guard the
+     * default is: `global`, `public:`/`public/` topics, the client's
+     * own `user:<userId>` topic (when `client.data.userId` is set),
+     * and these prefixes. Private-looking topics (`user:<someone
+     * else>`, `admin`, `private:`, `dm:`, `account:`, `org:`, ...)
+     * are refused — before, no guard meant any signed-in user could
+     * subscribe to any of them and read whatever the server published
+     * there.
+     */
+    publicTopics?: string[];
+    /**
+     * Restore the old behaviour: no `join` guard means every topic is
+     * joinable. Only for apps where every topic is genuinely public.
+     */
+    allowAnyTopic?: boolean;
     send?: (
       client: SocketClient<TData>,
       event: string,
@@ -1862,7 +1930,8 @@ export class RealtimeServer<TData = Record<string, unknown>> {
 
   /**
    * Runs the `authorize.join` guard from config against a client/topic pair.
-   * Returns `true` (permitted) if no join guard is configured.
+   * With no guard configured, private-looking topics are refused by
+   * default (see `authorize.publicTopics` / `allowAnyTopic`).
    *
    * @param client The socket client attempting to subscribe.
    * @param topic Topic name being joined.
@@ -1874,7 +1943,12 @@ export class RealtimeServer<TData = Record<string, unknown>> {
     if (this.config.authorize?.join) {
       return await this.config.authorize.join(client, topic);
     }
-    return true;
+    if (this.config.authorize?.allowAnyTopic) return true;
+    return defaultTopicJoinAllowed(
+      (client.data as { userId?: unknown } | undefined)?.userId,
+      topic,
+      this.config.authorize?.publicTopics,
+    );
   }
 
   /**
@@ -2039,7 +2113,7 @@ export class RealtimeServer<TData = Record<string, unknown>> {
        * client, so the guard receives a data-only client (id + data); guards
        * must only read `client.data`. A throwing guard denies, fail-closed.
        */
-      if (this.config.authorize?.join) {
+      {
         const sseClient = {
           id: `sse-${crypto.randomUUID()}`,
           data: mergedData,

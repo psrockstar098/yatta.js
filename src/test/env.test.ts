@@ -107,7 +107,8 @@ describe("Env — an ephemeral secret", () => {
   });
 
   it("is refused in a cluster even with NODE_ENV unset", () => {
-    // A missing NODE_ENV defaults to development, which is where the gap was widest.
+    // Fail closed: a missing NODE_ENV is production-like, not
+    // development, so the secret is required outright.
     withEnv({
       NODE_ENV: undefined,
       STORAGE_SECRET: undefined,
@@ -115,7 +116,12 @@ describe("Env — an ephemeral secret", () => {
       PORT: undefined,
     });
 
-    expect(() => loadEnv()).toThrow(/ephemeral/);
+    expect(() => loadEnv()).toThrow(/STORAGE_SECRET is required/);
+  });
+
+  it("treats unset NODE_ENV as production, not development", () => {
+    withEnv(baseline({ NODE_ENV: undefined, AUTH_SECRET: "x".repeat(32) }));
+    expect(loadEnv().NODE_ENV).toBe("production");
   });
 
   it("is allowed in development, where a restart is cheap", () => {

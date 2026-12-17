@@ -13,11 +13,17 @@
 // in gets a 401 and learns nothing — not even the tool names. Auth tables
 // are never exposed, whatever their spelling (see SENSITIVE_COLLECTIONS).
 //
-// One honest limit: any signed-in user can use the collection tools. Row
-// level rules ("this user may only touch their own rows") belong in a
-// registered function, which receives the user id and can refuse, or in
-// `authorize`. If the data must not be readable by every signed-in user,
-// set MCP_ENABLED=0.
+// Read vs write: the shipped router wiring (routerHelper) lets any
+// signed-in user call the read tools (list/get) once MCP_ENABLED=1,
+// but the write tools (create/update/delete) require an admin role, an
+// `mcp:write`/`mcp:admin` OAuth scope, or the operator's explicit
+// MCP_ALLOW_WRITE_FOR_ALL=1 acknowledgement — and are not even listed
+// for callers who may not use them. MCP_REQUIRE_ADMIN=1 tightens reads
+// to admins too. Direct createMCPHandler users get the same machinery
+// via `resolvePrincipal` + `canWrite`; without them, behaviour is the
+// old one (any resolved user, `authorize` decides per call). Row-level
+// rules ("this user may only touch their own rows") still belong in a
+// registered function or in `authorize`.
 
 /**
  * The slice of a database collection MCP needs.
@@ -132,6 +138,32 @@ export function surfaceFromTables(
   return { tables: kept, functions };
 }
 
+/** Who is calling: a user id plus whatever roles/scopes prove privilege. */
+export interface McpPrincipal {
+  userId: string;
+  roles?: string[];
+  scopes?: string[];
+}
+
+/** Write actions on a collection (everything that is not list/get). */
+export const MCP_WRITE_ACTIONS: ReadonlySet<CollectionAction> = new Set([
+  "create",
+  "update",
+  "delete",
+]);
+
+/**
+ * The shipped write gate: an admin role, or an OAuth scope that names
+ * MCP writes. `*` counts (an unrestricted token), as does `mcp:*`.
+ */
+export function mcpPrincipalCanWrite(principal: McpPrincipal): boolean {
+  if (principal.roles?.includes("admin")) return true;
+  const scopes = principal.scopes ?? [];
+  return scopes.some((scope) =>
+    ["mcp:write", "mcp:admin", "mcp:*", "*"].includes(scope),
+  );
+}
+
 export interface McpOptions {
   /**
    * Finds the signed-in user for a request, or null when nobody is signed
@@ -139,6 +171,22 @@ export interface McpOptions {
    * null is answered 401 before any tool name is revealed.
    */
   resolveUser: (req: Request) => Promise<string | null>;
+  /**
+   * Richer alternative to `resolveUser`: also report roles/scopes, so
+   * `canWrite` and `authorize` can tell an admin from any signed-in
+   * user. When set, it wins over `resolveUser`.
+   */
+  resolvePrincipal?: (
+    req: Request,
+  ) => Promise<McpPrincipal | null>;
+  /**
+   * May this principal use the write tools (create/update/delete)?
+   * When set and it returns false, write tools are omitted from
+   * tools/list and refused on call; read tools stay available. The
+   * shipped router passes the admin/scope gate above. Unset keeps the
+   * old behaviour (writes listed for everyone, `authorize` decides).
+   */
+  canWrite?: (principal: McpPrincipal) => boolean;
   /**
    * The app surface, read fresh on every request, so a collection added
    * later shows up without a restart.
@@ -156,6 +204,8 @@ export interface McpOptions {
     userId: string;
     collection: string;
     action: CollectionAction;
+    roles?: string[];
+    scopes?: string[];
   }) => Promise<boolean> | boolean;
   /**
    * Browser origins allowed to call /mcp, like `["https://app.example.com"]`.
@@ -272,6 +322,8 @@ function collectionTools(
   name: string,
   table: McpTable,
   authorize: McpOptions["authorize"],
+  principal: McpPrincipal,
+  writeAllowed: boolean,
 ): ToolDef[] {
   const pk = table.primaryKeyColumn ?? "id";
   // Truncate to ensure prefixes like `delete_` (7 chars) stay within MAX_TOOL_NAME
@@ -286,7 +338,21 @@ function collectionTools(
     action: CollectionAction,
     fn: () => Promise<T> | T,
   ): Promise<T> {
-    if (authorize && !(await authorize({ userId, collection: name, action }))) {
+    if (MCP_WRITE_ACTIONS.has(action) && !writeAllowed) {
+      throw new ToolError(
+        `Not allowed to ${action} in ${name}: MCP write tools require an admin role or an mcp:write scope`,
+      );
+    }
+    if (
+      authorize &&
+      !(await authorize({
+        userId,
+        collection: name,
+        action,
+        roles: principal.roles,
+        scopes: principal.scopes,
+      }))
+    ) {
       throw new ToolError(`Not allowed to ${action} in ${name}`);
     }
     try {
@@ -298,7 +364,7 @@ function collectionTools(
     }
   }
 
-  return [
+  const tools: ToolDef[] = [
     {
       name: `list_${safe}`,
       description: `List rows in the ${name} collection.`,
@@ -384,6 +450,18 @@ function collectionTools(
         }),
     },
   ];
+  // Write tools a caller may not use are not listed at all: a tool
+  // list is a menu, and advertising delete_* to every signed-in user
+  // invites exactly the call the gate exists to refuse. (run() above
+  // refuses them on call too, in case a client guesses the name.)
+  return writeAllowed
+    ? tools
+    : tools.filter(
+        (tool) =>
+          !tool.name.startsWith("create_") &&
+          !tool.name.startsWith("update_") &&
+          !tool.name.startsWith("delete_"),
+      );
 }
 
 type RpcId = string | number | null;
@@ -446,7 +524,12 @@ export function createMCPHandler(options: McpOptions) {
   // package on release; a stale literal here was the 1.0.5 bug.
   const serverVersion = options.serverVersion ?? "1.1.0";
 
-  async function loadTools(): Promise<Map<string, ToolDef>> {
+  async function loadTools(
+    principal: McpPrincipal,
+  ): Promise<Map<string, ToolDef>> {
+    const writeAllowed = options.canWrite
+      ? options.canWrite(principal)
+      : true;
     const surface = await options.getSurface();
     const tools = new Map<string, ToolDef>();
 
@@ -468,7 +551,13 @@ export function createMCPHandler(options: McpOptions) {
 
     for (const [name, table] of Object.entries(surface.tables)) {
       if (isSensitiveCollection(name)) continue;
-      for (const tool of collectionTools(name, table, options.authorize)) {
+      for (const tool of collectionTools(
+        name,
+        table,
+        options.authorize,
+        principal,
+        writeAllowed,
+      )) {
         add(tool, `collection "${name}"`);
       }
     }
@@ -699,9 +788,13 @@ export function createMCPHandler(options: McpOptions) {
       );
     }
 
-    let userId: string | null;
+    let principal: McpPrincipal | null;
     try {
-      userId = await options.resolveUser(req);
+      principal = options.resolvePrincipal
+        ? await options.resolvePrincipal(req)
+        : await options
+            .resolveUser(req)
+            .then((userId) => (userId ? { userId } : null));
     } catch (err) {
       console.error("[mcp] resolveUser failed:", err);
       return Response.json(rpcError(null, -32603, "Could not check sign-in"), {
@@ -709,8 +802,9 @@ export function createMCPHandler(options: McpOptions) {
         headers: corsHeaders,
       });
     }
+    const userId = principal?.userId ?? null;
 
-    if (!userId) {
+    if (!userId || !principal) {
       return Response.json(rpcError(null, -32000, "Sign in required"), {
         status: 401,
         headers: { "WWW-Authenticate": "Bearer", ...corsHeaders },
@@ -752,7 +846,7 @@ export function createMCPHandler(options: McpOptions) {
     }
 
     // Memoize tool catalog once for this entire request/batch
-    const tools = await loadTools();
+    const tools = await loadTools(principal);
 
     if (Array.isArray(body)) {
       if (body.length === 0) {

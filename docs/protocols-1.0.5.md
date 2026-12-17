@@ -48,7 +48,8 @@ const reply = await grpcWebCall(
 
 ## DNS over HTTPS — DNS questions over HTTPS
 
-On `/dns-query`. A and AAAA records only.
+On `/dns-query`. A and AAAA records only. Rate limited per IP
+(120/minute by default).
 
 ```bash
 curl "http://localhost:4000/dns-query?name=example.com&type=A"
@@ -57,6 +58,8 @@ curl "http://localhost:4000/dns-query?name=example.com&type=A"
 ## WebFinger — who is this account?
 
 On `/.well-known/webfinger`. Only users in the auth store answer.
+Rate limited per IP (30/minute by default), since it answers
+account-existence questions.
 
 ```bash
 curl "http://localhost:4000/.well-known/webfinger?resource=acct:ada@example.com"
@@ -66,6 +69,9 @@ curl "http://localhost:4000/.well-known/webfinger?resource=acct:ada@example.com"
 
 Code flow with PKCE, client credentials, refresh tokens (which
 rotate). Clients come from the `OAUTH_CLIENTS` environment variable.
+Authorize requires user consent by default: opening an authorize
+link shows a consent page instead of silently approving it. A
+first-party client entry with `"trusted": true` skips the page.
 
 ```bash
 curl -X POST http://localhost:4000/oauth/token \
@@ -102,10 +108,14 @@ curl http://localhost:4000/mcp \
 The caller must be signed in (a Yatta session or an OAuth token
 from this same server). A caller who is not signed in gets a 401
 and learns nothing, not even the tool names. Auth tables (users,
-sessions, api keys) are never turned into tools. One honest limit:
-any signed-in user can use the exposed collection tools, so
-row-level rules belong in registered functions, which get the
-user id and can say no.
+sessions, api keys) are never turned into tools. Signed-in users
+get the read tools (`list_*`, `get_*`); the write tools
+(`create_*`, `update_*`, `delete_*`) require an admin role or an
+`mcp:write` OAuth scope and are not listed for anyone else.
+`MCP_ALLOW_WRITE_FOR_ALL=1` explicitly acknowledges write access
+for every signed-in user, and `MCP_REQUIRE_ADMIN=1` gates reads
+too. Row-level rules still belong in registered functions, which
+get the user id and can say no.
 
 ## Notes, kept short
 

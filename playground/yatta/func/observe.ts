@@ -27,11 +27,12 @@ export const observer = createObserver({
   logLevel: process.env.NODE_ENV === "production" ? "warn" : "info",
 
   // Serve the dashboard. Off by default so it cannot leak in production.
-  dashboard: process.env.NODE_ENV !== "production",
+  dashboard: process.env.NODE_ENV === "development",
 
   // Process memory, CPU and event-loop delay. Sampled on a timer, so it is on
   // while developing and off in production unless you turn it on.
-  runtimeMetrics: process.env.NODE_ENV !== "production",
+  runtimeMetrics:
+    process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test",
   runtimeSampleMs: 10_000,
 
   // Only queries slower than this are kept in the slow-query list.

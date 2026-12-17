@@ -9,6 +9,7 @@
 
 import { existsSync, statSync, statfsSync } from "node:fs";
 import { join } from "node:path";
+import { isProductionLike } from "./types/env_mode";
 
 const c = {
   green: (s: string) => `\x1b[32m${s}\x1b[0m`,
@@ -93,7 +94,8 @@ export function cmdDoctor(projectRoot: string = process.cwd()): number {
   });
 
   // APP_URL for production
-  if (process.env.NODE_ENV === "production" && !process.env.APP_URL) {
+  // Unset NODE_ENV is production-like (fail closed).
+  if (isProductionLike() && !process.env.APP_URL) {
     checks.push({
       name: "Production config",
       pass: false,
@@ -103,7 +105,7 @@ export function cmdDoctor(projectRoot: string = process.cwd()): number {
     checks.push({
       name: "Production config",
       pass: true,
-      message: process.env.NODE_ENV === "production" ? "APP_URL set" : "Not production, skipping",
+      message: isProductionLike() ? "APP_URL set" : "Not production, skipping",
     });
   }
 
@@ -111,7 +113,7 @@ export function cmdDoctor(projectRoot: string = process.cwd()): number {
   // without it JWTs can be forged and encrypted 2FA secrets decrypted.
   // Doctor used to say "All checks passed" on a project that would not
   // boot in production for exactly this reason.
-  if (process.env.NODE_ENV === "production" && !process.env.AUTH_SECRET) {
+  if (isProductionLike() && !process.env.AUTH_SECRET) {
     checks.push({
       name: "AUTH_SECRET",
       pass: false,
@@ -121,7 +123,7 @@ export function cmdDoctor(projectRoot: string = process.cwd()): number {
     checks.push({
       name: "AUTH_SECRET",
       pass: true,
-      message: process.env.NODE_ENV === "production" ? "AUTH_SECRET set" : "Not production, skipping",
+      message: isProductionLike() ? "AUTH_SECRET set" : "Not production, skipping",
     });
   }
 

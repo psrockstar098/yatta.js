@@ -60,6 +60,7 @@
 
 import { S3Client } from "bun";
 import crypto from "node:crypto";
+import { isExplicitNonProduction } from "./env_mode";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { lstatSync, realpathSync } from "node:fs";
@@ -474,9 +475,11 @@ export function resolveSigningSecret(configuredSecret?: string): string {
   ) {
     return process.env.STORAGE_SECRET;
   }
-  if (process.env.NODE_ENV === "production") {
+  // Fail closed: an ephemeral secret is explicit development/test
+  // only. Unset NODE_ENV used to mint one in production-like runs.
+  if (!isExplicitNonProduction()) {
     throw new StorageSecurityError(
-      "A cryptographically secure signing secret is required in production. Configure 'secret' in storage config or set the 'STORAGE_SECRET' environment variable.",
+      "A cryptographically secure signing secret is required outside explicit development/test (unset NODE_ENV counts as production). Configure 'secret' in storage config, set the 'STORAGE_SECRET' environment variable, or set NODE_ENV=development for local development.",
     );
   }
   if (!ephemeralDevSecret) {

@@ -24,13 +24,18 @@ describe("OAuth 2.0 server", () => {
     issuer: "http://x",
     resolveUser: async () => "user-1",
   });
+  // Trusted first-party clients: consent-page behaviour has its own
+  // tests in security_prep_2026_12_17.test.ts; these flows exercise
+  // the token endpoint, so they opt into auto-approval explicitly.
   server.registerClient({
+    trusted: true,
     id: "web-app",
     secret: "s3cret",
     redirectUris: ["http://localhost:3000/callback"],
     name: "Web app",
   });
   server.registerClient({
+    trusted: true,
     id: "mobile-app",
     redirectUris: ["myapp://callback"],
     name: "Mobile app (public)",

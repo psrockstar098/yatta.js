@@ -1,4 +1,4 @@
-import { createRealtime } from "../types/realtime";
+import { createRealtime, isPrivateTopic } from "../types/realtime";
 
 // The auth engine is imported lazily, inside `authenticate`, not at module
 // scope: importing it here pulled the whole auth chain (~260ms of import
@@ -57,7 +57,55 @@ export function realtimeOriginAllowed(req: Request): boolean {
   return false;
 }
 
+/*
+ * Default topic authorization for the shipped /realtime endpoint.
+ *
+ * Authentication alone used to be the whole story: any signed-in user
+ * could `realtime:subscribe` to any topic — `user:<someone else>`,
+ * `admin`, a private room — and read whatever the server published
+ * there. The default export now allowlists: `global`, `public:` /
+ * `public/` topics, and the caller's own `user:<id>` topic.
+ *
+ * Explicit opt-ins, read per join so they can be toggled without a
+ * rebuild:
+ *   REALTIME_PUBLIC_TOPICS=room:,lobby   extra public prefixes
+ *   REALTIME_ALLOW_ANY_TOPIC=1           old behaviour, every topic
+ * Apps with real per-topic rules should build their own
+ * createRealtime({ authorize: { join } }) instead of widening this.
+ */
+export function defaultRealtimeJoinAllowed(
+  userId: string,
+  topic: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.REALTIME_ALLOW_ANY_TOPIC === "1") return true;
+  const name = topic.trim();
+  if (!name) return false;
+  if (name === "global") return true;
+  if (name.startsWith("public:") || name.startsWith("public/")) return true;
+  const own = `user:${userId}`;
+  if (name === own || name.startsWith(`${own}:`) || name.startsWith(`${own}/`)) {
+    return true;
+  }
+  const prefixes = (env.REALTIME_PUBLIC_TOPICS ?? "")
+    .split(",")
+    .map((prefix) => prefix.trim())
+    .filter(Boolean);
+  // An explicitly listed prefix wins even over the private-name
+  // check: the operator named it public on purpose.
+  if (prefixes.some((prefix) => name.startsWith(prefix))) return true;
+  if (isPrivateTopic(name)) return false;
+  // Everything else is refused by default on the shipped endpoint:
+  // a topic the operator never declared public is not public.
+  return false;
+}
+
 export const realtime = createRealtime<{ userId: string }>({
+  authorize: {
+    join: (client, topic) =>
+      defaultRealtimeJoinAllowed(client.data.userId, topic),
+  },
+
   /*
    * The default export used to configure no `authenticate` at all, so anyone
    * who could reach `/realtime` got a socket — WebSocket upgrade or SSE —
