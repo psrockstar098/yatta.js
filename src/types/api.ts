@@ -1670,6 +1670,7 @@ export class Context<TParams extends RouteParams = RouteParams> {
   private cachedCookies?: Record<string, string>;
   private rawBodyParsed = false;
   private rawBodyData: unknown;
+  private rawBodyPromise: Promise<void> | null = null;
   private rawFormData?: FormData;
 
   constructor(req: Request, params: TParams, init?: ContextInit) {
@@ -1756,13 +1757,20 @@ export class Context<TParams extends RouteParams = RouteParams> {
     const rawLength = this.req.headers.get("content-length");
     this.checkBodySize(rawLength, maxBytes);
     if (!this.rawBodyParsed) {
-      try {
+      // Memoize the in-flight read: concurrent json() calls used to
+      // race req.text() and the loser rejected "ReadableStream is
+      // locked" instead of sharing the parsed body.
+      this.rawBodyPromise ??= (async () => {
         const bodyText = this.hasDeclaredLengthWithin(rawLength, maxBytes)
           ? await this.req.text()
           : await this.readCappedText(maxBytes);
         this.rawBodyData = JSON.parse(bodyText);
         this.rawBodyParsed = true;
+      })();
+      try {
+        await this.rawBodyPromise;
       } catch (err) {
+        this.rawBodyPromise = null;
         if (err instanceof HttpError) throw err;
         throw new ValidationError(err);
       }
@@ -2713,7 +2721,15 @@ export class API<TParams extends RouteParams = RouteParams> {
     return set;
   }
 
-  getAllowedMethodsForPath(path: string): Set<Method> {
+  getAllowedMethodsForPath(
+    path: string,
+    seen?: Set<API<any>>,
+  ): Set<Method> {
+    // Same cycle guard collectAllMethods has: an empty-prefix mount
+    // cycle recursed here forever (RangeError per request).
+    const visited = seen ?? new Set<API<any>>();
+    if (visited.has(this)) return new Set();
+    visited.add(this);
     const allowed = new Set<Method>();
 
     /*
@@ -2740,7 +2756,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     for (const m of this.mounts) {
       const rest = restPath(path, m.prefix);
       if (rest !== null) {
-        const childAllowed = m.router.getAllowedMethodsForPath(rest);
+        const childAllowed = m.router.getAllowedMethodsForPath(rest, visited);
         for (const meth of childAllowed) allowed.add(meth);
       }
     }

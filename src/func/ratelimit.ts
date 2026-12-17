@@ -43,8 +43,11 @@
 // not need to change. Note the honest limit of that setup: check-then-
 // increment through get/set is not atomic, so under heavy concurrent
 // load a shared store can admit a few requests past the limit. A store
-// with an atomic increment avoids that; the in-memory default is exact
-// for one process because requests run one at a time per bucket here.
+// with an atomic increment avoids that. Within one process the
+// middleware serializes judge+increment per bucket key (see
+// acquireBuckets), so the in-memory default is exact even under a
+// concurrent burst on a fresh bucket — it was not before: every
+// concurrent request read "no record" and minted its own counter.
 //
 // Trusted proxies: by default forwarded headers are ignored completely.
 // A client that can set `x-forwarded-for` on a direct connection would
@@ -490,6 +493,27 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
   // rather than sharing every route's budget at once.
   const SHARED = "__shared__";
 
+  // Per-bucket promise chains. Judge+increment must be atomic within
+  // the process or a concurrent burst on a fresh/rolled-over bucket
+  // admits everyone. Keys are acquired in sorted order so two
+  // requests with overlapping bucket sets cannot deadlock. The
+  // handler itself (next()) runs outside the lock.
+  const chains = new Map<string, Promise<void>>();
+  async function acquireBuckets(keys: string[]): Promise<() => void> {
+    const releases: Array<() => void> = [];
+    for (const key of [...new Set(keys)].sort()) {
+      const previous = chains.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const mine = new Promise<void>((resolve) => (release = resolve));
+      chains.set(key, previous.then(() => mine));
+      await previous;
+      releases.push(release);
+    }
+    return () => {
+      for (const release of releases.reverse()) release();
+    };
+  }
+
   return (async (ctx, next) => {
     const paramValues = ctx.params
       ? Object.values(ctx.params).filter(
@@ -521,6 +545,10 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
       buckets.push({ key: `rl:${entry.encodedRoute}:route:all`, dimension: "route", value: "all" });
     }
 
+    const releaseBuckets = await acquireBuckets(buckets.map((b) => b.key));
+    let outcome: Response | { limit: number; remaining: number; resetAt: number };
+    try {
+      outcome = await (async () => {
     const now = Date.now();
     const canCap = typeof store.size === "function";
 
@@ -644,6 +672,13 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
       route,
     };
 
+    return { limit, remaining, resetAt };
+      })();
+    } finally {
+      releaseBuckets();
+    }
+    if (outcome instanceof Response) return outcome;
+    const { limit, remaining, resetAt } = outcome;
     const response = await next();
     return withHeaders(response, {
       "x-ratelimit-limit": String(limit),

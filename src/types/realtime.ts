@@ -1221,7 +1221,16 @@ export class JobTracker<TResult = unknown> {
    * @param message Optional pause message.
    * @returns `this` for chaining.
    */
+  private get terminal(): boolean {
+    return (
+      this.state.status === "completed" ||
+      this.state.status === "failed" ||
+      this.state.status === "cancelled"
+    );
+  }
+
   pause(message = "Job paused"): this {
+    if (this.terminal) return this;
     this.state.status = "paused";
     this.state.message = message;
     this.dispatch();
@@ -1235,6 +1244,7 @@ export class JobTracker<TResult = unknown> {
    * @returns `this` for chaining.
    */
   resume(message = "Job resumed"): this {
+    if (this.terminal) return this;
     this.state.status = "running";
     this.state.message = message;
     this.dispatch();
@@ -1248,6 +1258,7 @@ export class JobTracker<TResult = unknown> {
    * @param message Completion message.
    */
   done(result?: TResult, message = "Completed"): void {
+    if (this.terminal) return;
     this.state.status = "completed";
     this.state.percent = 100;
     this.state.message = message;
@@ -1261,6 +1272,7 @@ export class JobTracker<TResult = unknown> {
    * @param error Error instance or error message string.
    */
   fail(error: string | Error): void {
+    if (this.terminal) return;
     this.state.status = "failed";
     this.state.error = error instanceof Error ? error.message : error;
     this.state.message = this.state.error;
@@ -1274,8 +1286,7 @@ export class JobTracker<TResult = unknown> {
    * @param reason Human-readable cancellation reason.
    */
   cancel(reason = "Job cancelled by caller"): void {
-    if (this.state.status === "completed" || this.state.status === "failed")
-      return;
+    if (this.terminal) return;
     this.state.status = "cancelled";
     this.state.message = reason;
     this.abortController.abort(reason);

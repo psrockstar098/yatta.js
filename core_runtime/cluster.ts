@@ -4,11 +4,11 @@ import { randomBytes } from "node:crypto";
 const requested = Number(process.env.CLUSTER_WORKERS);
 const coreCount =
   Number.isInteger(requested) && requested > 0
-    ? requested
+    ? Math.min(requested, 256)
     : navigator.hardwareConcurrency || cpus().length || 2;
 
 const ENTRY = process.env.CLUSTER_ENTRY ?? "src/main.ts";
-const SHUTDOWN_GRACE_MS = 15_000; // > main.ts drain (10s) + teardown
+const SHUTDOWN_GRACE_MS = 45_000; // > main.ts hard stop (40s): never SIGKILL mid-drain
 const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS_PER_WINDOW = 5;
 

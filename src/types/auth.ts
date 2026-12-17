@@ -692,11 +692,21 @@ export class MemoryAuthStore implements AuthStore {
     );
   }
   async consumeToken(tokenHash: string, type: AuthVerificationToken["type"]) {
-    const record = await this.findTokenByHash(tokenHash, type);
-    if (record) {
-      this.tokens.delete(record.id);
+    // Find and delete in one synchronous step: an await between them
+    // let two concurrent consumes of the same token both succeed
+    // (magic-link / reset / verify replay).
+    const now = new Date();
+    for (const record of this.tokens.values()) {
+      if (
+        record.tokenHash === tokenHash &&
+        record.type === type &&
+        record.expiresAt > now
+      ) {
+        this.tokens.delete(record.id);
+        return record;
+      }
     }
-    return record;
+    return null;
   }
   async deleteToken(id: string) {
     this.tokens.delete(id);
@@ -1173,7 +1183,7 @@ export class AuthJwt {
       const now = Math.floor(Date.now() / 1000);
       if (typeof payload.exp !== "number" || typeof payload.iat !== "number")
         return null;
-      if (payload.exp < now) return null;
+      if (payload.exp <= now) return null;
       if (payload.iat > now + 60) return null;
       return payload;
     } catch {
@@ -1187,10 +1197,40 @@ export class AuthJwt {
 // ──────────────────────────────────────────────────────────────────────────
 
 export class GranularRateLimiter {
+  /*
+   * Per-key promise chains serializing recordFailure's
+   * read-modify-write. Without them, concurrent failures each read the
+   * same record and overwrite each other — 50 parallel guesses counted
+   * as one and the lockout never engaged. In-process only: a store
+   * shared across processes still needs atomic increments there (the
+   * BEAT rate limiter in yatta.js/beat is the cross-process answer).
+   */
+  private readonly chains = new Map<string, Promise<void>>();
+
   constructor(
     private readonly store: RateLimitStore,
     private readonly config: RateLimitConfig,
   ) {}
+
+  private async withKeyLocks<T>(
+    keys: string[],
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const releases: Array<() => void> = [];
+    try {
+      for (const key of keys) {
+        const previous = this.chains.get(key) ?? Promise.resolve();
+        let release!: () => void;
+        const mine = new Promise<void>((resolve) => (release = resolve));
+        this.chains.set(key, previous.then(() => mine));
+        await previous;
+        releases.push(release);
+      }
+      return await fn();
+    } finally {
+      for (const release of releases.reverse()) release();
+    }
+  }
 
   private isEnabled(): boolean {
     return this.config.enabled ?? true;
@@ -1234,10 +1274,16 @@ export class GranularRateLimiter {
     const keys = [`rl:${bucket}:ip:${ip}`];
     if (identifier) keys.push(`rl:${bucket}:id:${identifier}`);
 
+    await this.withKeyLocks(keys, async () => {
     for (const key of keys) {
       const record = (await this.store.get(key)) ?? { hits: [] };
       const validHits = record.hits.filter((t) => t > windowStart);
       validHits.push(now);
+      // Cap retained hits: past maxAttempts the exact count no longer
+      // matters, and an uncapped array made every failure O(attack size).
+      if (validHits.length > rule.maxAttempts) {
+        validHits.splice(0, validHits.length - rule.maxAttempts);
+      }
 
       /*
        * Never extend an active lockout: every failure during a lockout used
@@ -1257,6 +1303,7 @@ export class GranularRateLimiter {
         rule.lockoutSec > rule.windowSec ? rule.lockoutSec : rule.windowSec;
       await this.store.set(key, { hits: validHits, lockoutUntil }, ttl);
     }
+    });
   }
 
   async recordSuccess(
@@ -1908,6 +1955,12 @@ export class Auth {
      * atomically, a second caller presented with the same ticket finds nothing —
      * which is what "single use" has to mean when two requests race.
      */
+    // Lockout check BEFORE spending the ticket: tickets are mintable
+    // in bulk before a lockout, and without this, TOTP guessing
+    // continued straight past it.
+    const earlyClient = this.extractClient(input.req);
+    await this.rateLimiter.assertAllowed("login", earlyClient.ip, user.email);
+
     const claimed = await this.spendMfaTicket(input.ticket);
     if (!claimed) {
       throw new AuthError("This MFA ticket is invalid or has expired", 401);
@@ -2278,9 +2331,27 @@ export class Auth {
     if (!record)
       throw new AuthError("Invalid or expired verification token", 400);
 
+    const existing = await this.store.findUserById(record.userId);
+    /*
+     * Pre-hijacking, same shape the OAuth callback already closes: an
+     * attacker registers the victim's address with their own password,
+     * the victim clicks the verification link, and without revocation
+     * the attacker's password now works on a verified account. First
+     * verification of a password account revokes that password and its
+     * sessions; the owner sets a fresh one via password reset.
+     */
+    const revoke =
+      existing && !existing.emailVerified && existing.passwordHash;
     const updated = await this.store.updateUser(record.userId, {
       emailVerified: true,
+      ...(revoke
+        ? {
+            passwordHash: null,
+            credentialVersion: existing.credentialVersion + 1,
+          }
+        : {}),
     });
+    if (revoke) await this.store.deleteSessionsByUserId(record.userId);
     await this.emit("email.verified", { userId: updated.id });
 
     return this.toPublicUser(updated);
@@ -2509,7 +2580,10 @@ export class Auth {
     }
 
     const userAgent = headers.get("user-agent") || undefined;
-    return { ip: ip || "127.0.0.1", userAgent };
+    // Fold IPv4-mapped IPv6: ::ffff:1.2.3.4 and 1.2.3.4 are one client
+    // and must share one rate-limit bucket.
+    const folded = ip?.startsWith("::ffff:") ? ip.slice(7) : ip;
+    return { ip: folded || "127.0.0.1", userAgent };
   }
 
   toPublicUser(user: AuthUser): PublicUser {
@@ -3829,7 +3903,21 @@ export class AuthMagicLink {
     if (!user) throw new AuthError("User not found", 404);
 
     if (!user.emailVerified) {
-      await this.auth.store.updateUser(user.id, { emailVerified: true });
+      // Pre-hijacking guard (see verifyEmail): first verification via
+      // magic link revokes any pre-existing password + sessions. The
+      // clicker still gets their session below; a pre-registered
+      // attacker's password does not survive the victim's click.
+      const revoke = Boolean(user.passwordHash);
+      await this.auth.store.updateUser(user.id, {
+        emailVerified: true,
+        ...(revoke
+          ? {
+              passwordHash: null,
+              credentialVersion: user.credentialVersion + 1,
+            }
+          : {}),
+      });
+      if (revoke) await this.auth.store.deleteSessionsByUserId(user.id);
     }
 
     if (user.twoFactorEnabled) {
@@ -3926,7 +4014,10 @@ export class AuthApiKeys {
   }
 
   async list(userId: string) {
-    return this.auth.store.listApiKeysByUserId(userId);
+    const keys = await this.auth.store.listApiKeysByUserId(userId);
+    // Never hand key hashes back to callers: a list endpoint that
+    // leaks them turns any session compromise into offline cracking.
+    return keys.map(({ keyHash: _keyHash, ...rest }) => rest);
   }
 
   async revoke(userId: string, id: string) {
