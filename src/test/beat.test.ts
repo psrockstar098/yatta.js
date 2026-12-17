@@ -1,6 +1,14 @@
 // BEAT adapters against an in-memory fake of the beat-js v2 client.
 // The fake mirrors server semantics that matter here: TTL expiry,
 // set membership, atomic counters, pub/sub fan-out to subscribers.
+// The live suite at the bottom runs the same adapters against a real
+// BEAT server + real beat-js; it is gated so CI without a server
+// skips it cleanly:
+//   YATTA_BEAT_LIVE=1 BEAT_ADDR=127.0.0.1:5555 \
+//   BEAT_JS_MODULE=/path/to/BEAT/sdk/js/src/protocol.js \
+//   bun test src/test/beat.test.ts
+// BEAT_JS_MODULE is only needed while beat-js is not installed as a
+// package (not on npm yet); omit it once `bun add beat-js` works.
 import { describe, expect, test } from "bun:test";
 import {
   BeatClusterTransport,
@@ -18,6 +26,8 @@ class FakeBeat implements BeatClientLike {
   kv = new Map<string, { value: string; exp: number | null }>();
   sets = new Map<string, Set<string>>();
   counters = new Map<string, number>();
+  /** Expiry for set/counter keys (kv entries carry their own). */
+  exps = new Map<string, number>();
   subs = new Map<string, Set<(m: BeatPushMessage) => void>>();
   closed = false;
   private seq = 0;
@@ -43,10 +53,25 @@ class FakeBeat implements BeatClientLike {
     this.kv.delete(key);
     this.sets.delete(key);
     this.counters.delete(key);
+    this.exps.delete(key);
   }
   async expire(key: string, ttlMs: number) {
     const e = this.alive(key);
     if (e) e.exp = Date.now() + ttlMs;
+    else if (this.sets.has(key) || this.counters.has(key))
+      this.exps.set(key, Date.now() + ttlMs);
+  }
+  async ttl(key: string) {
+    const e = this.alive(key);
+    if (e) return e.exp === null ? -1 : Math.max(0, e.exp - Date.now());
+    if (!this.sets.has(key) && !this.counters.has(key)) return -2;
+    const exp = this.exps.get(key);
+    if (exp === undefined) return -1;
+    if (exp <= Date.now()) {
+      await this.del(key);
+      return -2;
+    }
+    return exp - Date.now();
   }
   async incrBy(key: string, delta: number) {
     const next = (this.counters.get(key) ?? 0) + delta;
@@ -64,6 +89,7 @@ class FakeBeat implements BeatClientLike {
     this.sets.get(key)?.delete(member);
   }
   async members(key: string) {
+    if ((await this.ttl(key)) === -2) return [];
     return [...(this.sets.get(key) ?? [])];
   }
   async publish(channel: string, message: string) {
@@ -114,6 +140,27 @@ describe("BeatL2CacheStore", () => {
     expect(await store.invalidateTags(["t"])).toBe(1);
     expect(await store.get("a")).toBeNull();
     expect((await store.get<number>("c"))?.value).toBe(3);
+  });
+
+  test("short-TTL member does not shrink the tag index", async () => {
+    // Regression (proven live on beat-zig 2.2.1): expire overwrites,
+    // so arming the index on every set orphaned long-TTL members.
+    const store = new BeatL2CacheStore(new FakeBeat());
+    await store.set("long", 1, 60_000, ["t"]);
+    await store.set("short", 2, 1, ["t"]);
+    await Bun.sleep(5);
+    expect(await store.invalidateTags(["t"])).toBe(1);
+    expect(await store.get("long")).toBeNull();
+  });
+
+  test("permanent member makes a TTL'd tag index permanent", async () => {
+    const fake = new FakeBeat();
+    const store = new BeatL2CacheStore(fake);
+    await store.set("temp", 1, 60_000, ["t"]);
+    await store.set("forever", 2, undefined, ["t"]);
+    expect(await fake.ttl("yatta:tag:t")).toBe(-1);
+    expect(await store.invalidateTags(["t"])).toBe(2);
+    expect(await store.get("forever")).toBeNull();
   });
 
   test("foreign garbage at the key is a miss, not a crash", async () => {
@@ -239,4 +286,131 @@ describe("createBeat / connectBeatClient", () => {
       connectBeatClient({ module: "beat-js-definitely-not-installed" }),
     ).rejects.toThrow(/optional "beat-js" client/);
   });
+});
+
+/* ------------------------------------------------------------------ */
+/* Live BEAT proof (opt-in, see header)                                */
+/* ------------------------------------------------------------------ */
+
+const liveEnabled = process.env.YATTA_BEAT_LIVE === "1";
+const liveDescribe = liveEnabled ? describe : describe.skip;
+
+liveDescribe("live BEAT server via real beat-js", () => {
+  const addr = process.env.BEAT_ADDR ?? "127.0.0.1:5555";
+  const moduleSpec = process.env.BEAT_JS_MODULE;
+  // Unique prefix per run: leftover keys from a crashed run can never
+  // make this one pass (or fail) for the wrong reason.
+  const prefix = `yatta-live-${process.pid}-${Date.now()}`;
+  const opts = { addr, prefix, ...(moduleSpec ? { module: moduleSpec } : {}) };
+
+  async function waitFor(cond: () => boolean, what: string) {
+    for (let i = 0; i < 200 && !cond(); i++) await Bun.sleep(25);
+    if (!cond()) throw new Error(`timed out waiting for ${what}`);
+  }
+
+  test("cache: set/get/TTL/tags/clear shared across two handles", async () => {
+    const a = await createBeat(opts);
+    const b = await createBeat(opts);
+    try {
+      await a.cache.set("user:1", { name: "Dominic" }, 60_000, ["users"]);
+      const hit = await b.cache.get<{ name: string }>("user:1");
+      expect(hit?.value).toEqual({ name: "Dominic" });
+      expect(hit?.tags).toEqual(["users"]);
+      expect(hit!.expiresAt!).toBeGreaterThan(Date.now());
+      expect(await b.cache.get("missing")).toBeNull();
+
+      // Server-side TTL: entry is gone after it lapses, no cleanup call.
+      await a.cache.set("short", "v", 150);
+      expect((await b.cache.get<string>("short"))?.value).toBe("v");
+      await Bun.sleep(400);
+      expect(await b.cache.get("short")).toBeNull();
+
+      // Tag invalidation from the other handle removes the member.
+      await a.cache.set("user:2", { name: "Two" }, 60_000, ["users"]);
+      expect(await b.cache.invalidateTags(["users"])).toBe(2);
+      expect(await a.cache.get("user:1")).toBeNull();
+      expect(await a.cache.get("user:2")).toBeNull();
+
+      // Regression: a short-TTL member must not shrink the tag index
+      // below a long-TTL member (expire overwrites on the server).
+      await a.cache.set("long", 1, 60_000, ["mix"]);
+      await a.cache.set("blink", 2, 120, ["mix"]);
+      await Bun.sleep(350);
+      expect(await b.cache.invalidateTags(["mix"])).toBe(1);
+      expect(await b.cache.get("long")).toBeNull();
+      // A permanent member makes the index permanent, not TTL'd.
+      await a.cache.set("temp", 1, 60_000, ["perm"]);
+      await a.cache.set("forever", 2, undefined, ["perm"]);
+      expect(await b.cache.invalidateTags(["perm"])).toBe(2);
+      expect(await b.cache.get("forever")).toBeNull();
+
+      // clear() removes this process's keys (incl. tag indexes).
+      await a.cache.set("own", 1, 60_000, ["t"]);
+      await a.cache.clear();
+      expect(await b.cache.get("own")).toBeNull();
+      expect(await a.cache.cleanupExpired()).toBe(0);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  }, 30_000);
+
+  test("cluster transport: publish/subscribe across two handles", async () => {
+    const a = await createBeat(opts);
+    const b = await createBeat(opts);
+    try {
+      const got: ClusterEnvelope[] = [];
+      const unsub = b.transport.subscribe((e) => {
+        got.push(e);
+      });
+      // subscribe() is fire-and-forget by contract; give the real
+      // subscription a moment to land before publishing.
+      await Bun.sleep(250);
+      await a.transport.send({
+        eventId: `live-${Date.now()}`,
+        event: "user.registered",
+        data: { id: 7 },
+        origin: "worker-1",
+        sentAt: Date.now(),
+      });
+      await waitFor(() => got.length === 1, "cluster envelope delivery");
+      expect(got[0]!.event).toBe("user.registered");
+      expect(got[0]!.data).toEqual({ id: 7 });
+      unsub();
+      await Bun.sleep(100);
+      await a.transport.send({
+        eventId: `live-${Date.now()}-2`,
+        event: "user.registered",
+        data: { id: 8 },
+        origin: "worker-1",
+        sentAt: Date.now(),
+      });
+      await Bun.sleep(300);
+      expect(got).toHaveLength(1);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  }, 30_000);
+
+  test("rate limiter: shared allow/deny and window reset", async () => {
+    const a = await createBeat(opts);
+    const b = await createBeat(opts);
+    try {
+      expect((await a.rateLimiter.check("ip:1", 2, 600)).allowed).toBe(true);
+      const second = await b.rateLimiter.check("ip:1", 2, 600);
+      expect(second.allowed).toBe(true);
+      expect(second.remaining).toBe(0);
+      const denied = await a.rateLimiter.check("ip:1", 2, 600);
+      expect(denied.allowed).toBe(false);
+      expect(denied.remaining).toBe(0);
+      expect(denied.resetAt).toBeGreaterThan(Date.now());
+      // Window lapses server-side; next check opens a fresh one.
+      await Bun.sleep(900);
+      expect((await b.rateLimiter.check("ip:1", 2, 600)).allowed).toBe(true);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  }, 30_000);
 });

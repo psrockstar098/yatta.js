@@ -64,6 +64,16 @@ export interface BeatClientLike {
   setEx?(key: string, ttlMs: number, value: string): Promise<unknown>;
   del(key: string): Promise<unknown>;
   expire(key: string, ttlMs: number): Promise<unknown>;
+  /**
+   * Remaining TTL ms; -1 = no expiry, -2 = missing (beat-js semantics).
+   * Used to keep tag indexes alive as long as their longest member:
+   * BEAT `expire` overwrites, so blindly expiring the index on every
+   * tagged set lets a short-TTL member shrink it below earlier
+   * members and silently orphan them from `invalidateTags`.
+   * Optional for structural compatibility; without it the index TTL
+   * is best-effort (last writer wins).
+   */
+  ttl?(key: string): Promise<number>;
   incrBy(key: string, delta: number): Promise<number>;
   addSet(key: string, member: string): Promise<number>;
   delSet(key: string, member: string): Promise<unknown>;
@@ -235,12 +245,47 @@ export class BeatL2CacheStore implements L2CacheStore {
           const tk = this.tagKey(tag);
           await this.client.addSet(tk, full);
           this.writtenTags.add(tk);
-          // Keep the index alive at least as long as this member. A
-          // later member with a longer TTL extends it again; members
-          // without TTL make the index permanent, matching the entry.
-          if (ttlMs && ttlMs > 0) await this.client.expire(tk, ttlMs);
+          await this.armTagIndex(tk, full, ttlMs);
         }),
       );
+    }
+  }
+
+  /**
+   * Keep a tag index alive at least as long as its longest-lived
+   * member, never shorter. `expire` overwrites the TTL, so expiring
+   * unconditionally on each tagged set lets a short-TTL member shrink
+   * the index below earlier members — they stay cached but vanish
+   * from `invalidateTags` (proven live against beat-zig 2.2.1).
+   * With `ttl()` available: extend only when this member outlives
+   * the index; a permanent member makes the index permanent by
+   * recreating it (BEAT has no PERSIST), preserving current members.
+   * The recreate is not atomic — a concurrent tagged set in another
+   * process can lose its index entry in the gap; its cache entry
+   * itself is unaffected and still expires on its own TTL.
+   */
+  private async armTagIndex(tk: string, full: string, ttlMs?: number): Promise<void> {
+    const memberTtl = ttlMs && ttlMs > 0 ? ttlMs : null;
+    if (!this.client.ttl) {
+      // Best effort without ttl(): last writer wins (see BeatClientLike).
+      if (memberTtl !== null) await this.client.expire(tk, memberTtl);
+      return;
+    }
+    const indexTtl = await this.client.ttl(tk);
+    if (indexTtl === -1) return; // already permanent
+    if (memberTtl === null) {
+      if (indexTtl === -2) return; // index vanished; nothing to arm
+      const members = await this.client.members(tk);
+      await this.client.del(tk);
+      for (const m of members) await this.client.addSet(tk, m);
+      return;
+    }
+    if (indexTtl === -2) {
+      // Index expired between addSet and ttl(): re-add, then arm.
+      await this.client.addSet(tk, full);
+      await this.client.expire(tk, memberTtl);
+    } else if (indexTtl < memberTtl) {
+      await this.client.expire(tk, memberTtl);
     }
   }
 

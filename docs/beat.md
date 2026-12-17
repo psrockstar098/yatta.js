@@ -47,6 +47,24 @@ concurrent calls on a single socket.
 `prefix` namespaces every key/channel, so several apps can share one
 BEAT server. Default is `"yatta"`.
 
+## Live test
+
+The adapter is proven against a real BEAT server (`beat-zig-2.2.1`,
+protocol v2) with the real `beat-js` client — cache set/get/TTL/tag
+invalidation/clear across two handles, cluster publish/subscribe
+across two handles, and shared rate-limit allow/deny/window reset.
+The live suite is opt-in so CI without a server skips it:
+
+```sh
+# BEAT server running, e.g. beat-zig --port 5555 --data-dir ./beat-data
+YATTA_BEAT_LIVE=1 BEAT_ADDR=127.0.0.1:5555 \
+BEAT_JS_MODULE=/path/to/BEAT/sdk/js/src/protocol.js \
+bun test src/test/beat.test.ts
+```
+
+`BEAT_JS_MODULE` points the dynamic import at a BEAT checkout; drop
+it once `beat-js` is installed as a package (it is not on npm yet).
+
 ## Honest limits
 
 - **Pub/sub is at-most-once.** A slow subscriber is disconnected by
