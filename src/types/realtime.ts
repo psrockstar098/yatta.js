@@ -984,8 +984,14 @@ export class SSEChannel<
 
     for (const client of this.subscribers) {
       // Isolate per client: one throwing subscriber must not starve the rest.
+      // Duck-typed subscribers may only implement send(); fall back to it
+      // instead of silently dropping the event for them.
       try {
-        client.writeBytes(frame);
+        if (typeof client.writeBytes === "function") {
+          client.writeBytes(frame);
+        } else {
+          client.send(event, data, eventId);
+        }
       } catch {}
     }
   }
