@@ -246,6 +246,45 @@ const defaultLogger: Logger = {
  * @param value Raw field string.
  * @returns Sanitized single-line string.
  */
+/** One encoder for every SSE write; allocating per frame was pure waste. */
+const sseEncoder = new TextEncoder();
+
+/**
+ * Build one SSE frame's bytes. Broadcast builds this ONCE and hands
+ * the same bytes to every subscriber, instead of each client
+ * re-stringifying, re-splitting and re-encoding the same payload.
+ */
+function buildSseFrame(
+  eventName: string | undefined,
+  dataPayload: unknown,
+  id?: string,
+): Uint8Array {
+  if (dataPayload === undefined) {
+    throw new RealtimeError(
+      "SSE data payload cannot be undefined. Use null or a valid value.",
+    );
+  }
+  let rawData: string;
+  if (typeof dataPayload === "string") {
+    rawData = dataPayload;
+  } else {
+    const serialized = JSON.stringify(dataPayload);
+    if (serialized === undefined) {
+      throw new RealtimeError("SSE data must be JSON serializable.");
+    }
+    rawData = serialized;
+  }
+  let payload = "";
+  if (id !== undefined) payload += `id: ${sanitizeSSEField(String(id))}\n`;
+  if (eventName !== undefined)
+    payload += `event: ${sanitizeSSEField(eventName)}\n`;
+  for (const line of rawData.split(/\r\n|\r|\n/)) {
+    payload += `data: ${line}\n`;
+  }
+  payload += "\n";
+  return sseEncoder.encode(payload);
+}
+
 function sanitizeSSEField(value: string): string {
   return value.replace(/[\r\n]+/g, "");
 }
@@ -557,6 +596,11 @@ export class SSEClient<TData = Record<string, unknown>> {
   }
 
   private write(payload: string): boolean {
+    return this.writeBytes(sseEncoder.encode(payload));
+  }
+
+  /** Enqueue prebuilt frame bytes (broadcast path). */
+  writeBytes(bytes: Uint8Array): boolean {
     if (this.isClosed || this.signal.aborted) return false;
 
     /*
@@ -588,7 +632,6 @@ export class SSEClient<TData = Record<string, unknown>> {
     }
 
     try {
-      const bytes = new TextEncoder().encode(payload);
       this.controller.enqueue(bytes);
       this.bufferedEventCount++;
       this.metrics?.recordSent(bytes.byteLength);
@@ -637,37 +680,7 @@ export class SSEClient<TData = Record<string, unknown>> {
       dataPayload = arg1;
     }
 
-    // Fix 5: Disallow undefined data payloads explicitly
-    if (dataPayload === undefined) {
-      throw new RealtimeError(
-        "SSE data payload cannot be undefined. Use null or a valid value.",
-      );
-    }
-
-    let rawData: string;
-    if (typeof dataPayload === "string") {
-      rawData = dataPayload;
-    } else {
-      const serialized = JSON.stringify(dataPayload);
-      if (serialized === undefined) {
-        throw new RealtimeError("SSE data must be JSON serializable.");
-      }
-      rawData = serialized;
-    }
-
-    let payload = "";
-    // Fix 4: Sanitize line-oriented control fields
-    if (id !== undefined) payload += `id: ${sanitizeSSEField(String(id))}\n`;
-    if (eventName !== undefined)
-      payload += `event: ${sanitizeSSEField(eventName)}\n`;
-
-    const lines = rawData.split(/\r\n|\r|\n/);
-    for (const line of lines) {
-      payload += `data: ${line}\n`;
-    }
-    payload += "\n";
-
-    this.write(payload);
+    this.writeBytes(buildSseFrame(eventName, dataPayload, id));
     return this;
   }
 
@@ -959,9 +972,8 @@ export class SSEChannel<
         "SSE data payload cannot be undefined. Use null or a valid value.",
       );
     }
-    if (typeof data !== "string" && JSON.stringify(data) === undefined) {
-      throw new RealtimeError("SSE data must be JSON serializable.");
-    }
+    // Build (and thereby validate) the frame once for all subscribers.
+    const frame = buildSseFrame(event, data, eventId);
 
     if (this.maxHistory > 0) {
       this.messageHistory.push({ id: eventId, event, data });
@@ -973,7 +985,7 @@ export class SSEChannel<
     for (const client of this.subscribers) {
       // Isolate per client: one throwing subscriber must not starve the rest.
       try {
-        client.send(event, data, eventId);
+        client.writeBytes(frame);
       } catch {}
     }
   }
