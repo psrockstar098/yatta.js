@@ -101,6 +101,44 @@ All notable changes to Yatta JS are documented here. The format follows
 - Chunked upload size cap; storage symlink containment; signed-URL v2 uses a
   length-prefixed payload; JWT secret length floor, safe-integer `sub`, and
   `exp == now` is rejected; `apiKeys.list` strips `keyHash`.
+- **OAuth consent:** `/oauth/authorize` now renders a consent page by
+  default; approval is a POST with a single-use token bound to user, client,
+  and the exact request parameters. Mark first-party clients
+  `trusted: true` (or pass `trustedClients` / an `approve` hook) to skip it;
+  `requireConsent: false` restores the old auto-approve behaviour.
+- **Realtime topics:** private-looking topics (`user:<other>`, `admin`,
+  `private:`, `dm:`, …) are refused by default on WebSocket and SSE; the
+  shipped `/realtime` endpoint is allowlist-only. Declare public topics with
+  `authorize.publicTopics` / `REALTIME_PUBLIC_TOPICS`, or opt out with
+  `allowAnyTopic` / `REALTIME_ALLOW_ANY_TOPIC=1`.
+- **MCP write gate:** when MCP is enabled, any signed-in user can read, but
+  write tools require the `admin` role or an `mcp:write`/`mcp:admin` scope
+  (`MCP_ALLOW_WRITE_FOR_ALL=1` opts out, `MCP_REQUIRE_ADMIN=1` also gates
+  reads).
+- **Passkey enrolment** is bound to the authenticated session: registration
+  calls take the request, the session user must match, the challenge must
+  finish in the same session, and recent authentication is required by
+  default (`passkeys.allowUnboundRegistration` /
+  `passkeys.requireRecentAuth: false` opt out).
+- **Refresh rotation is atomic:** stores implement `rotateSession`
+  compare-and-swap on version + token hash; the loser of a rotation race
+  re-reads and is judged by the grace/replay rules. Session schemas gained
+  `previousRefreshTokenHash`, `rotatedAt`, `deviceId`, and `deviceName`
+  (auto-migrated on existing databases).
+- **Fleet workers** no longer inherit the full `process.env`; they receive
+  an allowlist (plus `STORAGE_SECRET`, which fleet signing needs). Extend it
+  with `SchedulerOptions.envAllowlist` or `YATTA_FLEET_ENV_ALLOW`.
+- **`NODE_ENV` fails closed:** unset or unknown is production-like; dev
+  surfaces (observe dashboard, terminal mail, ephemeral secrets, hot
+  reload, unverified sessions) need explicit `NODE_ENV=development` or
+  `test`. Booting with no env now requires `AUTH_SECRET`/`STORAGE_SECRET`.
+- **DoH / WebFinger rate limits:** per-IP limits by default (DoH 120/min,
+  WebFinger 30/min, keyed on peer address) with `429` + `Retry-After`;
+  tune or disable via `options.rateLimit`.
+- **BEAT tag index:** live-server proof found the tag-index TTL could
+  shrink below earlier members and drop them from `invalidateTags`; the
+  index now only extends, and becomes permanent when a permanent member is
+  added.
 
 ### Breaking / migration notes
 
@@ -119,6 +157,15 @@ All notable changes to Yatta JS are documented here. The format follows
   `trustProxy` is set — behind a proxy without it, all clients share the
   proxy's bucket. Invalid/empty `where` operators and empty-where `upsert`
   now throw instead of being silently accepted.
+- **Secure defaults above are behaviour changes:** OAuth clients that
+  expected an immediate 302 from `GET /oauth/authorize` now get a consent
+  page unless marked trusted; apps using undeclared realtime topics on the
+  default endpoint must declare them public; passkey registration calls
+  must pass the authenticated request and enrolment more than 10 minutes
+  after login needs re-authentication; `bun src/main.ts` with no
+  `NODE_ENV` refuses to boot without production secrets (set
+  `NODE_ENV=development` locally — the `dev` script already does); fleet
+  workers reading host secrets from `process.env` must allowlist them.
 - **`beat-js` is not on npm yet.** The BEAT integration's optional peer
   cannot be installed from the registry; install it from the BEAT repo
   (`bun add ./path/to/BEAT/sdk/js`) or inject a connected client via
