@@ -165,6 +165,7 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - DB drivers: [docs/adapters.md](docs/adapters.md) · [docs/db-comparison.md](docs/db-comparison.md)
 - Protocols: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md)
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
 
 ## Community & Support
 
