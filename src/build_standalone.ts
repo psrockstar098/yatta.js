@@ -1285,7 +1285,20 @@ function runTscGate(
   if (existsSync(join(cwd, "tsconfig.json"))) {
     const res = spawnSync(
       process.execPath,
-      [tscBin, "--noEmit", "-p", "tsconfig.json"],
+      [
+        tscBin,
+        "--noEmit",
+        "-p",
+        "tsconfig.json",
+        // No lib in the project config means tsc defaults to DOM,
+        // which redeclares console against Bun globals. Server gate:
+        // ES lib only, unless the project chose its own.
+        ...(/"lib"\s*:/.test(
+          readFileSync(join(cwd, "tsconfig.json"), "utf8"),
+        )
+          ? []
+          : ["--lib", "esnext"]),
+      ],
       { cwd, encoding: "utf8" },
     );
     if (res.error) return null;

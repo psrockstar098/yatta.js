@@ -488,12 +488,12 @@ describe("JIT and AOT modes", () => {
     writeFileSync(join(fixture, "server.ts"), entrySource);
     writeFileSync(
       join(fixture, "globals.d.ts"),
-      "declare const Bun: any;\ndeclare const console: any;\ndeclare const process: any;\n",
+      "declare const Bun: any;\ndeclare const process: any;\n",
     );
     writeFileSync(
       join(fixture, "tsconfig.json"),
       JSON.stringify({
-        compilerOptions: { strict: true, types: [] },
+        compilerOptions: { strict: true, types: [], lib: ["esnext", "dom"] },
         include: ["server.ts", "globals.d.ts"],
       }),
     );
@@ -774,12 +774,12 @@ describe("bun check type gate", () => {
     // must not depend on an installed node_modules to be checkable.
     writeFileSync(
       join(fixture, "globals.d.ts"),
-      "declare const Bun: any;\ndeclare const console: any;\ndeclare const process: any;\n",
+      "declare const Bun: any;\ndeclare const process: any;\n",
     );
     writeFileSync(
       join(fixture, "tsconfig.json"),
       JSON.stringify({
-        compilerOptions: { strict: true, types: [] },
+        compilerOptions: { strict: true, types: [], lib: ["esnext", "dom"] },
         include: ["server.ts", "globals.d.ts"],
       }),
     );
