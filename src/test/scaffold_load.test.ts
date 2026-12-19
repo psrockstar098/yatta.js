@@ -54,8 +54,10 @@ beforeAll(async () => {
   execFileSync("bun", ["run", join(ROOT, "src", "cli.ts"), "new", "app"], { cwd: dir, timeout: 180_000 });
 
   const app = join(dir, "app");
-  execFileSync("bun", ["install"], { cwd: app, timeout: 180_000 });
+  // Link first: the scaffold declares yatta.js ^<version>, which may not be
+  // on npm yet; the link satisfies it from this checkout.
   execFileSync("bun", ["link", "yatta.js"], { cwd: app, timeout: 180_000 });
+  execFileSync("bun", ["install"], { cwd: app, timeout: 180_000 });
 
   if (!existsSync(join(app, "node_modules", "yatta.js"))) {
     throw new Error("scaffold did not link; the load test below would be meaningless");
