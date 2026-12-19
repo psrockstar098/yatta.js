@@ -50,6 +50,7 @@
 // - COUNT(*) comes back as a number (intMode "number", the default);
 //   lastInsertRowid is a bigint (converted to Number for "run" mode).
 
+// @ts-ignore optional peer — types resolve when driver installed
 import type { Client, InValue, ResultSet } from "@libsql/client";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -80,9 +81,9 @@ import { TursoConnectionGate } from "./turso_gate";
  * to `bun build`, so the package is resolved from `node_modules` only
  * when a Turso database is actually created.
  */
-function loadLibsql(): typeof import("@libsql/client") {
+function loadLibsql(): any {
   const specifier = ["@libsql", "client"].join("/");
-  try { return require(specifier) as typeof import("@libsql/client"); } catch { throw new Error("Turso/libSQL driver is not installed. Run: bun add @libsql/client"); }
+  try { return require(specifier); } catch { throw new Error("Turso/libSQL driver is not installed. Run: bun add @libsql/client"); }
 }
 import { SqlCompiler } from "../sql_compiler";
 import type { SqlDialect } from "../sql_dialect";
@@ -1692,7 +1693,7 @@ export class TursoAdapter extends TursoSession implements DatabaseAdapter<"async
     let validationClient: Client | null = null;
     try {
       fs.copyFileSync(sourcePath, tempPath);
-      validationClient = loadLibsql().createClient({ url: `file:${tempPath}`, intMode: "number" });
+      validationClient = loadLibsql().createClient({ url: `file:${tempPath}`, intMode: "number" }) as Client;
       const check = await validationClient.execute("PRAGMA quick_check;");
       const ok = check.rows[0] as unknown as { quick_check: string } | undefined;
       if (ok?.quick_check !== "ok") {

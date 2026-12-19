@@ -82,6 +82,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+// @ts-ignore optional peer — types resolve when driver installed
 import type {
   DuckDBConnection,
   DuckDBInstance,
@@ -119,7 +120,7 @@ import { DuckDBDialect, duckSequenceName } from "./duckdb_dialect";
  * runs, and a failure to load it surfaces as a plain error from
  * `ready()` instead of a crash at import time.
  */
-type DuckDBNodeApi = typeof import("@duckdb/node-api");
+type DuckDBNodeApi = any; // optional peer, loaded lazily
 let duckApi: DuckDBNodeApi | null = null;
 async function loadDuckdb(): Promise<DuckDBNodeApi> {
   if (duckApi) return duckApi;
@@ -1911,7 +1912,7 @@ export class DuckDBAdapter extends DuckDBSession implements DatabaseAdapter<"asy
     let testInstance: DuckDBInstance | null = null;
     try {
       const api = await loadDuckdb();
-      testInstance = await api.DuckDBInstance.create(sourcePath, { access_mode: "READ_ONLY" });
+      testInstance = (await api.DuckDBInstance.create(sourcePath, { access_mode: "READ_ONLY" })) as DuckDBInstance;
       const testConn = await testInstance.connect();
       try {
         const reader = await testConn.runAndReadAll(

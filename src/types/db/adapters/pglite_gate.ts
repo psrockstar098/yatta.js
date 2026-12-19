@@ -21,6 +21,7 @@
 //     itself forever.
 
 import { AsyncLocalStorage } from "node:async_hooks";
+// @ts-ignore optional peer — types resolve when driver installed
 import type { PGlite, Transaction as PgTransaction } from "@electric-sql/pglite";
 import { YattaError } from "../errors";
 

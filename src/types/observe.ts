@@ -148,9 +148,9 @@ export function maskHeaders(
   if (!headers) return out;
 
   if (headers instanceof Headers) {
-    for (const [k, v] of headers.entries()) {
+    headers.forEach((v, k) => {
       out[k] = SENSITIVE_HEADERS.has(k.toLowerCase()) ? "[REDACTED]" : v;
-    }
+    });
   } else {
     for (const [k, v] of Object.entries(headers)) {
       out[k] = SENSITIVE_HEADERS.has(k.toLowerCase())

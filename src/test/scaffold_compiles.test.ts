@@ -93,7 +93,12 @@ describe("a scaffolded project compiles", () => {
     // while every template imports `yatta.js/*` and nothing resolves.
     const name = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).name;
 
-    execFileSync("bun", ["link", name], { cwd: project(), encoding: "utf8", timeout: 120_000 });
+        // Point the declared dependency at the link so install does not
+    // need the unpublished version on npm.
+    { const p = JSON.parse(readFileSync(join(project(), "package.json"), "utf8"));
+      p.dependencies["yatta.js"] = "link:yatta.js";
+      writeFileSync(join(project(), "package.json"), JSON.stringify(p, null, 2)); }
+execFileSync("bun", ["link", name], { cwd: project(), encoding: "utf8", timeout: 120_000 });
     execFileSync("bun", ["install"], { cwd: project(), encoding: "utf8", timeout: 180_000 });
 
     const errors = typecheck(project());

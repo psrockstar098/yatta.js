@@ -35,6 +35,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+// @ts-ignore optional peer — types resolve when driver installed
 import type { PGlite, Transaction as PgTransaction } from "@electric-sql/pglite";
 
 // Optional peer: loaded lazily so a plain `npm install yatta.js` does not

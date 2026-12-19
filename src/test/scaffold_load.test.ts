@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -56,7 +56,12 @@ beforeAll(async () => {
   const app = join(dir, "app");
   // Link first: the scaffold declares yatta.js ^<version>, which may not be
   // on npm yet; the link satisfies it from this checkout.
-  execFileSync("bun", ["link", "yatta.js"], { cwd: app, timeout: 180_000 });
+    // Point the declared dependency at the link so install does not
+  // need the unpublished version on npm.
+  { const p = JSON.parse(readFileSync(join(app, "package.json"), "utf8"));
+    p.dependencies["yatta.js"] = "link:yatta.js";
+    writeFileSync(join(app, "package.json"), JSON.stringify(p, null, 2)); }
+execFileSync("bun", ["link", "yatta.js"], { cwd: app, timeout: 180_000 });
   execFileSync("bun", ["install"], { cwd: app, timeout: 180_000 });
 
   if (!existsSync(join(app, "node_modules", "yatta.js"))) {

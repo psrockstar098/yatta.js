@@ -32,6 +32,7 @@
 // whether any context holds the connection.
 
 import { AsyncLocalStorage } from "node:async_hooks";
+// @ts-ignore optional peer — types resolve when driver installed
 import type { Transaction } from "@libsql/client";
 
 export interface ActiveTursoTx {

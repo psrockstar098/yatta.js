@@ -128,9 +128,11 @@ import type { CompiledSql, SqlDialect, UpsertPlan } from "../sql_dialect";
  * Because the import is async, the `Surreal` client is created lazily in
  * `ensureReady()` (below), not in the adapter's synchronous constructor.
  */
-async function loadSurrealNode(): Promise<typeof import("@surrealdb/node")> {
+// @ts-ignore optional peer — declared so the dependency is discoverable
+import type {} from "@surrealdb/node";
+async function loadSurrealNode(): Promise<any> {
   const specifier = ["@surrealdb", "node"].join("/");
-  return (await import(specifier)) as typeof import("@surrealdb/node");
+  try { return await import(specifier); } catch { throw new Error("SurrealDB node engine is not installed. Run: bun add @surrealdb/node"); }
 }
 import type {
   AdapterCapabilities,
