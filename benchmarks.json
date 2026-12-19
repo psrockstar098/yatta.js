@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-12-19T10:48:40Z",
-  "commit": "b2fb52131e50273801178de7c4b53ec18ae0246f",
-  "commit_short": "b2fb521",
-  "commit_url": "https://github.com/psrockstar098/yatta.js/commit/b2fb52131e50273801178de7c4b53ec18ae0246f",
+  "generated_at": "2026-12-19T10:54:13Z",
+  "commit": "111451818b3a5f3bc4a2f6747b0c2b0910503231",
+  "commit_short": "1114518",
+  "commit_url": "https://github.com/psrockstar098/yatta.js/commit/111451818b3a5f3bc4a2f6747b0c2b0910503231",
   "runner": "ubuntu-latest",
   "runtime": "Bun 1.4.2",
   "comparison": {
-    "generated_at": "2026-12-19T10:50:38.155Z",
+    "generated_at": "2026-12-19T10:57:01.093Z",
     "route": "GET /json",
     "method": "one process per framework, 5 repetitions, median of 5 samples; all under Bun (Express/Fastify/Koa via Node-compat, not Node); bare dispatch, client shares runner",
     "bun_version": "1.4.2",
@@ -18,135 +18,135 @@
     "frameworks": [
       {
         "name": "Yatta",
-        "requests_per_sec": 62015,
+        "requests_per_sec": 49349,
         "vs_yatta": 1,
-        "spread_pct": 33.4,
+        "spread_pct": 17.7,
         "samples": [
-          48147,
-          62015,
-          61562,
-          63266,
-          68874
+          41675,
+          48051,
+          49352,
+          49349,
+          50405
         ],
         "latency_ms": {
-          "avg": 1.61,
-          "p50": 1.66,
-          "p95": 2.45,
-          "p99": 3.12
+          "avg": 2.03,
+          "p50": 2.07,
+          "p95": 2.99,
+          "p99": 4.77
         }
       },
       {
         "name": "Raw Bun",
-        "requests_per_sec": 52676,
-        "vs_yatta": 0.85,
-        "spread_pct": 8.1,
+        "requests_per_sec": 38005,
+        "vs_yatta": 0.77,
+        "spread_pct": 12.5,
         "samples": [
-          51005,
-          52676,
-          54459,
-          53836,
-          50196
+          41762,
+          38005,
+          37030,
+          37240,
+          39487
         ],
         "latency_ms": {
-          "avg": 1.9,
-          "p50": 1.69,
-          "p95": 3.74,
-          "p99": 3.92
+          "avg": 2.63,
+          "p50": 2.3,
+          "p95": 4.89,
+          "p99": 5.04
         }
       },
       {
         "name": "Hono",
-        "requests_per_sec": 64044,
-        "vs_yatta": 1.03,
-        "spread_pct": 9.5,
+        "requests_per_sec": 45882,
+        "vs_yatta": 0.93,
+        "spread_pct": 9.2,
         "samples": [
-          66840,
-          64044,
-          65114,
-          61241,
-          60727
+          45882,
+          45234,
+          47081,
+          49152,
+          44933
         ],
         "latency_ms": {
-          "avg": 1.56,
-          "p50": 1.62,
-          "p95": 2.32,
-          "p99": 3
+          "avg": 2.18,
+          "p50": 2.14,
+          "p95": 4.22,
+          "p99": 4.96
         }
       },
       {
         "name": "Elysia",
-        "requests_per_sec": 58585,
-        "vs_yatta": 0.94,
-        "spread_pct": 9.3,
+        "requests_per_sec": 42257,
+        "vs_yatta": 0.86,
+        "spread_pct": 12.4,
         "samples": [
-          61122,
-          55663,
-          60531,
-          58352,
-          58585
+          40781,
+          42257,
+          39398,
+          43044,
+          44636
         ],
         "latency_ms": {
-          "avg": 1.71,
-          "p50": 1.59,
-          "p95": 3.31,
-          "p99": 3.89
+          "avg": 2.37,
+          "p50": 2.08,
+          "p95": 4.37,
+          "p99": 5.09
         }
       },
       {
         "name": "Express",
-        "requests_per_sec": 29581,
-        "vs_yatta": 0.48,
-        "spread_pct": 7.8,
+        "requests_per_sec": 26400,
+        "vs_yatta": 0.53,
+        "spread_pct": 6.3,
         "samples": [
-          31118,
-          29581,
-          28815,
-          29238,
-          30107
+          26714,
+          25060,
+          25667,
+          26400,
+          26721
         ],
         "latency_ms": {
-          "avg": 3.38,
-          "p50": 3.17,
-          "p95": 5.59,
-          "p99": 6.86
+          "avg": 3.79,
+          "p50": 3.37,
+          "p95": 6.53,
+          "p99": 7.58
         }
       },
       {
         "name": "Fastify",
-        "requests_per_sec": 44170,
-        "vs_yatta": 0.71,
-        "spread_pct": 6.8,
+        "requests_per_sec": 39182,
+        "vs_yatta": 0.79,
+        "spread_pct": 8.2,
         "samples": [
-          44170,
-          45566,
-          44240,
-          42556,
-          43014
+          39198,
+          36846,
+          36501,
+          39703,
+          39182
         ],
         "latency_ms": {
-          "avg": 2.26,
-          "p50": 2.17,
-          "p95": 4.01,
-          "p99": 4.43
+          "avg": 2.55,
+          "p50": 2.52,
+          "p95": 4.16,
+          "p99": 4.96
         }
       },
       {
         "name": "Koa",
-        "requests_per_sec": 33450,
-        "vs_yatta": 0.54,
-        "spread_pct": 12.2,
+        "requests_per_sec": 29100,
+        "vs_yatta": 0.59,
+        "spread_pct": 18.7,
         "samples": [
-          31787,
-          35881,
-          32601,
-          33450,
-          33686
+          32085,
+          28179,
+          29100,
+          26652,
+          29823
         ],
         "latency_ms": {
-          "avg": 2.99,
-          "p50": 2.68,
-          "p95": 5.14,
-          "p99": 5.81
+          "avg": 3.44,
+          "p50": 3.16,
+          "p95": 5.92,
+          "p99": 6.87
         }
       }
     ]
