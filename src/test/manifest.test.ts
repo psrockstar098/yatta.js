@@ -278,7 +278,10 @@ describe("Nothing is declared that nothing imports", () => {
   it("declares no devDependency the source never reaches", () => {
     const used = importedPackages();
 
-    expect(unused(Object.keys(manifest.devDependencies), used, tsconfigTypes())).toEqual([]);
+    // typescript is a tool, not an import: the typecheck script and the
+    // build type-gate fallback (Bun without `bun check`) run its binary.
+    const alsoUsed = new Set([...tsconfigTypes(), "typescript"]);
+    expect(unused(Object.keys(manifest.devDependencies), used, alsoUsed)).toEqual([]);
   });
 
   it("declares no dependency the source never reaches", () => {

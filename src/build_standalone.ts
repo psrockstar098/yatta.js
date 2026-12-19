@@ -1280,6 +1280,20 @@ function runTscGate(
   ];
   const tscBin = candidates.find((c) => existsSync(c));
   if (!tscBin) return null;
+  // A project tsconfig is the project's own gate config: honour it.
+  // (Passing files alongside it is TS5112 on TypeScript 7.)
+  if (existsSync(join(cwd, "tsconfig.json"))) {
+    const res = spawnSync(
+      process.execPath,
+      [tscBin, "--noEmit", "-p", "tsconfig.json"],
+      { cwd, encoding: "utf8" },
+    );
+    if (res.error) return null;
+    return {
+      status: res.status ?? 1,
+      output: [res.stdout, res.stderr].filter(Boolean).join("\n").trim(),
+    };
+  }
   const res = spawnSync(
     process.execPath,
     [
