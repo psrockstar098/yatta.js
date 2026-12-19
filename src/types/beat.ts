@@ -354,7 +354,7 @@ export class BeatL2CacheStore implements L2CacheStore {
 export class BeatClusterTransport implements ClusterTransport {
   private readonly client: BeatClientLike;
   private readonly channel: string;
-  private subscription: BeatSubscription | null = null;
+  private readonly subscriptions = new Set<BeatSubscription>();
   private closed = false;
 
   constructor(client: BeatClientLike, prefix: string = DEFAULT_PREFIX) {
@@ -373,6 +373,7 @@ export class BeatClusterTransport implements ClusterTransport {
     handler: (envelope: ClusterEnvelope) => void | Promise<void>,
   ): () => void {
     let active = true;
+    let own: BeatSubscription | null = null;
     // subscribe() is async on the client; the transport contract is
     // sync. Kick it off and guard delivery with `active` so an
     // unsubscribe that lands before the subscription resolves still
@@ -386,13 +387,14 @@ export class BeatClusterTransport implements ClusterTransport {
         } catch {
           return; // Not ours / malformed: drop, never throw into the client.
         }
-        void handler(envelope);
+        void Promise.resolve().then(() => handler(envelope)).catch(() => {});
       })
       .then((sub) => {
         if (!active || this.closed) {
-          void (sub.unsubscribe?.() ?? sub.close?.());
+          void Promise.resolve(sub.unsubscribe?.() ?? sub.close?.()).catch(() => {});
         } else {
-          this.subscription = sub;
+          own = sub;
+          this.subscriptions.add(sub);
         }
       })
       .catch(() => {
@@ -401,17 +403,19 @@ export class BeatClusterTransport implements ClusterTransport {
       });
     return () => {
       active = false;
-      const sub = this.subscription;
-      this.subscription = null;
-      if (sub) void (sub.unsubscribe?.() ?? sub.close?.());
+      if (own) {
+        this.subscriptions.delete(own);
+        void Promise.resolve(own.unsubscribe?.() ?? own.close?.()).catch(() => {});
+        own = null;
+      }
     };
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    const sub = this.subscription;
-    this.subscription = null;
-    if (sub) await (sub.unsubscribe?.() ?? sub.close?.());
+    const subs = [...this.subscriptions];
+    this.subscriptions.clear();
+    await Promise.allSettled(subs.map((sub) => sub.unsubscribe?.() ?? sub.close?.()));
   }
 }
 

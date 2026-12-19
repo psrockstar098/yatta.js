@@ -577,9 +577,14 @@ export class SSEClient<TData = Record<string, unknown>> {
     this.id = crypto.randomUUID();
     this.data = (data ?? {}) as TData;
 
-    this.signal.addEventListener("abort", () => {
-      this.close();
-    });
+    if (this.signal.aborted) {
+      // Already aborted: abort event will never fire again.
+      queueMicrotask(() => this.close());
+    } else {
+      this.signal.addEventListener("abort", () => {
+        this.close();
+      }, { once: true });
+    }
 
     const interval = options.heartbeatInterval ?? 15_000;
     if (interval > 0) {
@@ -898,10 +903,11 @@ export class SSEChannel<
    * @param client SSE client to subscribe.
    */
   subscribe(client: SSEClient<any>): void {
+    if (client.signal.aborted) return;
     this.subscribers.add(client);
     client.signal.addEventListener("abort", () => {
       this.remove(client);
-    });
+    }, { once: true });
   }
 
   /**

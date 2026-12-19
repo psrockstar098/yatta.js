@@ -29,6 +29,11 @@ import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 
+/** Malformed % escapes must 404, not throw URIError as a 500. */
+function decodeSegment(raw: string): string {
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // 0. Security, Sanitization & PII Masking
 // ────────────────────────────────────────────────────────────────────────────
@@ -3797,14 +3802,14 @@ export class ObserverRouter {
     }
 
     if (req.method === "GET" && route.startsWith("/api/analysis/incident/")) {
-      const fingerprint = decodeURIComponent(route.slice("/api/analysis/incident/".length));
+      const fingerprint = decodeSegment(route.slice("/api/analysis/incident/".length));
       const analysis = this.observer.analyzeIncident(fingerprint);
       if (!analysis) return Response.json({ error: "Unknown fingerprint" }, { status: 404 });
       return Response.json(analysis);
     }
 
     if (req.method === "GET" && route.startsWith("/api/analysis/report/")) {
-      const fingerprint = decodeURIComponent(route.slice("/api/analysis/report/".length));
+      const fingerprint = decodeSegment(route.slice("/api/analysis/report/".length));
       const report = this.observer.incidentReport(fingerprint);
       if (!report) return Response.json({ error: "Unknown fingerprint" }, { status: 404 });
       return Response.json(report);
@@ -3815,7 +3820,7 @@ export class ObserverRouter {
     }
 
     if (req.method === "POST" && route.startsWith("/api/analysis/goldens/")) {
-      const name = decodeURIComponent(route.slice("/api/analysis/goldens/".length));
+      const name = decodeSegment(route.slice("/api/analysis/goldens/".length));
       const traceId = url.searchParams.get("trace") ?? "";
       const saved = this.observer.saveGoldenTrace(name, traceId);
       if (!saved) {
@@ -3833,7 +3838,7 @@ export class ObserverRouter {
     }
 
     if (req.method === "GET" && route.startsWith("/api/analysis/compare/")) {
-      const name = decodeURIComponent(route.slice("/api/analysis/compare/".length));
+      const name = decodeSegment(route.slice("/api/analysis/compare/".length));
       const traceId = url.searchParams.get("trace") ?? "";
       const result = this.observer.compareToGolden(name, traceId);
       if (!result) return Response.json({ error: "Unknown golden trace" }, { status: 404 });
@@ -3846,7 +3851,7 @@ export class ObserverRouter {
      * directly — which is exactly what someone would do.
      */
     if (req.method === "POST" && route.startsWith("/api/analysis/action/")) {
-      const kind = decodeURIComponent(route.slice("/api/analysis/action/".length));
+      const kind = decodeSegment(route.slice("/api/analysis/action/".length));
       const body = (await req.json().catch(() => ({}))) as {
         payload?: Record<string, unknown>;
         idempotencyKey?: string;

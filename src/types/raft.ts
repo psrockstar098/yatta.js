@@ -765,7 +765,7 @@ export class RaftNode {
     const delay = Math.max(0, this.electionDeadline - this.clock());
     this.electionTimer = setTimeout(() => {
       this.electionTimer = null;
-      void this.onElectionTimeout();
+      void this.onElectionTimeout().catch(() => { if (this.started && this.role !== "leader") this.scheduleElectionTimer(); });
     }, delay);
   }
 
@@ -774,9 +774,11 @@ export class RaftNode {
     if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
     this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = null;
-      void this.sendHeartbeats().then(() => {
-        if (this.role === "leader") this.scheduleHeartbeatTimer();
-      });
+      void this.sendHeartbeats()
+        .catch(() => {})
+        .then(() => {
+          if (this.role === "leader") this.scheduleHeartbeatTimer();
+        });
     }, this.heartbeatMs);
   }
 

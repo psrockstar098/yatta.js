@@ -951,6 +951,21 @@ export class MemoryAuditStore implements AuthAuditStore {
 
 export class AuthCrypto {
   private static shortSecretWarned = false;
+  // Argon2id at 64MiB per op: unbounded concurrency is a memory DoS.
+  private static kdfActive = 0;
+  private static kdfQueue: Array<() => void> = [];
+  private static async withKdfSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (AuthCrypto.kdfActive >= 4) {
+      await new Promise<void>((resolve) => AuthCrypto.kdfQueue.push(resolve));
+    }
+    AuthCrypto.kdfActive++;
+    try {
+      return await fn();
+    } finally {
+      AuthCrypto.kdfActive--;
+      AuthCrypto.kdfQueue.shift()?.();
+    }
+  }
   readonly encKey: Buffer;
   readonly jwtKey: Buffer;
   readonly oauthKey: Buffer;
@@ -1077,6 +1092,10 @@ export class AuthCrypto {
   }
 
   async hashPassword(password: string): Promise<string> {
+    return AuthCrypto.withKdfSlot(() => this.hashPasswordInner(password));
+  }
+
+  private async hashPasswordInner(password: string): Promise<string> {
     if (typeof Bun !== "undefined" && Bun.password?.hash) {
       return Bun.password.hash(password, {
         algorithm: "argon2id",
@@ -1094,6 +1113,10 @@ export class AuthCrypto {
   }
 
   async verifyPassword(password: string, hash: string): Promise<boolean> {
+    return AuthCrypto.withKdfSlot(() => this.verifyPasswordInner(password, hash));
+  }
+
+  private async verifyPasswordInner(password: string, hash: string): Promise<boolean> {
     // Dispatch on the hash format first. The scrypt branch used to sit below
     // the Bun branch, which returns inside its try/catch — so a `scrypt:` hash
     // minted by the non-Bun fallback (Node deploy, migration, cross-runtime
@@ -1271,6 +1294,7 @@ export class GranularRateLimiter {
    * BEAT rate limiter in yatta.js/beat is the cross-process answer).
    */
   private readonly chains = new Map<string, Promise<void>>();
+  private readonly inFlight = new Map<string, number>();
 
   constructor(
     private readonly store: RateLimitStore,
@@ -1287,9 +1311,13 @@ export class GranularRateLimiter {
         const previous = this.chains.get(key) ?? Promise.resolve();
         let release!: () => void;
         const mine = new Promise<void>((resolve) => (release = resolve));
-        this.chains.set(key, previous.then(() => mine));
+        const tail = previous.then(() => mine);
+        this.chains.set(key, tail);
         await previous;
-        releases.push(release);
+        releases.push(() => {
+          if (this.chains.get(key) === tail) this.chains.delete(key);
+          release();
+        });
       }
       return await fn();
     } finally {
@@ -1323,6 +1351,43 @@ export class GranularRateLimiter {
         );
       }
     }
+  }
+
+  /**
+   * Reserve one credential attempt before verification. Without this a
+   * parallel batch all passes assertAllowed before any failure lands,
+   * so lockout never engages against concurrent guessing. In-flight
+   * attempts count toward maxAttempts; release() in a finally.
+   */
+  async acquireAttempt(
+    bucket: keyof RateLimitConfig,
+    ip: string,
+    identifier?: string,
+  ): Promise<() => void> {
+    await this.assertAllowed(bucket, ip, identifier);
+    if (!this.isEnabled()) return () => {};
+    const rule = this.config[bucket];
+    if (!rule || typeof rule !== "object") return () => {};
+    const keys = [`rl:${bucket}:ip:${ip}`];
+    if (identifier) keys.push(`rl:${bucket}:id:${identifier}`);
+    const windowStart = Date.now() - rule.windowSec * 1000;
+    for (const key of keys) {
+      const record = await this.store.get(key);
+      const hits = record?.hits.filter((t) => t > windowStart).length ?? 0;
+      if (hits + (this.inFlight.get(key) ?? 0) >= rule.maxAttempts) {
+        throw new RateLimitError("Too many attempts. Try again later.");
+      }
+    }
+    for (const key of keys) this.inFlight.set(key, (this.inFlight.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const key of keys) {
+        const n = (this.inFlight.get(key) ?? 1) - 1;
+        if (n <= 0) this.inFlight.delete(key); else this.inFlight.set(key, n);
+      }
+    };
   }
 
   async recordFailure(
@@ -1721,9 +1786,10 @@ export class Auth {
     if (existing) {
       await this.rateLimiter.recordFailure("signup", client.ip, email);
       if (this.config.security?.preventAccountEnumeration ?? true) {
+        if (input.password) await this.crypto.hashPassword(input.password).catch(() => {});
         return {
           user: {
-            id: "pending",
+            id: crypto.randomUUID(),
             email,
             roles: ["user"],
             emailVerified: false,
@@ -1782,6 +1848,23 @@ export class Auth {
   }
 
   async signIn(input: {
+    email: string;
+    password?: string;
+    mfaCode?: string;
+    recoveryCode?: string;
+    req?: Request;
+  }): Promise<AuthResult | MfaChallenge> {
+    const email = this.validateEmail(input.email);
+    const client = this.extractClient(input.req);
+    const release = await this.rateLimiter.acquireAttempt("login", client.ip, email);
+    try {
+      return await this.signInAttempt(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async signInAttempt(input: {
     email: string;
     password?: string;
     mfaCode?: string;
@@ -1986,6 +2069,24 @@ export class Auth {
    *   user who no longer has 2FA on; 401 on a wrong code, after recording a failure.
    */
   async completeMfa(input: {
+    ticket: string;
+    code?: string;
+    recoveryCode?: string;
+    req?: Request;
+  }): Promise<AuthResult> {
+    const claims = input.ticket ? this.jwt.verify(input.ticket) : null;
+    const user = claims?.type === "mfa" ? await this.store.findUserById(claims.sub) : null;
+    if (!user) return this.completeMfaAttempt(input); // inner throws the uniform error
+    const client = this.extractClient(input.req);
+    const release = await this.rateLimiter.acquireAttempt("login", client.ip, user.email);
+    try {
+      return await this.completeMfaAttempt(input);
+    } finally {
+      release();
+    }
+  }
+
+  private async completeMfaAttempt(input: {
     ticket: string;
     code?: string;
     recoveryCode?: string;
@@ -3219,6 +3320,7 @@ export class AuthMfa {
     userId: string,
     code: string,
     req: Request,
+    currentCode?: string,
   ): Promise<{ recoveryCodes: string[] }> {
     // Same gate as beginSetup: turning 2FA on needs a freshly authenticated
     // session for this user, not just a user id. The request is required —
@@ -3230,6 +3332,19 @@ export class AuthMfa {
 
     const user = await this.auth.store.findUserById(userId);
     if (!user) throw new AuthError("User not found", 404);
+
+    // Re-enrolment replaces the factor: require the OLD factor, same
+    // as disable(), or a stolen fresh session locks the victim out.
+    if (user.twoFactorEnabled) {
+      if (!currentCode || !user.encryptedTwoFactorSecret) {
+        throw new AuthError("Current two-factor code required to replace MFA", 400);
+      }
+      const oldSecret = this.auth.crypto.decrypt(user.encryptedTwoFactorSecret);
+      const okOld =
+        this.verifyCode(oldSecret, currentCode, user) === true ||
+        (await this.consumeRecoveryCode(userId, currentCode));
+      if (!okOld) throw new UnauthorizedError("Invalid current two-factor code");
+    }
 
     let setupSecret: string | null = null;
     const pending = await this.auth.challengeStore.get(mfaSetupKey(userId));
@@ -3306,7 +3421,24 @@ export class AuthMfa {
     await this.auth.emit("mfa.disabled", { userId: user.id }, req);
   }
 
+  private recoveryChains = new Map<string, Promise<unknown>>();
   async consumeRecoveryCode(userId: string, rawCode: string): Promise<boolean> {
+    // Serialize per user: parallel calls read the same code list and
+    // one recovery code minted several sessions.
+    const previous = this.recoveryChains.get(userId) ?? Promise.resolve();
+    const run = previous.then(
+      () => this.consumeRecoveryCodeInner(userId, rawCode),
+      () => this.consumeRecoveryCodeInner(userId, rawCode),
+    );
+    this.recoveryChains.set(userId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.recoveryChains.get(userId) === run) this.recoveryChains.delete(userId);
+    }
+  }
+
+  private async consumeRecoveryCodeInner(userId: string, rawCode: string): Promise<boolean> {
     const user = await this.auth.store.findUserById(userId);
     if (!user || !user.twoFactorRecoveryCodes) return false;
 

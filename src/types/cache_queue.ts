@@ -1417,8 +1417,8 @@ export class SQLiteL2CacheStore implements L2CacheStore {
     `);
 
     this.db.run(`
-      CREATE INDEX IF NOT EXISTS "idx_yatta_cache_tags_tag" 
-      ON "_yatta_cache_tags"(tag);
+      CREATE INDEX IF NOT EXISTS "idx_yatta_cache_tags_key"
+      ON "_yatta_cache_tags"(cache_key);
     `);
   }
 

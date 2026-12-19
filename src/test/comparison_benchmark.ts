@@ -262,10 +262,10 @@ for (const key of keys) {
     rps: median,
     median,
     spread: median === 0 ? 0 : ((sorted.at(-1)! - sorted[0]!) / median) * 100,
-    avg: runs[0]!.avg,
-    p50: runs[0]!.p50,
-    p95: runs[0]!.p95,
-    p99: runs[0]!.p99,
+    avg: runs[Math.floor(runs.length / 2)]!.avg,
+    p50: runs[Math.floor(runs.length / 2)]!.p50,
+    p95: runs[Math.floor(runs.length / 2)]!.p95,
+    p99: runs[Math.floor(runs.length / 2)]!.p99,
     samples,
   });
 }

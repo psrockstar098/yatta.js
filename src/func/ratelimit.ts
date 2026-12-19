@@ -505,9 +505,15 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
       const previous = chains.get(key) ?? Promise.resolve();
       let release!: () => void;
       const mine = new Promise<void>((resolve) => (release = resolve));
-      chains.set(key, previous.then(() => mine));
+      const tail = previous.then(() => mine);
+      chains.set(key, tail);
       await previous;
-      releases.push(release);
+      releases.push(() => {
+        // Drop our entry unless a waiter already chained behind us,
+        // else forged keys grow this map forever past the store cap.
+        if (chains.get(key) === tail) chains.delete(key);
+        release();
+      });
     }
     return () => {
       for (const release of releases.reverse()) release();

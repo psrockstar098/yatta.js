@@ -39,6 +39,8 @@ const MAX_BUCKETS = 10_000;
 export function createIpRateLimiter(
   options: IpRateLimitOptions,
 ): IpRateLimiter {
+  if (!Number.isFinite(options.limit) || options.limit < 1) throw new RangeError("ip rate limit: limit must be >= 1");
+  if (!Number.isFinite(options.windowMs) || options.windowMs < 1) throw new RangeError("ip rate limit: windowMs must be >= 1");
   const buckets = new Map<string, { count: number; resetAt: number }>();
 
   function keyFor(req: Request): string {

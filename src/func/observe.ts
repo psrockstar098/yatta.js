@@ -10,7 +10,7 @@ export const observer = createObserver({
   service: "yatta",
   environment: process.env.NODE_ENV || "development",
   bufferSize: 2000,
-  tracesSampleRate: 1,
+  tracesSampleRate: Number(process.env.YATTA_TRACES_SAMPLE_RATE ?? (isExplicitDevelopment() ? 1 : 0.1)),
   logLevel: "debug",
 
   // Served by src/main.ts on the observer's own paths.

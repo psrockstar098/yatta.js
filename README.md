@@ -79,8 +79,13 @@ api.get("/users/:id", async (ctx) => {
 });
 
 api.post("/users", async (ctx) => {
-  const body = await ctx.json();
-  return API.json(db.users.insert(body), { status: 201 });
+  const body = (await ctx.json()) as { name?: unknown; age?: unknown };
+  if (typeof body.name !== "string" || !body.name.trim()) {
+    throw new HttpError(400, "name is required");
+  }
+  const age = typeof body.age === "number" ? body.age : undefined;
+  const user = await db.users.insert({ name: body.name.trim(), age });
+  return API.json(user, { status: 201 });
 });
 
 Bun.serve({ port: 4000, fetch: (req) => api.handle(req, {}) });

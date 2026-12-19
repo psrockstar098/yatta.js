@@ -34,7 +34,6 @@ export function registerWorkers(): void {
   if (registered) {
     throw new Error("registerWorkers() called more than once. Two worker pools would take the same leases twice.");
   }
-  registered = true;
 
   jobs.handle("send-email", async ({ data }) => {
     await mailer.send({
@@ -51,6 +50,7 @@ export function registerWorkers(): void {
   });
 
   defaultWorker();
+  registered = true;
 }
 
 /** The worker pool, started by {@link registerWorkers}. */

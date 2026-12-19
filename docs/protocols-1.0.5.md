@@ -1,6 +1,6 @@
 # New in 1.0.5: protocols
 
-Seven small pieces with no extra setup. WebDAV requires a session and MCP is opt-in (see below).
+Seven small pieces with no extra setup. WebDAV requires an admin session and MCP is opt-in (see below).
 Full guides with examples live on the docs site (yatta.js.org).
 
 ## WebDAV — files over HTTP

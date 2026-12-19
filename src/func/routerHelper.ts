@@ -39,7 +39,10 @@ const webdavHandler = createWebDAVHandler(createStorageDavStore(storage.disk()),
     try {
       const { auth } = await import("./auth");
       const session = await auth.getSession(req, { autoRefresh: false });
-      return Boolean(session);
+      if (!session) return false;
+      // Whole storage tree: admin by default, any-user is explicit opt-in.
+      if (process.env.WEBDAV_ALLOW_ANY_USER === "1") return true;
+      return session.user.roles.includes("admin");
     } catch {
       return false;
     }
@@ -62,6 +65,11 @@ const dohHandler = createDoHHandler();
 const oauthIssuer = process.env.APP_URL || "http://localhost:4000";
 const oauthServer = createOAuthServer({
   issuer: oauthIssuer,
+  // Secure default: arbitrary requested scopes (e.g. mcp:write) are
+  // refused unless the operator allowlists them explicitly.
+  scopes: process.env.OAUTH_ALLOWED_SCOPES
+    ? process.env.OAUTH_ALLOWED_SCOPES.split(",").map((s) => s.trim()).filter(Boolean)
+    : ["openid", "profile", "email", "offline_access"],
   clients: clientsFromEnv(process.env),
   resolveUser: async (req) => {
     const { auth } = await import("./auth");

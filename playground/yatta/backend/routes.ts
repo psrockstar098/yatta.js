@@ -31,26 +31,9 @@ api.mount("/auth", auth);
 // Add your own routes here, or create yatta/backend/users.ts and mount it.
 // api.mount("/users", users);
 
-/*
- * Telemetry aliases.
- *
- * The observer answers /_yatta/** itself, ahead of this router. These proxy
- * through it so a client that only knows /api can still read telemetry, and so
- * the numbers match the dashboard exactly rather than being recomputed here.
- */
-api.get("/telemetry", async (ctx) => {
-  const res = await observer.router.handle(
-    new Request(new URL("/_yatta/api/telemetry", ctx.req.url)),
-  );
-  return res ?? Response.json({ error: "unavailable" }, { status: 503 });
-});
+/* Telemetry lives on /_yatta behind YATTA_OBSERVE_TOKEN; no unauthenticated /api aliases. */
 
-api.get("/issues", async (ctx) => {
-  const res = await observer.router.handle(
-    new Request(new URL("/_yatta/api/errors", ctx.req.url)),
-  );
-  return res ?? Response.json({ error: "unavailable" }, { status: 503 });
-});
+
 
 /**
  * Every throw lands in one place, in one shape, and is captured by the

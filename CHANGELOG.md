@@ -10,6 +10,24 @@ All notable changes to Yatta JS are documented here. The format follows
 > covers everything since 1.0.6. The date is filled in when 1.1.0 is published
 > (see [docs/RELEASING.md](docs/RELEASING.md)).
 
+### Fixed (2026-12-19 audit)
+
+- Scaffold no longer proxies telemetry/issues unauthenticated; WebDAV
+  requires an admin session by default (`WEBDAV_ALLOW_ANY_USER=1` opts
+  back in); shipped OAuth refuses non-allowlisted scopes by default
+  (`OAUTH_ALLOWED_SCOPES` to widen, e.g. for `mcp:write`).
+- Parallel login/MFA guessing can no longer bypass lockout (attempts are
+  reserved before verification); Argon2 concurrency is capped; MFA
+  re-enrolment requires the old factor; recovery codes consume once
+  under parallel calls; signup enumeration response/timing hardened.
+- Rate-limiter lock-chain maps no longer grow forever on forged keys;
+  BEAT transport multi-subscribe leak, Raft heartbeat death on error,
+  SSE pre-aborted client leak, observe malformed-% 500 fixed.
+- Publish workflow fixed (removed nonexistent `build:runtime`, correct
+  tarball glob); CI pins Bun 1.4.2; observer trace sampling defaults to
+  0.1 in production (`YATTA_TRACES_SAMPLE_RATE`); cache L2 tag index on
+  `cache_key`; benchmark latencies from the median run.
+
 ### Added
 
 - **Multi-database ORM.** One ORM over five embedded drivers — SQLite
