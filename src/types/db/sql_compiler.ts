@@ -59,6 +59,40 @@ export interface SelectOptions {
 export class SqlCompiler {
   constructor(private readonly dialect: SqlDialect) {}
 
+  /**
+   * Simple-shape SELECT cache: SQL template + ordered param columns,
+   * keyed by query shape (table, column fingerprint, where keys with
+   * null/value tags, select list, order, limit/offset literals).
+   * Compilation is validation-heavy by design and measured as the
+   * largest share of ORM read overhead; the hot shapes (findById,
+   * findFirst by unique column) are scalar-equality selects whose SQL
+   * never changes between calls. Only scalar/null/Date/boolean where
+   * values are eligible — operator objects, AND/OR, arrays, undefined
+   * and non-finite numbers always take the full validating compile.
+   * A miss runs that full compile first (so every validation error
+   * still fires exactly as before) and only then stores the template.
+   * Params are re-serialized per call through serializeValue, so value
+   * encoding and its guards are never cached. Bounded: the map clears
+   * wholesale past 512 shapes rather than growing with attacker-shaped
+   * where keys.
+   */
+  private readonly selectShapeCache = new Map<
+    string,
+    { sql: string; paramKeys: string[] }
+  >();
+  private readonly columnsFingerprint = new WeakMap<
+    Map<string, ColumnDefinition>,
+    { size: number; keys: string }
+  >();
+
+  private fingerprint(columns: Map<string, ColumnDefinition>): string {
+    const hit = this.columnsFingerprint.get(columns);
+    if (hit && hit.size === columns.size) return hit.keys;
+    const keys = [...columns.keys()].join(",");
+    this.columnsFingerprint.set(columns, { size: columns.size, keys });
+    return keys;
+  }
+
   // ── Value encoding ─────────────────────────────────────────────────────
 
   /**
@@ -453,6 +487,114 @@ export class SqlCompiler {
   // ── SELECT ─────────────────────────────────────────────────────────────
 
   compileSelect(
+    tableName: string,
+    columns: Map<string, ColumnDefinition>,
+    options: SelectOptions = {},
+  ): CompiledSql {
+    const shape = this.selectShape(tableName, columns, options);
+    if (shape) {
+      const hit = this.selectShapeCache.get(shape.key);
+      if (hit) {
+        return {
+          sql: hit.sql,
+          params: hit.paramKeys.map((k) =>
+            this.serializeValue(tableName, k, columns.get(k), (options.where as any)[k]),
+          ),
+        };
+      }
+      const compiled = this.compileSelectUncached(tableName, columns, options);
+      if (this.selectShapeCache.size >= 512) this.selectShapeCache.clear();
+      this.selectShapeCache.set(shape.key, {
+        sql: compiled.sql,
+        paramKeys: shape.paramKeys,
+      });
+      return compiled;
+    }
+    return this.compileSelectUncached(tableName, columns, options);
+  }
+
+  /**
+   * Shape signature for the cache above, or null when the query is not
+   * a simple scalar-equality select. Eligibility mirrors compileWhere's
+   * scalar branch exactly: anything it would validate specially
+   * (undefined, NaN/Infinity, operator objects, arrays, AND/OR) is
+   * ineligible and keeps the full compile, errors included.
+   */
+  private selectShape(
+    tableName: string,
+    columns: Map<string, ColumnDefinition>,
+    options: SelectOptions,
+  ): { key: string; paramKeys: string[] } | null {
+    const where = options.where;
+    const paramKeys: string[] = [];
+    let whereShape = "";
+    if (where !== undefined && where !== null) {
+      if (typeof where !== "object" || Array.isArray(where)) return null;
+      const parts: string[] = [];
+      for (const [key, val] of Object.entries(where)) {
+        if (key === "AND" || key === "OR") return null;
+        // Unknown columns keep the full compile (which throws the typo
+        // error) — and a crafted key containing shape separators can
+        // never collide with a cached valid shape.
+        if (columns.size > 0 && !columns.has(key)) return null;
+        if (val === null) {
+          parts.push(`${key}:n`);
+        } else if (
+          typeof val === "string" ||
+          typeof val === "boolean" ||
+          val instanceof Date ||
+          (typeof val === "number" && Number.isFinite(val))
+        ) {
+          parts.push(`${key}:v`);
+          paramKeys.push(key);
+        } else {
+          return null;
+        }
+      }
+      whereShape = parts.join(",");
+    }
+    let orderShape = "";
+    if (options.orderBy) {
+      const orders = Array.isArray(options.orderBy)
+        ? options.orderBy
+        : [options.orderBy];
+      const parts: string[] = [];
+      for (const ord of orders) {
+        for (const [column, dir] of Object.entries(ord)) {
+          const cleanDir = String(dir).toUpperCase();
+          if (columns.size > 0 && !columns.has(column)) return null;
+          if (cleanDir !== "ASC" && cleanDir !== "DESC") return null;
+          parts.push(`${column}:${cleanDir}`);
+        }
+      }
+      orderShape = parts.join(",");
+    }
+    if (
+      options.select !== undefined &&
+      (!Array.isArray(options.select) ||
+        options.select.some((c) => typeof c !== "string" || c.length === 0))
+    ) {
+      return null;
+    }
+    // Undefined (schema columns) and explicit ["*"] compile differently;
+    // their shape tags must not collide.
+    const selectShape =
+      options.select === undefined ? "" : `=${options.select.join(",")}`;
+    return {
+      key: [
+        tableName,
+        this.fingerprint(columns),
+        whereShape,
+        selectShape,
+        orderShape,
+        options.take ?? "",
+        options.skip ?? "",
+      ].join("|"),
+      paramKeys,
+    };
+  }
+
+  private compileSelectUncached(
     tableName: string,
     columns: Map<string, ColumnDefinition>,
     options: SelectOptions = {},

@@ -113,6 +113,7 @@
     "check": "bun run typecheck && bun test",
     "verify:ci": "node scripts/verify-ci.mjs",
     "benchmark": "bun run src/test/benchmark.ts",
+    "bench:comparison": "bun run src/test/comparison_benchmark.ts",
     "tbenchmark": "bun run src/test/tuning_benchmark.ts",
     "bench:workloads": "bun run src/test/workload_benchmark.ts",
     "prepublishOnly": "bun run typecheck && bun test"

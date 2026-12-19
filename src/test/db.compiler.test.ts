@@ -431,3 +431,42 @@ describe("placeholder numbering (Postgres-shaped stub dialect)", () => {
     expect(r.params).toEqual([1, 2, "%bo%"]);
   });
 });
+
+describe("compileSelect simple-shape cache", () => {
+  const c = new SqlCompiler(new SqliteDialect());
+
+  test("same shape, new values: identical SQL, fresh params", () => {
+    const a = c.compileSelect("users", usersCols, { where: { email: "a@b.c" }, take: 1 });
+    const b = c.compileSelect("users", usersCols, { where: { email: "x@y.z" }, take: 1 });
+    expect(b.sql).toBe(a.sql);
+    expect(b.params).toEqual(["x@y.z"]);
+  });
+
+  test("null and value shapes do not collide", () => {
+    const nul = c.compileSelect("users", usersCols, { where: { age: null } });
+    const val = c.compileSelect("users", usersCols, { where: { age: 30 } });
+    expect(nul.sql).toContain('"age" IS NULL');
+    expect(val.sql).toContain('"age" = ?');
+    expect(val.params).toEqual([30]);
+  });
+
+  test("undefined select and explicit star do not collide", () => {
+    const bare = c.compileSelect("users", usersCols, {});
+    const star = c.compileSelect("users", usersCols, { select: ["*"] });
+    expect(bare.sql).not.toBe(star.sql);
+    expect(star.sql).toBe('SELECT * FROM "users";');
+  });
+
+  test("validation still fires on ineligible shapes after caching", () => {
+    c.compileSelect("users", usersCols, { where: { email: "a@b.c" } });
+    expect(() =>
+      c.compileSelect("users", usersCols, { where: { emial: "a@b.c" } as any }),
+    ).toThrow(/does not exist/);
+    expect(() =>
+      c.compileSelect("users", usersCols, { where: { email: undefined } as any }),
+    ).toThrow(/undefined/);
+    expect(() =>
+      c.compileSelect("users", usersCols, { where: { age: NaN } }),
+    ).toThrow(/finite/);
+  });
+});

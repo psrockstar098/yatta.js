@@ -967,6 +967,32 @@ export class SSEChannel<
   ): void;
   broadcast(event: string, data: unknown, id?: string): void;
   broadcast(event: string, data: unknown, id?: string): void {
+    this.broadcastInternal(event, data, undefined, id);
+  }
+
+  /**
+   * Broadcast with the payload already JSON-serialized by the caller, so a
+   * cross-transport publish (WebSocket envelope + SSE frame) stringifies the
+   * data once instead of once per transport. `data` is still the original
+   * value: history and duck-typed `send()` subscribers receive it unchanged.
+   * Only valid for non-string data — string payloads go on the SSE wire raw,
+   * not JSON-quoted.
+   */
+  broadcastPreSerialized(
+    event: string,
+    data: unknown,
+    serializedData: string,
+    id?: string,
+  ): void {
+    this.broadcastInternal(event, data, serializedData, id);
+  }
+
+  private broadcastInternal(
+    event: string,
+    data: unknown,
+    serializedData: string | undefined,
+    id?: string,
+  ): void {
     const eventId = id ?? crypto.randomUUID();
 
     // Serialize before recording history or touching subscribers: a circular
@@ -979,7 +1005,9 @@ export class SSEChannel<
       );
     }
     // Build (and thereby validate) the frame once for all subscribers.
-    const frame = buildSseFrame(event, data, eventId);
+    // A pre-serialized payload is already a JSON string, which buildSseFrame
+    // passes through raw — identical wire bytes to stringifying here.
+    const frame = buildSseFrame(event, serializedData ?? data, eventId);
 
     if (this.maxHistory > 0) {
       this.messageHistory.push({ id: eventId, event, data });
@@ -2530,9 +2558,32 @@ export class RealtimeBroadcaster {
       this.engine.reportError(err, "adapter:publish");
     });
 
+    // Serialize the payload once and reuse it for both local transports.
+    // Previously the WebSocket envelope stringified `data`, then the SSE
+    // frame stringified it again — 2x serialization per publish. A circular
+    // payload throws here exactly as the envelope stringify did before, and
+    // is reported the same way; the SSE leg below still validates/throws.
+    let serializedData: string | undefined;
+    let serializeFailed = false;
+    try {
+      serializedData = JSON.stringify(data);
+    } catch (err) {
+      serializeFailed = true;
+      this.engine.reportError(err, "websocket:publish");
+    }
+
     // 2. Publish to local WebSockets
     try {
-      if (this.engine.server) {
+      if (this.engine.server && serializedData !== undefined) {
+        const payload =
+          `{"id":${JSON.stringify(envelope.id)},"event":${JSON.stringify(event)},` +
+          `"topic":${JSON.stringify(this.topic)},"data":${serializedData},` +
+          `"timestamp":${envelope.timestamp}}`;
+        this.engine.metrics.recordSent(payload.length);
+        this.engine.server.publish(this.topic, payload);
+      } else if (this.engine.server && !serializeFailed) {
+        // Preserve the old wire shape: JSON.stringify drops
+        // undefined/function/symbol `data` fields from the envelope.
         const payload = JSON.stringify(envelope);
         this.engine.metrics.recordSent(payload.length);
         this.engine.server.publish(this.topic, payload);
@@ -2544,7 +2595,11 @@ export class RealtimeBroadcaster {
     // 3. Fix 1: Broadcast to local SSE Channel ONLY IF active subscribers exist
     const chan = this.engine.getChannel(this.topic);
     if (chan && chan.size > 0) {
-      chan.broadcast(event, data, envelope.id);
+      if (serializedData !== undefined && typeof data !== "string") {
+        chan.broadcastPreSerialized(event, data, serializedData, envelope.id);
+      } else {
+        chan.broadcast(event, data, envelope.id);
+      }
     }
   }
 }

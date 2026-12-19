@@ -908,6 +908,41 @@ describe("Realtime — the reachable surface, from handshake to broadcast", () =
       expect(errors[0]!.context).toBe("adapter:publish");
       expect((errors[0]!.error as Error).message).toBe("bus down");
     });
+
+    it("serializes the payload once across WebSocket + SSE roads", async () => {
+      let toJsonCalls = 0;
+      const data = {
+        id: "ord_4",
+        toJSON() {
+          toJsonCalls++;
+          return { id: "ord_4" };
+        },
+      };
+      const wsPayloads: string[] = [];
+      const rt = createRealtime();
+      rt.bindServer({
+        publish: (_t: string, payload: string) => wsPayloads.push(payload),
+        upgrade: () => true,
+      } as AnyWebSocket);
+      const channel = rt.channel("orders");
+
+      const textPromise = sse(new Request("http://host/sse"), (client) => {
+        channel.subscribe(client);
+        rt.to("orders").send("order.created", data, "env-4");
+        client.close();
+      });
+      const text = await textPromise.text();
+
+      // One stringify fed both transports; wire bytes unchanged on each.
+      expect(toJsonCalls).toBe(1);
+      expect(JSON.parse(wsPayloads[0]!)).toMatchObject({
+        id: "env-4",
+        event: "order.created",
+        topic: "orders",
+        data: { id: "ord_4" },
+      });
+      expect(text).toContain('data: {"id":"ord_4"}');
+    });
   });
 
   describe("the global singleton hand-off", () => {

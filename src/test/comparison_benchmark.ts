@@ -49,10 +49,13 @@ type Result = {
 };
 
 const PAYLOAD = { hello: "world", n: 42, ok: true };
-const TOTAL = 20_000;
-const WARMUP = 3_000;
+// 20k requests at ~40k req/s is a 0.5s window — JIT/GC/ramp noise, which is
+// exactly the 18-44% spreads that made the old table unresolvable. 100k/10k
+// gives ~2.5s measured windows; env overrides keep local runs quick.
+const TOTAL = Number(process.env.YATTA_BENCH_TOTAL ?? 100_000);
+const WARMUP = Number(process.env.YATTA_BENCH_WARMUP ?? 10_000);
 const CONCURRENCY = 100;
-const REPEATS = 3;
+const REPEATS = Number(process.env.YATTA_BENCH_REPEATS ?? 5);
 
 // ── Servers ────────────────────────────────────────────────────────────────
 
@@ -140,6 +143,7 @@ async function measure(
 ): Promise<{ rps: number; latencies: number[] }> {
   const latencies: number[] = [];
   let completed = 0;
+  let errors = 0;
   const start = performance.now();
 
   async function worker(): Promise<void> {
@@ -150,11 +154,16 @@ async function measure(
       const t0 = performance.now();
       const res = await fetch(url);
       await res.arrayBuffer();
+      // A framework answering 404/500 fast must not "win" the table.
+      if (res.status !== 200) errors++;
       latencies.push(performance.now() - t0);
     }
   }
 
   await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+  if (errors > 0) {
+    throw new Error(`${url}: ${errors}/${total} responses were not HTTP 200`);
+  }
 
   return { rps: total / ((performance.now() - start) / 1000), latencies };
 }
@@ -224,20 +233,26 @@ const keys = ["yatta", "raw", "hono", "elysia", "express", "fastify", "koa"];
 const collected = new Map<string, Result[]>();
 
 for (let rep = 0; rep < REPEATS; rep++) {
-  const rotated = rep % 2 === 0 ? keys : [...keys].reverse();
+  // Balanced rotation: every framework takes every position across reps,
+  // instead of forward/reverse/forward pinning Yatta to 1,7,1.
+  const shift = rep % keys.length;
+  const rotated = [...keys.slice(shift), ...keys.slice(0, shift)];
 
   for (const key of rotated) {
     const child = spawnSync(
       process.execPath,
       [import.meta.path, "--only", key, "--repeats", "1"],
-      { encoding: "utf8", env: process.env },
+      { encoding: "utf8", env: process.env, timeout: 180_000 },
     );
 
     const line = child.stdout?.split("\n").find((l) => l.startsWith("__YATTA_BENCH__"));
 
-    if (!line) {
-      console.error(`  (${key} produced no result — skipping)`);
-      continue;
+    if (!line || child.status !== 0) {
+      // Publish nothing rather than a table silently missing a framework.
+      console.error(child.stderr ?? "");
+      throw new Error(
+        `${key} produced no result (exit ${child.status ?? "timeout"}) — refusing to publish a partial table`,
+      );
     }
 
     const parsed = JSON.parse(line.slice("__YATTA_BENCH__".length)) as Result;
@@ -256,16 +271,21 @@ for (const key of keys) {
   const samples = runs.flatMap((r) => r.samples);
   const sorted = [...samples].sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)]!;
+  // Latencies must come from the run whose rps IS the median, not from
+  // whichever run happened to sit in the middle of the array.
+  const medianRun = [...runs].sort((a, b) => a.rps - b.rps)[
+    Math.floor(runs.length / 2)
+  ]!;
 
   results.push({
     name: runs[0]!.name,
     rps: median,
     median,
     spread: median === 0 ? 0 : ((sorted.at(-1)! - sorted[0]!) / median) * 100,
-    avg: runs[Math.floor(runs.length / 2)]!.avg,
-    p50: runs[Math.floor(runs.length / 2)]!.p50,
-    p95: runs[Math.floor(runs.length / 2)]!.p95,
-    p99: runs[Math.floor(runs.length / 2)]!.p99,
+    avg: medianRun.avg,
+    p50: medianRun.p50,
+    p95: medianRun.p95,
+    p99: medianRun.p99,
     samples,
   });
 }
@@ -277,8 +297,10 @@ console.log("   YATTA vs EXPRESS vs FASTIFY vs HONO vs ELYSIA vs KOA");
 console.log("=======================================================\n");
 console.log("Route:  GET /json");
 console.log(
-  `Load:   ${TOTAL.toLocaleString()} requests, ${CONCURRENCY} concurrent, keep-alive\n` +
-    `Method: one process per framework, ${REPEATS} repetitions each, median reported\n`,
+  `Load:   ${TOTAL.toLocaleString()} requests, ${CONCURRENCY} concurrent closed-loop fetch workers\n` +
+    `Method: one process per framework, ${REPEATS} repetitions each, median reported.\n` +
+    `All frameworks run under Bun; Express/Fastify/Koa via Bun's Node-compat HTTP server, not Node.\n` +
+    `Bare single-route dispatch only — no auth/db/middleware. Client shares the runner.\n`,
 );
 console.log("| Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |");
 console.log("|-----------|-------------:|---------:|-------:|----:|----:|----:|");
@@ -294,17 +316,26 @@ for (const r of results) {
 
 const raw = results.find((r) => r.name === "Raw Bun");
 if (raw && yatta) {
-  const overhead = (1 / yatta.median - 1 / raw.median) * 1_000_000;
-  console.log(
-    `\n  Yatta dispatch adds about ${overhead.toFixed(1)}µs per request over a\n` +
-      `  handler that returns a static Response. That is the whole cost of routing.`,
-  );
+  const gapPct = Math.abs(raw.median / yatta.median - 1) * 100;
+  if (gapPct > Math.max(raw.spread, yatta.spread)) {
+    const overhead = (1 / yatta.median - 1 / raw.median) * 1_000_000;
+    console.log(
+      `\n  Yatta dispatch adds about ${overhead.toFixed(1)}µs per request over a\n` +
+        `  handler that returns a static Response. That is the whole cost of routing.`,
+    );
+  } else {
+    console.log(
+      `\n  Yatta vs Raw Bun gap (${gapPct.toFixed(0)}%) is inside run-to-run spread ` +
+        `(Yatta ${yatta.spread.toFixed(0)}%, Raw ${raw.spread.toFixed(0)}%) — dispatch overhead not resolved by this benchmark.`,
+    );
+  }
 }
 
-if (yatta && yatta.spread > 15) {
+const worstSpread = Math.max(...results.map((r) => r.spread));
+if (worstSpread > 15) {
   console.log(
-    `\n  Note: Yatta's own spread is ${yatta.spread.toFixed(0)}%, so differences smaller\n` +
-      `  than that are not resolved by this benchmark. Read the spread column.`,
+    `\n  Note: worst spread is ${worstSpread.toFixed(0)}%, so differences smaller\n` +
+      `  than a framework's own spread are not resolved. Read the spread column.`,
   );
 }
 
@@ -324,8 +355,9 @@ await Bun.write(
     {
       generated_at: new Date().toISOString(),
       route: "GET /json",
-      method: `one process per framework, ${REPEATS} repetitions, median of ${REPEATS * 1} samples`,
-      load: { requests: TOTAL, concurrency: CONCURRENCY, keep_alive: true },
+      method: `one process per framework, ${REPEATS} repetitions, median of ${REPEATS} samples; all under Bun (Express/Fastify/Koa via Node-compat, not Node); bare dispatch, client shares runner`,
+      bun_version: Bun.version,
+      load: { requests: TOTAL, warmup: WARMUP, concurrency: CONCURRENCY },
       frameworks: results.map((r) => ({
         name: r.name,
         requests_per_sec: Math.round(r.median),
@@ -345,7 +377,7 @@ await Bun.write(
     null,
     2,
   ),
-).catch(() => {});
+);
 
 console.log(`\n  Wrote ${jsonOut}`);
 console.log("\n=======================================================\n");

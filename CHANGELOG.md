@@ -27,6 +27,21 @@ All notable changes to Yatta JS are documented here. The format follows
   tarball glob); CI pins Bun 1.4.2; observer trace sampling defaults to
   0.1 in production (`YATTA_TRACES_SAMPLE_RATE`); cache L2 tag index on
   `cache_key`; benchmark latencies from the median run.
+- `getSession` resolves session + user in one store lookup (SQL JOIN in
+  the SQLite store; optional `findSessionWithUserByTokenHash/ById` on
+  `AuthStore`, two-lookup fallback for custom stores). A JWT whose `sid`
+  session belongs to a different subject is now refused.
+- Realtime cross-transport publish serializes the payload once for both
+  the WebSocket envelope and the SSE frame (was once per transport).
+- ORM simple-shape SELECT compilation is cached (scalar-equality shapes;
+  operator/AND/OR filters keep the full validating compile, errors
+  included). Params are still serialized per call.
+- Benchmark honesty: 100k requests / 10k warmup / 5 repetitions (was
+  20k/3k/3, a ~0.5s window), balanced framework order, non-200 responses
+  fail the run, a missing framework fails instead of publishing a
+  partial table, dispatch-overhead claim gated on spread, and the
+  README no longer claims separations inside run-to-run spread.
+  `bun run bench:comparison` reproduces it.
 
 ### Added
 

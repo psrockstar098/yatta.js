@@ -160,8 +160,9 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - No PostgreSQL server adapter and no ScyllaDB; embedded drivers only.
 - DuckDB cascade deletes are not atomic; SurrealDB has no foreign keys;
   PGlite is single-connection with a slow first open.
-- Raw Bun and Elysia beat Yatta on a bare `GET /json`; Yatta's win is the
-  full system (DB, auth, jobs, realtime) in one package.
+- Raw Bun, Hono and Elysia medians were above Yatta's on a bare `GET /json`,
+  within run-to-run spread — not separated by that benchmark. Yatta's win is
+  the full system (DB, auth, jobs, realtime) in one package.
 
 ## Documentation
 

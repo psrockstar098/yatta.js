@@ -421,6 +421,20 @@ export interface AuthStore {
   createSession(session: AuthSession): Promise<AuthSession>;
   findSessionById(id: string): Promise<AuthSession | null>;
   findSessionByTokenHash(tokenHash: string): Promise<AuthSession | null>;
+  /**
+   * Session + its user in one lookup — the `getSession` hot path, which
+   * otherwise pays two store round-trips per authenticated request.
+   * Optional so existing custom stores keep working (the caller falls
+   * back to findSession* + findUserById); SQL stores should implement
+   * it as a JOIN. Expired sessions and sessions whose user is gone
+   * return null, matching what getSession does with the two-step path.
+   */
+  findSessionWithUserByTokenHash?(
+    tokenHash: string,
+  ): Promise<{ session: AuthSession; user: AuthUser } | null>;
+  findSessionWithUserById?(
+    id: string,
+  ): Promise<{ session: AuthSession; user: AuthUser } | null>;
   listSessionsByUserId(userId: string): Promise<AuthSession[]>;
   updateSession(
     id: string,
@@ -655,6 +669,18 @@ export class MemoryAuthStore implements AuthStore {
       return s;
     }
     return null;
+  }
+  async findSessionWithUserByTokenHash(tokenHash: string) {
+    const session = await this.findSessionByTokenHash(tokenHash);
+    if (!session) return null;
+    const user = this.users.get(session.userId);
+    return user ? { session, user } : null;
+  }
+  async findSessionWithUserById(id: string) {
+    const session = await this.findSessionById(id);
+    if (!session) return null;
+    const user = this.users.get(session.userId);
+    return user ? { session, user } : null;
   }
   private timingSafeEqual(a: string, b: string): boolean {
     // Hash both values first to avoid leaking length via early return.
@@ -2199,10 +2225,18 @@ export class Auth {
     if (!token) return null;
 
     const sessionTokenHash = this.crypto.hash(token);
-    let session = await this.store.findSessionByTokenHash(sessionTokenHash);
+    // One JOIN when the store supports it; two lookups otherwise. This is
+    // the per-authenticated-request hot path.
+    const joined =
+      await this.store.findSessionWithUserByTokenHash?.(sessionTokenHash);
+    let session =
+      joined?.session ??
+      (this.store.findSessionWithUserByTokenHash
+        ? null
+        : await this.store.findSessionByTokenHash(sessionTokenHash));
 
     if (session && this.isSessionLive(session)) {
-      const user = await this.store.findUserById(session.userId);
+      const user = joined?.user ?? (await this.store.findUserById(session.userId));
       if (!user) return null;
 
       const throttleSec = this.config.session?.activityThrottleSec ?? 300;
@@ -2220,10 +2254,22 @@ export class Auth {
 
     const jwt = this.jwt.verify(token);
     if (jwt && jwt.type === "access") {
-      const user = await this.store.findUserById(jwt.sub);
+      const joinedById = jwt.sid
+        ? await this.store.findSessionWithUserById?.(jwt.sid)
+        : null;
+      // The session must belong to the token's subject: pairing user-by-sub
+      // with session-by-sid independently would accept another user's
+      // session as proof for this subject.
+      if (joinedById && joinedById.user.id !== jwt.sub) return null;
+      const user =
+        joinedById?.user ?? (await this.store.findUserById(jwt.sub));
       if (!user) return null;
 
-      const dbSession = jwt.sid ? await this.store.findSessionById(jwt.sid) : null;
+      const dbSession =
+        joinedById?.session ??
+        (jwt.sid && !this.store.findSessionWithUserById
+          ? await this.store.findSessionById(jwt.sid)
+          : null);
       // Expiry checked here too. A JWT's own `exp` says the token is still
       // parseable; it says nothing about whether the session behind it was revoked
       // or has run out.
