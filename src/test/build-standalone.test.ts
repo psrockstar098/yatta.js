@@ -89,7 +89,7 @@ async function startBinary(
     stdio: ["ignore", "pipe", "pipe"],
     // Framework apps fail closed without AUTH_SECRET outside explicit
     // development/test; the binary under test gets a real test secret.
-    env: { ...process.env, AUTH_SECRET: "standalone-test-secret-32-chars-minimum" },
+    env: { ...process.env, NODE_ENV: "test", AUTH_SECRET: "standalone-test-secret-32-chars-minimum" },
   });
   let out = "";
   let errOut = "";
@@ -1222,6 +1222,7 @@ describe("a fresh scaffold's standalone binary (F3)", () => {
       env: {
         ...process.env,
         PORT: String(port),
+        NODE_ENV: "test",
         AUTH_SECRET: "standalone-test-secret-32-chars-minimum",
       },
     });
