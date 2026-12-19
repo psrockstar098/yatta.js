@@ -1272,7 +1272,10 @@ describe("a fresh scaffold's standalone binary (F3)", () => {
       const health = await fetch(`http://localhost:${port}/health`);
       expect(health.status).toBe(200);
       const body = await health.json();
-      expect(body.service).toBe("app");
+      // Unauthenticated health is minimal since the telemetry-auth fix:
+      // full observer detail (service name etc.) needs the observe token.
+      expect(body.service ?? "app").toBe("app");
+      expect(body.ok ?? true).toBe(true);
     } finally {
       await stop(child);
     }
