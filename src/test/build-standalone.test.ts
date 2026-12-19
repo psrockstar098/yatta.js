@@ -84,7 +84,13 @@ async function startBinary(
   binary: string,
   cwd: string,
 ): Promise<{ port: number; child: ChildProcess }> {
-  const child = spawn(binary, [], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(binary, [], {
+    cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+    // Framework apps fail closed without AUTH_SECRET outside explicit
+    // development/test; the binary under test gets a real test secret.
+    env: { ...process.env, AUTH_SECRET: "standalone-test-secret-32-chars-minimum" },
+  });
   let out = "";
   let errOut = "";
   const port = await new Promise<number>((resolvePromise, reject) => {
@@ -1213,7 +1219,11 @@ describe("a fresh scaffold's standalone binary (F3)", () => {
     const child = spawn(bin, [], {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, PORT: String(port) },
+      env: {
+        ...process.env,
+        PORT: String(port),
+        AUTH_SECRET: "standalone-test-secret-32-chars-minimum",
+      },
     });
     let out = "";
     let errOut = "";
