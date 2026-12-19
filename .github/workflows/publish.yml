@@ -45,9 +45,6 @@ jobs:
       - name: Test
         run: bun test
 
-      - name: Build runtime bundle
-        run: bun run build:runtime
-
       # Release publishing must use the tag from the release event; manual
       # runs fall back to package.json.
       - name: Resolve version
@@ -114,4 +111,4 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.event.release.tag_name }}"
-          gh release upload "$TAG" yatta-*.tgz --clobber
+          gh release upload "$TAG" yatta.js-*.tgz --clobber
