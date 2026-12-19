@@ -89,7 +89,7 @@ async function startBinary(
     stdio: ["ignore", "pipe", "pipe"],
     // Framework apps fail closed without AUTH_SECRET outside explicit
     // development/test; the binary under test gets a real test secret.
-    env: { ...process.env, NODE_ENV: "test", AUTH_SECRET: "standalone-test-secret-32-chars-minimum" },
+    env: { ...process.env, NODE_ENV: "test", APP_URL: "https://app.example.com", AUTH_SECRET: "standalone-test-secret-32-chars-minimum" },
   });
   let out = "";
   let errOut = "";
@@ -955,6 +955,7 @@ const auth = createAuth({
   challengeStore: new MemoryChallengeStore(),
   rateLimitStore: new MemoryRateLimitStore(),
   security: { allowUnverifiedSession: true },
+  email: { appUrl: "https://app.example.com" },
 });
 await store.createUser({
   id: "u1",
@@ -1223,6 +1224,7 @@ describe("a fresh scaffold's standalone binary (F3)", () => {
         ...process.env,
         PORT: String(port),
         NODE_ENV: "test",
+        APP_URL: "https://app.example.com",
         AUTH_SECRET: "standalone-test-secret-32-chars-minimum",
       },
     });
