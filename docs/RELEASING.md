@@ -41,7 +41,7 @@ The `v1.1.0^{}` line from `ls-remote` must equal `git rev-parse HEAD`.
 
 ```sh
 npm pack --dry-run    # audit: file count/size, no tests/fixtures/secrets
-npm publish           # prepublishOnly runs typecheck + tests first
+npm publish           # prepublishOnly runs typecheck (CI runs full tests)
 npm view yatta.js version dist-tags
 ```
 

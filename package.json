@@ -110,7 +110,7 @@
     "!**/fixtures"
   ],
   "scripts": {
-    "dev": "NODE_ENV=development bun --watch src/main.ts",
+    "dev": "bun --watch --env-file=.env.development src/main.ts",
     "start": "bun src/main.ts",
     "cluster": "bun run core_runtime/cluster.ts",
     "test": "bun test",
@@ -121,7 +121,7 @@
     "bench:comparison": "bun run src/test/comparison_benchmark.ts",
     "tbenchmark": "bun run src/test/tuning_benchmark.ts",
     "bench:workloads": "bun run src/test/workload_benchmark.ts",
-    "prepublishOnly": "bun run typecheck && bun test"
+    "prepublishOnly": "bun run typecheck"
   },
   "devDependencies": {
     "@koa/router": "^12.0.0",
@@ -133,11 +133,19 @@
     "fastify": "^5.2.0",
     "hono": "^4.6.0",
     "koa": "^2.15.0",
-    "typescript": "^7"
+    "typescript": "^7",
+    "@duckdb/node-api": "^2.0.1-r.1",
+    "@electric-sql/pglite": "^0.6.0",
+    "@libsql/client": "^0.18.0",
+    "@surrealdb/node": "^3.2.0"
   },
   "peerDependencies": {
     "beat-js": "^0.1.0",
-    "typescript": ">=5.0.0 <8"
+    "typescript": ">=5.0.0 <8",
+    "@duckdb/node-api": "^2.0.1-r.1",
+    "@electric-sql/pglite": "^0.6.0",
+    "@libsql/client": "^0.18.0",
+    "@surrealdb/node": "^3.2.0"
   },
   "peerDependenciesMeta": {
     "beat-js": {
@@ -145,15 +153,23 @@
     },
     "typescript": {
       "optional": true
+    },
+    "@duckdb/node-api": {
+      "optional": true
+    },
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "@libsql/client": {
+      "optional": true
+    },
+    "@surrealdb/node": {
+      "optional": true
     }
   },
   "dependencies": {
-    "@duckdb/node-api": "^2.0.1-r.1",
-    "@electric-sql/pglite": "^0.6.0",
-    "@libsql/client": "^0.18.0",
     "@opentelemetry/api": "^1.9.1",
     "@simplewebauthn/server": "^14.0.2",
-    "@surrealdb/node": "^3.2.0",
     "nodemailer": "^10.0.10",
     "otplib": "12",
     "surrealdb": "^2.2.2",

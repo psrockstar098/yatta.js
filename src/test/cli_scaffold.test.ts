@@ -88,10 +88,10 @@ describe("A scaffolded project is complete", () => {
     // `yatta/main.ts` and the file was written to `src/main.ts`.
     // The dev script opts into development by name (unset NODE_ENV
     // is production-like); the entrypoint follows the env assignment.
-    expect(pkg.scripts.dev).toContain("NODE_ENV=development");
+    expect(pkg.scripts.dev).toContain("--env-file=.env.development");
+    expect(pkg.dependencies["yatta.js"]).toBeDefined();
     const entry = pkg.scripts.dev
-      .replace("NODE_ENV=development ", "")
-      .replace("bun --watch ", "");
+      .replace("bun --watch --env-file=.env.development ", "");
     expect(existsSync(join(dir, entry))).toBe(true);
     expect(pkg.scripts.start.replace("bun ", "")).toBe(entry);
   });

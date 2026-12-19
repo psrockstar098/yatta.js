@@ -35,7 +35,24 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { PGlite, type Transaction as PgTransaction } from "@electric-sql/pglite";
+import type { PGlite, Transaction as PgTransaction } from "@electric-sql/pglite";
+
+// Optional peer: loaded lazily so a plain `npm install yatta.js` does not
+// drag in the ~27MB PGlite WASM bundle for users on SQLite.
+type PGliteCtor = typeof PGlite;
+let pgliteCtor: PGliteCtor | null = null;
+async function loadPGlite(): Promise<PGliteCtor> {
+  if (pgliteCtor) return pgliteCtor;
+  try {
+    const specifier = ["@electric-sql", "pglite"].join("/");
+    pgliteCtor = ((await import(specifier)) as any).PGlite as PGliteCtor;
+  } catch {
+    throw new YattaError(
+      "PGlite driver is not installed. Run: bun add @electric-sql/pglite (or npm install @electric-sql/pglite)",
+    );
+  }
+  return pgliteCtor;
+}
 import { YattaError } from "../errors";
 import type { ColumnDefinition, DatabaseSchema, TableSchema } from "../schema";
 import type { WhereClause } from "../query";
@@ -1074,6 +1091,7 @@ export class PGliteAdapter extends PGliteSession implements DatabaseAdapter<"asy
   private async doInitialize(): Promise<void> {
     if (this.dataDir) this.lockPath = acquireProcessLock(this.dataDir);
     try {
+      const PGlite = await loadPGlite();
       const pg = this.dataDir ? new PGlite(this.dataDir) : new PGlite();
       await pg.waitReady;
       await pg.query("SELECT 1");
@@ -1251,7 +1269,7 @@ export class PGliteAdapter extends PGliteSession implements DatabaseAdapter<"asy
     const blob = new Blob([buf]);
     let probe: PGlite | null = null;
     try {
-      probe = await PGlite.create({ loadDataDir: blob });
+      probe = await (await loadPGlite()).create({ loadDataDir: blob });
       await probe.waitReady;
       const tables = await probe.query(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';`,
@@ -1277,6 +1295,7 @@ export class PGliteAdapter extends PGliteSession implements DatabaseAdapter<"asy
       this.lockPath = acquireProcessLock(this.dataDir);
     }
     try {
+      const PGlite = await loadPGlite();
       const pg = this.dataDir
         ? new PGlite(this.dataDir, { loadDataDir: blob })
         : new PGlite({ loadDataDir: blob });

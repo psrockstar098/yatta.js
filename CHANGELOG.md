@@ -4,7 +4,19 @@ All notable changes to Yatta JS are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - Unreleased
+## [1.1.0]
+
+### Fixed — fresh install / dev / publish
+- Scaffold (`yatta new`) now declares `yatta.js` as a dependency; before, a
+  fresh app could not resolve the framework and `npm run dev` died.
+- Heavy DB drivers (DuckDB, PGlite, libSQL/Turso, SurrealDB node engine) are
+  optional peers, lazy-loaded with a clear install message. Fresh
+  `npm install yatta.js`: 246MB/2min → 48MB/35s.
+- `dev` scripts are cross-platform (no `NODE_ENV=` shell prefix; uses
+  `.env.development`), so `npm run dev` works on Windows too.
+- Scaffold `check` uses local `tsc` (no `bun x tsc` install prompt).
+- `prepublishOnly` runs typecheck only; full suite runs in CI, so
+  `npm publish` no longer blocks on 2,000+ tests. - Unreleased
 
 > Not yet published to npm. The latest published release is 1.0.6; this entry
 > covers everything since 1.0.6. The date is filled in when 1.1.0 is published

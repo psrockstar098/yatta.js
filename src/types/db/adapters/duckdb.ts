@@ -124,7 +124,7 @@ let duckApi: DuckDBNodeApi | null = null;
 async function loadDuckdb(): Promise<DuckDBNodeApi> {
   if (duckApi) return duckApi;
   const specifier = ["@duckdb", "node-api"].join("/");
-  duckApi = (await import(specifier)) as DuckDBNodeApi;
+  try { duckApi = (await import(specifier)) as DuckDBNodeApi; } catch { throw new YattaError("DuckDB driver is not installed. Run: bun add @duckdb/node-api"); }
   return duckApi;
 }
 import type { SqlDialect } from "../sql_dialect";

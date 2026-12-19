@@ -133,10 +133,10 @@ describe("Every command is discoverable", () => {
     }
   });
 
-  it("never shells out to bunx: check uses bun x, and the scaffold check script does too", () => {
+  it("never shells out to bunx or prompts to install tsc", () => {
     expect(cliSource).not.toContain('run("bunx"');
-    expect(cliSource).toContain('run("bun", ["x", "tsc", "--noEmit"])');
-    expect(cliSource).toContain('check: "bun x tsc --noEmit"');
+    expect(cliSource).not.toContain('["x", "tsc"');
+    expect(cliSource).toContain('check: "tsc --noEmit"');
   });
 
   it("cluster resolves cluster.ts from the framework root, not the project entrypoint", () => {

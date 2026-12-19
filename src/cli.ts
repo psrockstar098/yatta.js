@@ -485,11 +485,12 @@ const TEMPLATE_PKG = (name: string) =>
       private: true,
       type: "module",
       scripts: {
-        dev: "NODE_ENV=development bun --watch yatta/main.ts",
+        dev: "bun --watch --env-file=.env.development yatta/main.ts",
         start: "bun yatta/main.ts",
-        check: "bun x tsc --noEmit",
+        check: "tsc --noEmit",
       },
-      devDependencies: { "@types/bun": "latest" },
+      dependencies: { "yatta.js": `^${pkgVersion()}` },
+      devDependencies: { "@types/bun": "1.5.0", typescript: "^5" },
     },
     null,
     2,
@@ -1948,11 +1949,8 @@ function printNextSteps(name: string): void {
   log("");
   log("Next steps:");
   if (name !== ".") log(`  cd ${name}`);
-  log("  bun install");
-  log(`  bun link ${pkgName()}      ${c.dim}# connect to this checkout${c.reset}`);
-  log("  bun run dev");
-  log("");
-  log(`${c.dim}Reconnect after changing the framework: bun link ${pkgName()}${c.reset}`);
+  log("  bun install   # or: npm install");
+  log("  bun run dev   # or: npm run dev");
 }
 
 /**
@@ -2020,6 +2018,7 @@ export function scaffoldInto(dir: string): void {
   writeYattaFolder(join(dir, "yatta"));
   writeFileSync(join(dir, "package.json"), TEMPLATE_PKG(basename(dir)));
   writeFileSync(join(dir, "tsconfig.json"), TEMPLATE_TSCONFIG);
+  writeFileSync(join(dir, ".env.development"), "NODE_ENV=development\n");
   ok(`Scaffolded ${dir}/`);
 }
 
@@ -2605,7 +2604,7 @@ function wireUpProjectPackage(root: string, skipDependency = false): {
   const devIsStock = scripts.dev === undefined || STOCK.test(scripts.dev.trim());
 
   if (devIsStock) {
-    scripts.dev = "NODE_ENV=development bun --watch yatta/main.ts";
+    scripts.dev = "bun --watch --env-file=.env.development yatta/main.ts";
     result.devUpdated = true;
   }
 
@@ -2797,7 +2796,12 @@ function hasTestFiles(cwd: string): boolean {
  * once tsc is clean.
  */
 function cmdCheck(): number {
-  const tsc = run("bun", ["x", "tsc", "--noEmit"]);
+  const localTsc = join(process.cwd(), "node_modules", ".bin", "tsc");
+  if (!existsSync(localTsc)) {
+    fail("TypeScript is not installed in this project. Run: bun add -d typescript");
+    return 1;
+  }
+  const tsc = run(localTsc, ["--noEmit"]);
   if (tsc !== 0) return tsc;
   if (!hasTestFiles(process.cwd())) {
     ok("check: no test files found — typecheck passed, skipping tests.");

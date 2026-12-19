@@ -82,7 +82,7 @@ import { TursoConnectionGate } from "./turso_gate";
  */
 function loadLibsql(): typeof import("@libsql/client") {
   const specifier = ["@libsql", "client"].join("/");
-  return require(specifier) as typeof import("@libsql/client");
+  try { return require(specifier) as typeof import("@libsql/client"); } catch { throw new Error("Turso/libSQL driver is not installed. Run: bun add @libsql/client"); }
 }
 import { SqlCompiler } from "../sql_compiler";
 import type { SqlDialect } from "../sql_dialect";
