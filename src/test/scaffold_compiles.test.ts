@@ -54,7 +54,7 @@ const project = () => join(workDir, "probe");
  */
 function typecheck(cwd: string): string {
   try {
-    return execFileSync("bunx", ["tsc", "--noEmit"], {
+    return execFileSync(join(cwd, "node_modules", ".bin", "tsc"), ["--noEmit"], {
       cwd,
       encoding: "utf8",
       timeout: 240_000,
@@ -82,10 +82,10 @@ describe("a scaffolded project compiles", () => {
     }
   });
 
-  it("declares no framework dependency, because it is meant to be linked", () => {
+  it("declares the framework dependency so npm/bun install works", () => {
     const pkg = JSON.parse(readFileSync(join(project(), "package.json"), "utf8"));
 
-    expect(pkg.dependencies).toBeUndefined();
+    expect(pkg.dependencies["yatta.js"]).toBeDefined();
   });
 
   it("typechecks once this checkout is linked in", () => {
@@ -94,6 +94,7 @@ describe("a scaffolded project compiles", () => {
     const name = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).name;
 
     execFileSync("bun", ["link", name], { cwd: project(), encoding: "utf8", timeout: 120_000 });
+    execFileSync("bun", ["install"], { cwd: project(), encoding: "utf8", timeout: 180_000 });
 
     const errors = typecheck(project());
 
