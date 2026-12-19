@@ -1240,6 +1240,62 @@ export class SQLiteAuthStore implements AuthStore {
     return this.toSession(s);
   }
 
+  /**
+   * Session + user in ONE query for the getSession hot path (was: session
+   * lookup, then user lookup, per authenticated request). Column lists
+   * mirror the users/sessions schema in ./db — keep them in sync when
+   * that schema grows, or the JOIN silently returns stale shapes.
+   */
+  async findSessionWithUserByTokenHash(tokenHash: string) {
+    return this.findSessionWithUser("s.\\"sessionTokenHash\\" = ?", tokenHash);
+  }
+
+  async findSessionWithUserById(id: string) {
+    return this.findSessionWithUser("s.\\"id\\" = ?", id);
+  }
+
+  private findSessionWithUser(where: string, value: string) {
+    const sessionCols = [
+      "id", "userId", "sessionTokenHash", "refreshTokenHash",
+      "previousRefreshTokenHash", "rotatedAt", "expiresAt", "refreshVersion",
+      "deviceId", "deviceName", "userAgent", "ip", "lastSeenAt",
+      "lastAuthenticatedAt", "createdAt",
+    ];
+    const userCols = [
+      "id", "email", "passwordHash", "roles", "emailVerified",
+      "twoFactorEnabled", "encryptedTwoFactorSecret",
+      "twoFactorRecoveryCodes", "credentialVersion", "metadata",
+      "createdAt", "updatedAt",
+    ];
+    const select = [
+      ...sessionCols.map((c) => \`s."\${c}" AS "s_\${c}"\`),
+      ...userCols.map((c) => \`u."\${c}" AS "u_\${c}"\`),
+    ].join(", ");
+    const row = (db as any).rawGet(
+      \`SELECT \${select} FROM "sessions" s JOIN "users" u ON u."id" = s."userId" WHERE \${where} LIMIT 1\`,
+      [value],
+    ) as Record<string, any> | null;
+    if (!row) return null;
+
+    const sessionRow: Record<string, any> = {};
+    for (const c of sessionCols) sessionRow[c] = row[\`s_\${c}\`];
+    if (new Date(sessionRow.expiresAt) < new Date()) return null;
+
+    const userRow: Record<string, any> = {};
+    for (const c of userCols) userRow[c] = row[\`u_\${c}\`];
+    // Raw rows skip the ORM deserializer: JSON columns arrive as text.
+    for (const c of ["roles", "twoFactorRecoveryCodes", "metadata"]) {
+      if (typeof userRow[c] === "string") {
+        try {
+          userRow[c] = JSON.parse(userRow[c]);
+        } catch {
+          /* leave as-is; toUser passes it through like the ORM would not */
+        }
+      }
+    }
+    return { session: this.toSession(sessionRow), user: this.toUser(userRow) };
+  }
+
   async listSessionsByUserId(userId: string): Promise<AuthSession[]> {
     const now = new Date();
     return db.sessions
