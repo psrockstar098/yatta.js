@@ -48,13 +48,14 @@
 //   binary is verified to build and run, and the output says plainly
 //   that AOT speed/memory wins are unverified on this Bun — never
 //   claimed, never silently substituted.
-// - `--explain` is different: its whole value is the report, and on
-//   1.4.4 it just bundles normally with no report. So `--explain` is
-//   accepted only when `bun build --help` lists it, and otherwise the
-//   build stops with the Bun version and an upgrade pointer.
-// - `bun check --aot` does not exist on 1.4.4 ("Unknown flag"), so
-//   the type gate falls back to plain `bun check` there, and says so
-//   in the output. The `--aot` gate needs a newer Bun to verify.
+// - `--explain` is different: its whole value is the report. Bun 1.5
+//   lists it in `bun build --help` and prints the report; on older
+//   Bun it bundled with no report. So `--explain` is accepted only
+//   when the help lists it, its report is surfaced in the output,
+//   and otherwise the build stops with an upgrade pointer.
+// - `bun check --aot` exists on Bun 1.5 (the exact gate, reported as
+//   such). On older Bun the gate falls back to plain `bun check` or
+//   tsc, and says so in the output.
 //
 // Two standalone requirements, measured on Bun 1.4.4 (perf round 2):
 // - The entrypoint must live inside the project directory. `bun build`
@@ -1351,7 +1352,13 @@ function runTypeGate(
 ): { ok: true; note?: string } | { error: string } {
   const first = runCheck(cwd, entry, aot);
   if (first.error) return { error: first.error };
-  if (first.status === 0) return { ok: true };
+  if (first.status === 0) {
+    // Bun 1.5 has the exact `bun check --aot` gate; say so, so the
+    // output distinguishes it from the older-Bun fallbacks below.
+    return aot
+      ? { ok: true, note: "type gate: bun check --aot (exact AOT gate)." }
+      : { ok: true };
+  }
 
   /*
    * No `bun check` on this Bun. An explicitly requested gate fails, because
@@ -1518,7 +1525,7 @@ export function runBuild(cwd: string, args: string[]): BuildOutcome {
   }
 
   // --explain is the one flag whose whole value is output Bun may
-  // not produce: on 1.4.4 it just bundles normally with no report.
+  // not produce: older Bun just bundles normally with no report.
   // So it is accepted only when this Bun lists it, and otherwise the
   // build stops with the Bun version and an upgrade pointer, rather
   // than pretending a report was produced. --aot and --trim pass
@@ -1751,6 +1758,19 @@ export function runBuild(cwd: string, args: string[]): BuildOutcome {
           ]
         : []),
       ...(gateNote ? [`  note: ${gateNote}`] : []),
+      // --explain's whole value is its report (stderr on Bun 1.5);
+      // surface it instead of discarding Bun's output on success.
+      ...(opts.explain !== null
+        ? [
+            "  --explain report:",
+            ...[res.stdout, res.stderr]
+              .filter(Boolean)
+              .join("\n")
+              .trim()
+              .split("\n")
+              .map((line) => `    ${line}`),
+          ]
+        : []),
       ...(resolvedAssets.assets.length > 0
         ? [`  assets embedded: ${resolvedAssets.assets.join(", ")}`]
         : ["  no asset directory embedded (no ./public, no --asset)"]),

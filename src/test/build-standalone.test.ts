@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -502,15 +502,19 @@ describe("JIT and AOT modes", () => {
 
   const servingEntry = `const port = Number(process.env.PORT) || 0;\nconst server = Bun.serve({ port, fetch: () => Response.json({ ok: true }) });\nconsole.log(\`READY \${server.port}\`);\n`;
 
-  it("--aot passes through, builds, runs, and says the gate fell back", async () => {
+  it("--aot passes through, builds, runs, and names its type gate", async () => {
     const fixture = aotFixture(servingEntry);
     try {
       const outcome = runBuild(fixture, ["--standalone", "--entry", "server.ts", "--aot"]);
       expect(outcome.code).toBe(0);
       expect(outcome.lines.join("\n")).toMatch(/mode: AOT/);
-      // The fallback is reported, not hidden.
-      expect(outcome.lines.join("\n")).toMatch(/plain bun check|tsc fallback/);
-      expect(outcome.lines.join("\n")).toMatch(/unverified here/);
+      // The gate that ran is named, not hidden: exact on Bun 1.5,
+      // a reported fallback (unverified) on older Bun.
+      const text = outcome.lines.join("\n");
+      expect(text).toMatch(/type gate: (bun check --aot|plain bun check|tsc fallback)/);
+      if (!text.includes("bun check --aot")) {
+        expect(text).toMatch(/unverified here/);
+      }
       const { port, child } = await startBinary(outcome.outPath!, fixture);
       try {
         expect(await (await fetch(`http://localhost:${port}/`)).json()).toEqual({ ok: true });
@@ -547,16 +551,25 @@ describe("JIT and AOT modes", () => {
     }
   });
 
-  it("refuses --explain without --aot, with --aot on a Bun that produces no reports, and --aot with a foreign target", () => {
+  it("refuses --explain without --aot, reports with --aot when Bun supports it, and refuses a foreign target", () => {
     const explain = runBuild(dir, ["--standalone", "--entry", "server.ts", "--explain"]);
     expect(explain.code).toBe(1);
     expect(explain.lines.join("\n")).toMatch(/--explain needs --aot/);
 
-    // On this Bun --explain just bundles normally with no report, so
-    // asking for it must fail rather than pretend a report was made.
+    // Bun 1.5 produces --explain reports: build succeeds and the
+    // report is surfaced. Older Bun bundles with no report, so
+    // asking must fail rather than pretend a report was made.
+    const explainSupported = spawnSync("bun", ["build", "--help"], {
+      encoding: "utf8",
+    }).stdout.includes("--explain");
     const explainAot = runBuild(dir, ["--standalone", "--entry", "server.ts", "--aot", "--explain"]);
-    expect(explainAot.code).toBe(1);
-    expect(explainAot.lines.join("\n")).toMatch(/does not produce --explain reports/);
+    if (explainSupported) {
+      expect(explainAot.code).toBe(0);
+      expect(explainAot.lines.join("\n")).toMatch(/--explain report:/);
+    } else {
+      expect(explainAot.code).toBe(1);
+      expect(explainAot.lines.join("\n")).toMatch(/does not produce --explain reports/);
+    }
 
     const foreign = runBuild(dir, [
       "--standalone",
@@ -815,14 +828,23 @@ describe("bun check type gate", () => {
   it("points a top-level-await-only entry at `export {};` (TS1375)", () => {
     const fixture = gateFixture(`const value = await Promise.resolve(42);\nconsole.log(value);\n`);
     try {
-      // --aot runs the gate (with the plain-check fallback on this Bun).
+      // Bun 1.5's exact `bun check --aot` gate accepts a top-level-
+      // await script (AOT module semantics), so the AOT build
+      // succeeds; the older plain-check/tsc fallback refuses it
+      // with the TS1375 pointer. Either way the outcome is honest.
       const aot = runBuild(fixture, ["--standalone", "--entry", "server.ts", "--aot"]);
-      expect(aot.code).toBe(1);
-      expect(aot.lines.join("\n")).toMatch(/TS1375/);
-      // The pointer is the fix's own line — the raw checker output
-      // says "Consider adding an empty 'export {}'", which is not this.
-      expect(aot.lines.join("\n")).toMatch(/Add `export \{\};` to the entrypoint/);
-      expect(existsSync(join(fixture, "dist", "app"))).toBe(false);
+      if (aot.lines.join("\n").includes("bun check --aot")) {
+        expect(aot.code).toBe(0);
+        expect(existsSync(join(fixture, "dist", "app"))).toBe(true);
+        rmSync(join(fixture, "dist"), { recursive: true, force: true });
+      } else {
+        expect(aot.code).toBe(1);
+        expect(aot.lines.join("\n")).toMatch(/TS1375/);
+        // The pointer is the fix's own line — the raw checker output
+        // says "Consider adding an empty 'export {}'", which is not this.
+        expect(aot.lines.join("\n")).toMatch(/Add `export \{\};` to the entrypoint/);
+        expect(existsSync(join(fixture, "dist", "app"))).toBe(false);
+      }
       // The --check gate on a JIT build gets the same pointer.
       const jit = runBuild(fixture, ["--standalone", "--entry", "server.ts", "--check"]);
       expect(jit.code).toBe(1);
