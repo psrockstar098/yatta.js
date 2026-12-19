@@ -45,6 +45,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ### Added
 
+- **Reliability building blocks** (direction inspired by NestJS's 2026
+  first-party packages, implemented Yatta-style): `yatta.js/resilience`
+  (timeout/retry/circuit-breaker/bulkhead/fallback), `yatta.js/idempotency`
+  (Idempotency-Key middleware, replay + concurrent-duplicate sharing),
+  `yatta.js/webhooks` (HMAC sign/verify, retrying sender),
+  `yatta.js/http-client` (fetch client, safe-method retries, typed
+  errors), `yatta.js/i18n` (interpolation, plurals, negotiation).
+  See [docs/reliability.md](docs/reliability.md).
+- **Standard Schema validation**: `ctx.json`/`formData` and new
+  `ctx.validatedQuery`/`validatedParams` accept Zod/Valibot/ArkType via
+  the Standard Schema interface; `HttpError` gains a serialized
+  `errorCode`; route-conflict detection (`routeConflictPolicy`);
+  HTTP QUERY routes (`api.query`).
+
 - **Multi-database ORM.** One ORM over five embedded drivers — SQLite
   (default, sync), PGlite, Turso (libSQL), DuckDB, and SurrealDB (async) —
   behind a pluggable `DatabaseAdapter` interface. Same schema and calls

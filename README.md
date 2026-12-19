@@ -32,6 +32,7 @@ Docs: [yatta.js.org](https://yatta.js.org)
 - [x] **Realtime** — SSE + WebSocket, topic pub/sub, backpressure
 - [x] **Observability** — tracing, metrics, logs, issue grouping, SLOs, dashboard at `/_yatta`
 - [x] **Runtime** — hardware-aware worker runtime; CPU work off the I/O loop
+- [x] **Reliability** — resilience policies, idempotency keys, signed webhooks, HTTP client, i18n, Standard Schema validation, route-conflict detection, HTTP QUERY. [Docs](docs/reliability.md)
 
 Each engine imports on its own: `yatta.js/api`, `yatta.js/db`, `yatta.js/auth`, …
 
@@ -170,6 +171,7 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - API Reference: [Yatta JS Reference API](https://yatta-js-reference-api-docs.octri.dev) — generated SDKs, MCP server and monitoring by [Octri](https://octri.dev)
 - DB drivers: [docs/adapters.md](docs/adapters.md) · [docs/db-comparison.md](docs/db-comparison.md)
 - Protocols: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md)
+- Reliability: [docs/reliability.md](docs/reliability.md)
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 

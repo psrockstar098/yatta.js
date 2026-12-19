@@ -32,6 +32,51 @@ export interface Validator<T> {
 }
 
 /**
+ * Standard Schema (standardschema.dev) — the interface Zod, Valibot and
+ * ArkType all implement. Accepting it means any of them validates a Yatta
+ * body/query/params without an adapter, the same direction NestJS 12 took.
+ */
+export interface StandardSchemaV1<Output = unknown, Input = unknown> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly validate: (
+      value: unknown,
+    ) =>
+      | { readonly value: Output }
+      | { readonly issues: ReadonlyArray<{ readonly message: string }> }
+      | Promise<
+          | { readonly value: Output }
+          | { readonly issues: ReadonlyArray<{ readonly message: string }> }
+        >;
+    readonly types?: { readonly input: Input; readonly output: Output };
+  };
+}
+
+/** A `.parse()` validator (Zod-style) or any Standard Schema. */
+export type SchemaValidator<T> = Validator<T> | StandardSchemaV1<T>;
+
+/** Validate `data` with either validator shape; throws ValidationError. */
+export async function validateSchema<T>(
+  schema: SchemaValidator<T>,
+  data: unknown,
+): Promise<T> {
+  try {
+    if ("~standard" in schema) {
+      const result = await schema["~standard"].validate(data);
+      if ("issues" in result) {
+        throw new ValidationError({ issues: result.issues });
+      }
+      return result.value;
+    }
+    return schema.parse(data);
+  } catch (err) {
+    if (err instanceof ValidationError) throw err;
+    throw new ValidationError(err);
+  }
+}
+
+/**
  * What a handler may return.
  *
  * Anything here is coerced into a Response by the router. Returning `undefined`
@@ -80,7 +125,8 @@ export type Method =
   | "PATCH"
   | "DELETE"
   | "HEAD"
-  | "OPTIONS";
+  | "OPTIONS"
+  | "QUERY";
 
 export interface CookieOptions {
   maxAge?: number;
@@ -119,17 +165,58 @@ export interface APIOptions {
    * absent, `ctx.storage` is undefined and handlers must check for it.
    */
   storage?: ContextStorage;
+  /**
+   * What happens when a route is registered that duplicates or shadows an
+   * earlier one (same method, same shape — parameter names do not tell
+   * routes apart). `"warn"` (default) reports it and keeps both, first
+   * registered wins matching; `"throw"` fails at startup; `"allow"` is
+   * silent for apps that register overrides on purpose.
+   */
+  routeConflictPolicy?: "allow" | "warn" | "throw";
+  /** Called for each route conflict, in place of the default warning. */
+  onRouteConflict?: (conflict: RouteConflict) => void;
+}
+
+/** A duplicate/shadowed route registration. */
+export interface RouteConflict {
+  method: Method;
+  /** The path being registered. */
+  path: string;
+  /** The earlier path it duplicates or shadows. */
+  conflictsWith: string;
 }
 
 export class HttpError extends Error {
   status: number;
   details?: unknown;
+  /**
+   * Stable machine-readable code serialized as `errorCode`, so API
+   * consumers branch on it instead of parsing the message.
+   */
+  errorCode?: string;
 
-  constructor(status: number, message: string, details?: unknown) {
+  constructor(
+    status: number,
+    message: string,
+    detailsOrOptions?: unknown,
+  ) {
     super(message);
     this.name = "HttpError";
     this.status = status;
-    this.details = details;
+    if (
+      detailsOrOptions &&
+      typeof detailsOrOptions === "object" &&
+      ("errorCode" in detailsOrOptions || "details" in detailsOrOptions) &&
+      Object.keys(detailsOrOptions).every(
+        (k) => k === "errorCode" || k === "details",
+      )
+    ) {
+      const opts = detailsOrOptions as { errorCode?: string; details?: unknown };
+      this.errorCode = opts.errorCode;
+      this.details = opts.details;
+    } else {
+      this.details = detailsOrOptions;
+    }
   }
 }
 
@@ -155,7 +242,7 @@ export class ValidationError extends HttpError {
       message = cause.message;
     }
 
-    super(400, message, details);
+    super(400, message, { details, errorCode: "VALIDATION_ERROR" });
     this.name = "ValidationError";
     this.cause = cause;
   }
@@ -293,6 +380,16 @@ export class Context<TParams extends RouteParams = RouteParams> {
     return out;
   }
 
+  /** Query parameters validated/coerced by a schema (Zod or Standard Schema). */
+  async validatedQuery<T>(schema: SchemaValidator<T>): Promise<T> {
+    return validateSchema(schema, this.query());
+  }
+
+  /** Route params validated/coerced by a schema, e.g. `id` to a number. */
+  async validatedParams<T>(schema: SchemaValidator<T>): Promise<T> {
+    return validateSchema(schema, this.params);
+  }
+
   private checkBodySize(rawLength: string | null, maxBytes = 10 * 1024 * 1024) {
     const cl = rawLength;
     if (cl && parseInt(cl, 10) > maxBytes) {
@@ -321,7 +418,7 @@ export class Context<TParams extends RouteParams = RouteParams> {
   }
 
   async json<T = unknown>(
-    schema?: Validator<T>,
+    schema?: SchemaValidator<T>,
     options?: { maxBytes?: number },
   ): Promise<T> {
     const maxBytes = options?.maxBytes ?? 10 * 1024 * 1024;
@@ -351,11 +448,7 @@ export class Context<TParams extends RouteParams = RouteParams> {
       }
     }
     if (!schema) return this.rawBodyData as T;
-    try {
-      return schema.parse(this.rawBodyData);
-    } catch (err) {
-      throw new ValidationError(err);
-    }
+    return validateSchema(schema, this.rawBodyData);
   }
 
   /**
@@ -441,7 +534,7 @@ export class Context<TParams extends RouteParams = RouteParams> {
   }
 
   async formData<T = FormData>(
-    schema?: Validator<T>,
+    schema?: SchemaValidator<T>,
     options?: { maxBytes?: number },
   ): Promise<T> {
     const maxBytes = options?.maxBytes ?? 10 * 1024 * 1024;
@@ -481,11 +574,7 @@ export class Context<TParams extends RouteParams = RouteParams> {
       }
     }
 
-    try {
-      return schema.parse(dataObj);
-    } catch (err) {
-      throw new ValidationError(err);
-    }
+    return validateSchema(schema, dataObj);
   }
 
   cookies(): Record<string, string> {
@@ -539,6 +628,8 @@ export class API<TParams extends RouteParams = RouteParams> {
   private errorHandler?: ErrorHandler<TParams>;
   private corsOptions?: CorsOptions;
   private errorLog?: (error: unknown) => void;
+  private routeConflictPolicy: "allow" | "warn" | "throw";
+  private onRouteConflict?: (conflict: RouteConflict) => void;
 
   // Cache: request method -> pre-filtered (incl. HEAD->GET fallback) and
   // pre-sorted (specificity descending) sub-routes. Rebuilt lazily after
@@ -566,6 +657,8 @@ export class API<TParams extends RouteParams = RouteParams> {
     this.declaredPath = path === "/" ? "" : path.replace(/\/$/, "");
     this.errorLog = options.errorLog;
     this.storage = options.storage;
+    this.routeConflictPolicy = options.routeConflictPolicy ?? "warn";
+    this.onRouteConflict = options.onRouteConflict;
   }
 
   /**
@@ -584,20 +677,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "GET",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("GET", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("GET", pathOrHandler, maybeHandler);
   }
 
   post(handler: Handler<TParams>): this;
@@ -606,20 +686,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "POST",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("POST", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("POST", pathOrHandler, maybeHandler);
   }
 
   put(handler: Handler<TParams>): this;
@@ -628,20 +695,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "PUT",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("PUT", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("PUT", pathOrHandler, maybeHandler);
   }
 
   patch(handler: Handler<TParams>): this;
@@ -650,20 +704,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "PATCH",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("PATCH", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("PATCH", pathOrHandler, maybeHandler);
   }
 
   delete(handler: Handler<TParams>): this;
@@ -672,20 +713,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "DELETE",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("DELETE", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("DELETE", pathOrHandler, maybeHandler);
   }
 
   head(handler: Handler<TParams>): this;
@@ -694,20 +722,7 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
-    if (typeof pathOrHandler === "string") {
-      this.subRoutes.push({
-        method: "HEAD",
-        path: pathOrHandler,
-        handler: maybeHandler!,
-        specificity: specificityOf(pathOrHandler),
-        segments: segmentsOf(pathOrHandler),
-      });
-      this.invalidateRouteCache();
-    } else {
-      this.routes.set("HEAD", pathOrHandler);
-    }
-    this.invalidateCorsMethods();
-    return this;
+    return this.register("HEAD", pathOrHandler, maybeHandler);
   }
 
   options(handler: Handler<TParams>): this;
@@ -716,9 +731,32 @@ export class API<TParams extends RouteParams = RouteParams> {
     pathOrHandler: string | Handler<TParams>,
     maybeHandler?: Handler<any>,
   ): this {
+    return this.register("OPTIONS", pathOrHandler, maybeHandler);
+  }
+
+  /**
+   * HTTP QUERY (RFC 10008): a safe, idempotent method with a body — for
+   * searches too complex for a query string. Named `query` like Nest's
+   * `QueryMethod()`; it registers a route, it does not read `?a=b`.
+   */
+  query(handler: Handler<TParams>): this;
+  query(path: string, handler: Handler<any>): this;
+  query(
+    pathOrHandler: string | Handler<TParams>,
+    maybeHandler?: Handler<any>,
+  ): this {
+    return this.register("QUERY", pathOrHandler, maybeHandler);
+  }
+
+  private register(
+    method: Method,
+    pathOrHandler: string | Handler<TParams>,
+    maybeHandler?: Handler<any>,
+  ): this {
     if (typeof pathOrHandler === "string") {
+      this.checkRouteConflict(method, pathOrHandler);
       this.subRoutes.push({
-        method: "OPTIONS",
+        method,
         path: pathOrHandler,
         handler: maybeHandler!,
         specificity: specificityOf(pathOrHandler),
@@ -726,10 +764,34 @@ export class API<TParams extends RouteParams = RouteParams> {
       });
       this.invalidateRouteCache();
     } else {
-      this.routes.set("OPTIONS", pathOrHandler);
+      if (this.routes.has(method)) {
+        this.reportRouteConflict({ method, path: "/", conflictsWith: "/" });
+      }
+      this.routes.set(method, pathOrHandler);
     }
     this.invalidateCorsMethods();
     return this;
+  }
+
+  private checkRouteConflict(method: Method, path: string): void {
+    if (this.routeConflictPolicy === "allow") return;
+    const shape = routeShape(path);
+    for (const r of this.subRoutes) {
+      if (r.method === method && routeShape(r.path) === shape) {
+        this.reportRouteConflict({ method, path, conflictsWith: r.path });
+        return;
+      }
+    }
+  }
+
+  private reportRouteConflict(conflict: RouteConflict): void {
+    const message =
+      `Route conflict: ${conflict.method} ${conflict.path} duplicates or ` +
+      `shadows ${conflict.method} ${conflict.conflictsWith} ` +
+      `(parameter names do not tell routes apart)`;
+    if (this.routeConflictPolicy === "throw") throw new Error(message);
+    if (this.onRouteConflict) this.onRouteConflict(conflict);
+    else console.warn(message);
   }
 
   use(middleware: Middleware<TParams>): this {
@@ -1488,6 +1550,7 @@ export class API<TParams extends RouteParams = RouteParams> {
       return API.json(
         {
           error: error.message,
+          ...(error.errorCode ? { errorCode: error.errorCode } : {}),
           ...(error.details ? { details: error.details } : {}),
         },
         { status: error.status },
@@ -1934,6 +1997,19 @@ function isStaticPath(pattern: string): boolean {
       !s.startsWith(":") &&
       !(s.startsWith("[") && s.endsWith("]")),
   );
+}
+
+/** Shape of a route pattern with parameter names erased, for conflict checks. */
+function routeShape(path: string): string {
+  return segmentsOf(path)
+    .map((seg) =>
+      seg.startsWith(":") || (seg.startsWith("[") && seg.endsWith("]"))
+        ? ":"
+        : seg.startsWith("*") || seg.startsWith("...")
+          ? "*"
+          : seg,
+    )
+    .join("/");
 }
 
 function specificityOf(pattern: string): number {

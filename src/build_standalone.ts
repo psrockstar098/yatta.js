@@ -1119,6 +1119,29 @@ function bunSupportsBuildFlag(flag: string): boolean {
   return bunBuildHelp().includes(flag);
 }
 
+let codegenBanCache: boolean | null = null;
+
+/**
+ * Whether this Bun actually enforces --disallow-code-generation-from-strings.
+ * Older Bun (1.4.2) accepts the flag into execArgv and still runs eval,
+ * so presence in help/execArgv proves nothing — probe by running it.
+ */
+function bunEnforcesCodegenBan(): boolean {
+  if (codegenBanCache === null) {
+    try {
+      const res = spawnSync(
+        "bun",
+        ["--disallow-code-generation-from-strings", "-e", "eval('1')"],
+        { encoding: "utf8" },
+      );
+      codegenBanCache = (res.status ?? 0) !== 0;
+    } catch {
+      codegenBanCache = false;
+    }
+  }
+  return codegenBanCache;
+}
+
 function bunVersion(): string {
   try {
     return Bun.version;
@@ -1242,6 +1265,57 @@ function typeGateError(output: string): string {
   );
 }
 
+/**
+ * tsc as the type gate when `bun check` does not exist. Resolves
+ * TypeScript from the project first, then from Yatta's own install.
+ * Null when no tsc is available — the caller keeps its old behaviour.
+ */
+function runTscGate(
+  cwd: string,
+  entry: string,
+): { status: number; output: string } | null {
+  const candidates = [
+    join(cwd, "node_modules", "typescript", "bin", "tsc"),
+    join(dirname(new URL(import.meta.url).pathname), "..", "node_modules", "typescript", "bin", "tsc"),
+  ];
+  const tscBin = candidates.find((c) => existsSync(c));
+  if (!tscBin) return null;
+  const res = spawnSync(
+    process.execPath,
+    [
+      tscBin,
+      "--noEmit",
+      "--skipLibCheck",
+      "--target",
+      "esnext",
+      "--module",
+      "esnext",
+      "--moduleResolution",
+      "bundler",
+      "--allowImportingTsExtensions",
+      // Entrypoints use Bun globals; without bun types tsc would fail
+      // every real entry on `Cannot find name 'Bun'`.
+      ...(existsSync(
+        join(dirname(tscBin), "..", "..", "@types", "bun"),
+      )
+        ? [
+            "--typeRoots",
+            join(dirname(tscBin), "..", "..", "@types"),
+            "--types",
+            "bun",
+          ]
+        : []),
+      entry,
+    ],
+    { cwd, encoding: "utf8" },
+  );
+  if (res.error) return null;
+  return {
+    status: res.status ?? 1,
+    output: [res.stdout, res.stderr].filter(Boolean).join("\n").trim(),
+  };
+}
+
 function runTypeGate(
   cwd: string,
   entry: string,
@@ -1261,6 +1335,19 @@ function runTypeGate(
    * unverified rather than implying they passed.
    */
   if (isMissingCheckCommand(first.output)) {
+    // Older Bun (1.4.2 in CI) has no `bun check` at all. Fall back to
+    // tsc when TypeScript is resolvable — the gate still stops type
+    // errors instead of refusing every build on that Bun.
+    const tsc = runTscGate(cwd, entry);
+    if (tsc) {
+      if (tsc.status !== 0) return { error: typeGateError(tsc.output) };
+      return {
+        ok: true,
+        note:
+          `type gate: tsc fallback (Bun ${bunVersion()} has no \`bun check\`). ` +
+          `AOT codegen benefit is unverified here.`,
+      };
+    }
     if (required) {
       return {
         error:
@@ -1427,6 +1514,18 @@ export function runBuild(cwd: string, args: string[]): BuildOutcome {
   // entrypoint generates code ships a binary that throws at runtime.
   // Refuse it, and say which construct was found and how to proceed.
   if (opts.disallowCodeGeneration !== null) {
+    if (!bunEnforcesCodegenBan()) {
+      return {
+        code: 1,
+        lines: [
+          "",
+          `yatta build: refusing --disallow-code-generation: this Bun (${bunVersion()}) ` +
+            "accepts the flag but does not enforce it (eval still runs).",
+          "  Upgrade Bun, or drop the flag — shipping a binary that claims",
+          "  the ban without enforcing it would be a false hardening claim.",
+        ],
+      };
+    }
     let source = "";
     try {
       source = readFileSync(resolve(cwd, entry), "utf8");

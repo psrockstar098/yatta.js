@@ -67,7 +67,22 @@ export class IsolatedAppGraph {
             );
         },
       });
-    } else if (!warnedFallback && process.env.YATTA_FLEET_THREAD !== "1") {
+    } else {
+      /*
+       * Fallback (Bun without ModuleGraph, e.g. 1.4.2): the graph shares
+       * this process, so the tenant env the deployer explicitly passed
+       * must land on process.env before the entrypoint imports, or a
+       * subsystem that re-validates its env (auth needs AUTH_SECRET)
+       * fails boot even though the host supplied it. Not isolation —
+       * the warning below says so — but explicit env must not vanish.
+       */
+      const tenantEnv = (globals as any)?.process?.env;
+      if (tenantEnv && typeof tenantEnv === "object") {
+        for (const [key, value] of Object.entries(tenantEnv)) {
+          if (typeof value === "string") process.env[key] = value;
+        }
+      }
+      if (!warnedFallback && process.env.YATTA_FLEET_THREAD !== "1") {
       /*
        * Every fleet worker thread copies this module registry, so without the
        * host-thread check the fallback note prints once per thread — three identical
@@ -75,10 +90,11 @@ export class IsolatedAppGraph {
        * src/test/boot_warning.test.ts.
        */
       warnedFallback = true;
-      console.warn(
-        "[ModuleGraph] Bun.ModuleGraph is unavailable: graphs share one module " +
-          "cache and per-tenant globals/env are NOT applied. Not isolated.",
-      );
+        console.warn(
+          "[ModuleGraph] Bun.ModuleGraph is unavailable: graphs share one module " +
+            "cache and per-tenant globals/env are NOT isolated.",
+        );
+      }
     }
   }
 

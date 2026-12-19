@@ -21,6 +21,7 @@ export {
   ValidationError,
   createAPI,
   routeRequest,
+  validateSchema,
   throttledReload,
   type RouteParams,
   type ExtractRouteParams,
@@ -33,4 +34,9 @@ export {
   type ContextStorage,
   type ContextStorageFileRef,
   type ContextInit,
+  type Method,
+  type Validator,
+  type StandardSchemaV1,
+  type SchemaValidator,
+  type RouteConflict,
 } from "./api";

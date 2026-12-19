@@ -509,7 +509,7 @@ describe("JIT and AOT modes", () => {
       expect(outcome.code).toBe(0);
       expect(outcome.lines.join("\n")).toMatch(/mode: AOT/);
       // The fallback is reported, not hidden.
-      expect(outcome.lines.join("\n")).toMatch(/plain bun check/);
+      expect(outcome.lines.join("\n")).toMatch(/plain bun check|tsc fallback/);
       expect(outcome.lines.join("\n")).toMatch(/unverified here/);
       const { port, child } = await startBinary(outcome.outPath!, fixture);
       try {
@@ -634,7 +634,11 @@ describe("baked runtime flags and the string-to-code ban", () => {
         "--no-addons",
         "--disallow-code-generation",
       ]);
-      expect(outcome.code).toBe(0);
+      if (outcome.code !== 0) {
+        // Bun without ban enforcement (1.4.2): refusal is the contract.
+        expect(outcome.lines.join("\n")).toMatch(/does not enforce it/);
+        return;
+      }
       const binary = outcome.outPath!;
       const { port, child } = await startBinary(binary, fixture);
       try {
@@ -663,7 +667,10 @@ describe("baked runtime flags and the string-to-code ban", () => {
         "server.ts",
         "--disallow-code-generation=strict",
       ]);
-      expect(outcome.code).toBe(0);
+      if (outcome.code !== 0) {
+        expect(outcome.lines.join("\n")).toMatch(/does not enforce it/);
+        return;
+      }
       const { port, child } = await startBinary(outcome.outPath!, fixture);
       try {
         const argv = await (await fetch(`http://localhost:${port}/execargv`)).json();
@@ -881,7 +888,8 @@ describe("a Bun without `bun check`", () => {
         const outcome = runBuild(fixture, ["--standalone", "--entry", "server.ts", "--check"]);
         const text = outcome.lines.join("\n");
         expect(outcome.code).toBe(1);
-        expect(text).toMatch(/has no `bun check`/);
+        // tsc fallback gates the entry; the fake bun then fails compile.
+        expect(text).toMatch(/has no `bun check`|tsc fallback/);
         expect(text).not.toMatch(/does not type-check/);
         expect(existsSync(join(fixture, "dist", "app"))).toBe(false);
       });
@@ -900,7 +908,7 @@ describe("a Bun without `bun check`", () => {
         // The fake bun also fails the compile, but the gate must not claim
         // the entrypoint is broken: the note says the gate was skipped.
         expect(text).not.toMatch(/Type gate failed/);
-        expect(text).toMatch(/type gate: skipped/);
+        expect(text).toMatch(/type gate: (skipped|tsc fallback)/);
       });
     } finally {
       rmSync(fixture, { recursive: true, force: true });

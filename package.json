@@ -75,7 +75,12 @@
     "./replication": "./src/types/replication.ts",
     "./raft": "./src/types/raft.ts",
     "./outbox": "./src/types/outbox.ts",
-    "./beat": "./src/types/beat.ts"
+    "./beat": "./src/types/beat.ts",
+    "./resilience": "./src/types/resilience.ts",
+    "./idempotency": "./src/types/idempotency.ts",
+    "./webhooks": "./src/types/webhooks.ts",
+    "./http-client": "./src/types/http_client.ts",
+    "./i18n": "./src/types/i18n.ts"
   },
   "bin": {
     "yatta": "bin/yatta.js"
