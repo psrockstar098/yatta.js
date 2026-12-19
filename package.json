@@ -132,7 +132,8 @@
     "express": "^4.21.2",
     "fastify": "^5.2.0",
     "hono": "^4.6.0",
-    "koa": "^2.15.0"
+    "koa": "^2.15.0",
+    "typescript": "^7"
   },
   "peerDependencies": {
     "beat-js": "^0.1.0",

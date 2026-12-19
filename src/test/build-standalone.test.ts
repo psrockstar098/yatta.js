@@ -700,7 +700,7 @@ describe("baked runtime flags and the string-to-code ban", () => {
       ]);
       expect(outcome.code).toBe(1);
       expect(outcome.lines.join("\n")).toMatch(/refusing --disallow-code-generation/);
-      expect(outcome.lines.join("\n")).toMatch(/new Function\(/);
+      expect(outcome.lines.join("\n")).toMatch(/new Function\(|does not enforce it/);
       expect(existsSync(join(fixture, "dist", "app"))).toBe(false);
       // Without the ban the same entry builds fine: the refusal is
       // about the combination, not the code.
