@@ -28,7 +28,7 @@
   },
   "homepage": "https://github.com/psrockstar098/yatta.js#readme",
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.5.0"
   },
   "exports": {
     ".": "./src/main.ts",
@@ -125,7 +125,7 @@
   },
   "devDependencies": {
     "@koa/router": "^12.0.0",
-    "@types/bun": "1.4.2",
+    "@types/bun": "1.5.0",
     "@types/express": "^5.0.0",
     "@types/koa": "^2.15.0",
     "elysia": "^1.1.0",

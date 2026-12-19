@@ -24,7 +24,7 @@ All notable changes to Yatta JS are documented here. The format follows
   BEAT transport multi-subscribe leak, Raft heartbeat death on error,
   SSE pre-aborted client leak, observe malformed-% 500 fixed.
 - Publish workflow fixed (removed nonexistent `build:runtime`, correct
-  tarball glob); CI pins Bun 1.4.2; observer trace sampling defaults to
+  tarball glob); CI pins Bun 1.5.0; observer trace sampling defaults to
   0.1 in production (`YATTA_TRACES_SAMPLE_RATE`); cache L2 tag index on
   `cache_key`; benchmark latencies from the median run.
 - `getSession` resolves session + user in one store lookup (SQL JOIN in
@@ -93,6 +93,11 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ### Changed
 
+- **Bun 1.5**: engines now require Bun >= 1.5.0; CI, benchmark, and
+  publish workflows pin Bun 1.5.0; `@types/bun` 1.5.0. Checked against
+  the 1.5 breaking changes: `Bun.serve` development mode is set
+  explicitly from `NODE_ENV` (1.5 defaults to production), async test
+  assertions are awaited, and no `jest.mock`/`vi.mock` hoisting is used.
 - `insertMany` batches on all five drivers (multi-row `VALUES` chunks under
   bind-param limits; one bound-array insert per chunk on SurrealDB), and the
   identity sync after explicit-id inserts is batched to one sync per table.
@@ -221,7 +226,7 @@ All notable changes to Yatta JS are documented here. The format follows
   With `driver: "pglite" | "turso" | "duckdb" | "surrealdb"`,
   `createDatabase` and every table/query call return a `Promise` — `await`
   them. TypeScript enforces this via the mode generic.
-- Requires Bun >= 1.4.0 (unchanged from 1.0.6).
+- Requires Bun >= 1.5.0 (raised from 1.4.0).
 
 ## [1.0.6] - 2026-11
 

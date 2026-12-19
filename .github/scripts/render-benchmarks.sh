@@ -44,7 +44,7 @@ details() {
 {
   echo "# Yatta Benchmarks"
   echo ""
-  echo "> Last run: \`$DATE\` · commit [\`$SHORT_SHA\`](https://github.com/psrockstar098/yatta.js/commit/$COMMIT_SHA) · \`ubuntu-latest\`, Bun 1.4.2"
+  echo "> Last run: \`$DATE\` · commit [\`$SHORT_SHA\`](https://github.com/psrockstar098/yatta.js/commit/$COMMIT_SHA) · \`ubuntu-latest\`, Bun 1.5.0"
   echo ">"
   echo "> Benchmarks run on every push to \`main\` and weekly via GitHub Actions."
   echo "> Numbers come from shared CI runners, so treat them as relative — the trend matters more than any single value."
@@ -141,7 +141,7 @@ data = {
     "commit_short": short,
     "commit_url": f"https://github.com/psrockstar098/yatta.js/commit/{sha}" if sha else None,
     "runner": "ubuntu-latest",
-    "runtime": "Bun 1.4.2",
+    "runtime": "Bun 1.5.0",
     "comparison": None,
 }
 

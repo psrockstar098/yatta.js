@@ -48,7 +48,7 @@ bunx yatta.js new my-app
 cd my-app && bun install && bun run dev
 ```
 
-Or add it to an existing project (requires Bun >= 1.4.0):
+Or add it to an existing project (requires Bun >= 1.5.0):
 
 ```bash
 bun add yatta.js
@@ -157,7 +157,7 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 
 ## Honest limits
 
-- Bun only (>= 1.4.0) — no Node.js runtime support.
+- Bun only (>= 1.5.0) — no Node.js runtime support.
 - No PostgreSQL server adapter and no ScyllaDB; embedded drivers only.
 - DuckDB cascade deletes are not atomic; SurrealDB has no foreign keys;
   PGlite is single-connection with a slow first open.
