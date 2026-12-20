@@ -12,12 +12,28 @@ primitives (`Bun.serve`, `bun:sqlite`, WebSockets, `Bun.password`).
 
 [![CI](https://github.com/psrockstar098/yatta.js/actions/workflows/ci.yml/badge.svg)](https://github.com/psrockstar098/yatta.js/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/yatta.js)](https://www.npmjs.com/package/yatta.js)
-[![downloads](https://img.shields.io/npm/dt/yatta.js)](https://www.npmjs.com/package/yatta.js)
 [![license](https://img.shields.io/npm/l/yatta.js)](./LICENSE)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-view_results-blue)](./BENCHMARKS.md)
 
-**v1.0.6 on npm · 1,934 downloads (checked 2026-12-10) · MIT**
+**Batteries-included backend for Bun · MIT**
 Docs: [yatta.js.org](https://yatta.js.org)
+
+## Quickstart
+
+```bash
+bunx yatta.js new my-app
+cd my-app && bun install && bun run dev
+```
+
+```ts
+import { createAPI, API } from "yatta.js/api";
+const api = createAPI("/api");
+api.get("/hello", () => API.json({ hello: "world" }));
+Bun.serve({ port: 4000, fetch: (req) => api.handle(req, {}) });
+```
+
+Auth, database, jobs, cache, storage, mail, realtime, observability —
+built in, no extra services to run.
 
 ## Features
 
