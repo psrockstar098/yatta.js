@@ -649,6 +649,12 @@ describe("hunter runtime fixes — tiering", () => {
     await expect(hot.head("notes.txt")).rejects.toThrow();
   });
 
+  /*
+   * The explicit timeout is not slack, it is the absence of a flake: 10,005 uploads
+   * take ~1s on an idle machine and were measured at 12s while the rest of the suite
+   * ran alongside it. Against bun's 5s default that made a correct paging loop fail
+   * for being scheduled late.
+   */
   it("runOnce pages through more keys than one 10,000-item list window", async () => {
     // The mover always lists with limit 10,000, so only a hot set larger
     // than one window exercises the paging loop (10,000 + 5 files).
@@ -667,7 +673,7 @@ describe("hunter runtime fixes — tiering", () => {
     await expect(cold.head("f00000.txt")).resolves.toMatchObject({ size: 1 });
     await expect(cold.head("f10004.txt")).resolves.toMatchObject({ size: 1 });
     expect(await hot.list({ limit: 1 })).toHaveLength(0);
-  });
+  }, 120_000);
 
   it("InMemoryAccessTracker caps its records", () => {
     const tracker = new InMemoryAccessTracker(3);

@@ -393,6 +393,10 @@ describe("Mail over real SMTP", () => {
       secure: false,
       ignoreTLS: true,
       defaultFrom: "noreply@yatta.test",
+      // One attempt. The dispatcher's default is 3 retries, which multiplies the wait
+      // by four (5s each, plus backoff, measured at ~23s) and lands two seconds from
+      // the test timeout below — a flake waiting for a slow scheduler tick.
+      retries: 0,
     } as never));
 
     await expect(
@@ -400,11 +404,10 @@ describe("Mail over real SMTP", () => {
     ).rejects.toThrow();
 
     /*
-     * Deliberately no elapsed-time assertion. Nodemailer retries the whole send — four
-     * connections were observed — so the 5s per-attempt greeting timeout lands at ~23s
-     * rather than 5s, and a tighter threshold here would be a flaky test rather than a
-     * strict one. The 25s test timeout *is* the assertion: with nodemailer's 30s greeting
-     * default this takes four times 30s and blows straight through it.
+     * Deliberately no elapsed-time assertion. The 25s test timeout *is* the assertion:
+     * one attempt against nodemailer's 30s greeting default blows straight through it.
+     * Retries are pinned to 0 above so the measurement is one bounded wait rather than
+     * four of them competing with the timeout.
      */
 
     await new Promise<void>((resolve) => silent.close(() => resolve()));
@@ -477,6 +480,10 @@ describe("Mail over real SMTP", () => {
       // Short, so the test is quick; the *presence* of a bounded wait is the point, and
       // the default is pinned by the test above.
       timeouts: { socket: 1500 },
+      // One attempt, so the elapsed time below measures a single bounded wait. With the
+      // default 3 retries the four attempts plus backoff measured 16.2s against a 15s
+      // threshold — a fail caused by the scheduler, not by the transport.
+      retries: 0,
     } as never));
 
     const startedAt = Date.now();
