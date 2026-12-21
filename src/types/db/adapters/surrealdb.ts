@@ -15,15 +15,16 @@
 // no server exists in this environment — and no auth is wired: only
 // servers that accept unauthenticated connections work).
 //
-// `@surrealdb/node` is loaded through `loadSurrealNode()` (a
-// computed-specifier `require`), never statically imported: it loads a
-// native binding at import time, and a static import breaks standalone
-// binaries that never use SurrealDB (see the loader's comment).
+// `surrealdb` and `@surrealdb/node` are optional peers, never statically
+// imported: a static import breaks app startup (and standalone binaries)
+// for every consumer who does not use SurrealDB — and has not installed
+// it. Both load lazily, only when a SurrealDB database is actually used
+// (see the loaders' comments).
 //
 // ── ID mapping (the decision) ─────────────────────────────────────────────
 // The ORM's primary-key column IS the SurrealDB record id. There is no
 // separate `id` field stored in the record:
-//   - On write, the pk value becomes the record id (`new RecordId(table,
+//   - On write, the pk value becomes the record id (a `RecordId(table,
 //     value)` in the `id` slot of the CREATE CONTENT object).
 //   - On read, the returned `RecordId`'s `.id` part becomes the pk column's
 //     value — so an INTEGER pk reads back as a number and a TEXT/UUID pk
@@ -99,15 +100,61 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import {
-  Surreal,
-  RecordId,
-  DateTime,
-  createRemoteEngines,
-  type SurrealQueryable,
-  type SurrealTransaction,
-} from "surrealdb";
+// @ts-ignore optional peer — types resolve when driver installed (one line: ts-ignore covers only the next line, and the error lands on the closing line of a multi-line import)
+import type { Surreal, RecordId, DateTime, SurrealQueryable, SurrealTransaction } from "surrealdb";
 import { YattaError } from "../errors";
+
+/**
+ * Loads the `surrealdb` SDK through a computed-specifier dynamic
+ * `import()`, the same lazy pattern as PGlite's `loadPGlite()`: the
+ * specifier is invisible to `bun build`, so the package is resolved
+ * from `node_modules` only when a SurrealDB database is actually used.
+ * A static import made every app crash at startup with "Cannot find
+ * package 'surrealdb'" when the optional driver was not installed, even
+ * on SQLite. It must be the ESM build, not a sync `require`: the SDK's
+ * CJS build is a second copy of its classes, and a client built from it
+ * does not recognise the ESM `@surrealdb/node` engine's features
+ * (transactions fail with "configured engine does not support").
+ * Selecting SurrealDB without the package fails here with the install
+ * command, not a module-not-found crash.
+ *
+ * Value encoding (RecordId / DateTime construction in the dialect and
+ * the WHERE builder) is synchronous, so it reads the cached module via
+ * `surrealSync()`. Every async entry point awaits `ensureReady()` —
+ * which loads the module — before constructing any value, so the cache
+ * is warm on every internal path.
+ */
+type SurrealModule = {
+  Surreal: typeof Surreal;
+  RecordId: typeof RecordId;
+  DateTime: typeof DateTime;
+  createRemoteEngines: () => Record<string, unknown>;
+};
+let surrealModule: SurrealModule | null = null;
+async function loadSurreal(): Promise<SurrealModule> {
+  if (surrealModule) return surrealModule;
+  const specifier = ["surreal", "db"].join("");
+  try {
+    surrealModule = (await import(specifier)) as SurrealModule;
+  } catch {
+    throw new YattaError(
+      "SurrealDB driver is not installed. Run: bun add surrealdb @surrealdb/node (or npm install surrealdb @surrealdb/node)",
+    );
+  }
+  return surrealModule;
+}
+
+/** The loaded SDK for synchronous value construction (see loadSurreal). */
+function surrealSync(): SurrealModule {
+  if (!surrealModule) {
+    throw new YattaError(
+      "SurrealDB driver is not loaded yet. Open the database through " +
+        'createDatabase({ driver: "surrealdb", ... }) first, and make sure ' +
+        "the driver is installed: bun add surrealdb @surrealdb/node",
+    );
+  }
+  return surrealModule;
+}
 import type { ColumnDefinition, DatabaseSchema, TableSchema } from "../schema";
 import { tokenizeText } from "../search";
 import { SqlCompiler } from "../sql_compiler";
@@ -124,7 +171,8 @@ import type { CompiledSql, SqlDialect, UpsertPlan } from "../sql_dialect";
  * so the package stays out of the binary entirely; a SurrealDB database
  * loads it from `node_modules` at runtime instead, so a standalone binary
  * that USES SurrealDB needs the package resolvable next to it. The
- * `surrealdb` package itself is pure JS and stays statically imported.
+ * `surrealdb` SDK itself is likewise an optional peer, loaded lazily
+ * through `loadSurreal()` above.
  * Because the import is async, the `Surreal` client is created lazily in
  * `ensureReady()` (below), not in the adapter's synchronous constructor.
  */
@@ -295,8 +343,8 @@ function wrapSurrealError(err: unknown, surql?: string): YattaError {
 }
 
 /** Whether a value is a SurrealDB RecordId (instanceof, with a constructor-name fallback). */
-function isRecordId(value: unknown): value is RecordId {
-  if (value instanceof RecordId) return true;
+function isRecordId(value: unknown): boolean {
+  if (surrealModule && value instanceof surrealModule.RecordId) return true;
   return (
     typeof value === "object" &&
     value !== null &&
@@ -307,8 +355,8 @@ function isRecordId(value: unknown): value is RecordId {
 }
 
 /** Whether a value is a SurrealDB DateTime (instanceof, with a constructor-name fallback). */
-function isDateTime(value: unknown): value is DateTime {
-  if (value instanceof DateTime) return true;
+function isDateTime(value: unknown): boolean {
+  if (surrealModule && value instanceof surrealModule.DateTime) return true;
   return (
     typeof value === "object" &&
     value !== null &&
@@ -445,10 +493,10 @@ class SurrealDialect implements SqlDialect {
     }
     if (isDateTime(value)) return value;
     if (value instanceof Date) {
-      return isDatetimeColumn(def) ? new DateTime(value) : value.toISOString();
+      return isDatetimeColumn(def) ? new (surrealSync().DateTime)(value) : value.toISOString();
     }
     if (typeof value === "string" && isDatetimeColumn(def)) {
-      return new DateTime(value);
+      return new (surrealSync().DateTime)(value);
     }
     if (value instanceof Uint8Array) return value;
     if (typeof value === "object" && value !== null) return JSON.stringify(value);
@@ -703,9 +751,10 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
           // The client is created here, not in the constructor: its
           // engines need @surrealdb/node, which only loads through a
           // dynamic import (see loadSurrealNode).
+          const surreal = await loadSurreal();
           const node = await loadSurrealNode();
-          this.holder.db = new Surreal({
-            engines: { ...createRemoteEngines(), ...node.createNodeEngines() },
+          this.holder.db = new surreal.Surreal({
+            engines: { ...surreal.createRemoteEngines(), ...node.createNodeEngines() },
           });
         }
         const db = this.holder.db;
@@ -839,7 +888,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
             );
           }
           try {
-            return alloc.alloc(new RecordId(table, value as string | number));
+            return alloc.alloc(new (surrealSync().RecordId)(table, value as string | number));
           } catch {
             throw new YattaError(
               `Value ${JSON.stringify(value)} is not a valid record id for "${table}".`,
@@ -858,7 +907,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
                 );
               }
               try {
-                return new RecordId(table, v as string | number);
+                return new (surrealSync().RecordId)(table, v as string | number);
               } catch {
                 throw new YattaError(
                   `Value ${JSON.stringify(v)} is not a valid record id for "${table}".`,
@@ -1116,12 +1165,12 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
           `Cannot insert into "${table}": text primary key "${pkCol}" needs a string value, got ${JSON.stringify(pkValue)}.`,
         );
       }
-      contentParts.push(`${qIdent("id")}: ${alloc.alloc(new RecordId(table, pkValue as string | number))}`);
+      contentParts.push(`${qIdent("id")}: ${alloc.alloc(new (surrealSync().RecordId)(table, pkValue as string | number))}`);
     } else if (pkCol !== null && pkDef?.autoIncrement) {
       await this.ensureSequence(table);
       contentParts.push(`${qIdent("id")}: sequence::nextval(${surqlStringLiteral(sequenceName(table))})`);
     } else if (pkCol !== null && pkDef?.isUuid) {
-      contentParts.push(`${qIdent("id")}: ${alloc.alloc(new RecordId(table, crypto.randomUUID()))}`);
+      contentParts.push(`${qIdent("id")}: ${alloc.alloc(new (surrealSync().RecordId)(table, crypto.randomUUID()))}`);
     } else if (pkCol !== null && pkDef?.type === "INTEGER") {
       throw new YattaError(
         `Cannot insert into "${table}": integer primary key "${pkCol}" needs a value. ` +
@@ -1178,7 +1227,7 @@ export class SurrealDBSession implements DatabaseSession<"async"> {
       const repairAlloc = new BindingAllocator();
       const setParts = nullDefaulted.map((key) => `${qIdent(key)} = none`);
       const pkValue = this.dialect.decodeValue(first.id, pkDef);
-      const idBinding = repairAlloc.alloc(new RecordId(table, pkValue as string | number));
+      const idBinding = repairAlloc.alloc(new (surrealSync().RecordId)(table, pkValue as string | number));
       const repaired = await this.runQuery(
         `UPDATE ${qIdent(table)} SET ${setParts.join(", ")} WHERE id = ${idBinding};`,
         repairAlloc.bindings,

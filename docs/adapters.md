@@ -117,6 +117,11 @@ const ddb = await createDatabase({ driver: "duckdb", path: "./app.duckdb", schem
 const sdb = await createDatabase({ driver: "surrealdb", url: "mem://", schema });
 ```
 
+SQLite needs nothing extra. The four async drivers are optional peers,
+lazy-loaded only when selected, so an app that never selects them starts
+without them installed; selecting one without its package fails with the
+install command (for SurrealDB: `bun add surrealdb @surrealdb/node`).
+
 `DatabaseOptions` is a union of the five driver option types. All members
 share `schema`, `relations`, `autoMigrate`, `debug`, `searchSynonyms`, and
 `forceNew`. SQLite takes `path`; PGlite takes `dataDir`, plus `pool` (`min`

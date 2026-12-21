@@ -137,7 +137,8 @@
     "@duckdb/node-api": "^2.0.1-r.1",
     "@electric-sql/pglite": "^0.6.0",
     "@libsql/client": "^0.18.0",
-    "@surrealdb/node": "^3.2.0"
+    "@surrealdb/node": "^3.2.0",
+    "surrealdb": "^2.2.2"
   },
   "peerDependencies": {
     "beat-js": "^0.1.0",
@@ -145,7 +146,8 @@
     "@duckdb/node-api": "^2.0.1-r.1",
     "@electric-sql/pglite": "^0.6.0",
     "@libsql/client": "^0.18.0",
-    "@surrealdb/node": "^3.2.0"
+    "@surrealdb/node": "^3.2.0",
+    "surrealdb": "^2.2.2"
   },
   "peerDependenciesMeta": {
     "beat-js": {
@@ -165,6 +167,9 @@
     },
     "@surrealdb/node": {
       "optional": true
+    },
+    "surrealdb": {
+      "optional": true
     }
   },
   "dependencies": {
@@ -172,7 +177,6 @@
     "@simplewebauthn/server": "^14.0.2",
     "nodemailer": "^10.0.10",
     "otplib": "12",
-    "surrealdb": "^2.2.2",
     "zod": "^4.6.5"
   }
 }

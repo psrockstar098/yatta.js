@@ -409,4 +409,57 @@ describe("Nothing is declared that nothing imports", () => {
 
     expect(declared.filter((name) => ui.includes(name))).toEqual([]);
   });
+
+  it("keeps the async DB drivers optional peers with no static value import", () => {
+    /*
+     * The `surrealdb` SDK was a hard dependency statically imported by its
+     * adapter, so an install without it crashed `bun dev` at startup with
+     * "Cannot find package 'surrealdb'" even for SQLite apps. Every async
+     * driver package must stay an optional peer, loaded lazily by its
+     * adapter; a static value import anywhere in shipped source reopens
+     * that crash. Type-only imports are fine — they erase at runtime.
+     */
+    const drivers = [
+      "@duckdb/node-api",
+      "@electric-sql/pglite",
+      "@libsql/client",
+      "@surrealdb/node",
+      "surrealdb",
+    ];
+
+    for (const name of drivers) {
+      expect(manifest.dependencies ?? {}).not.toHaveProperty(name);
+      expect(manifest.peerDependencies ?? {}).toHaveProperty(name);
+      expect(manifest.peerDependenciesMeta?.[name]?.optional).toBe(true);
+    }
+
+    const offenders: string[] = [];
+    const scan = (folder: string): void => {
+      for (const entry of readdirSync(folder, { withFileTypes: true })) {
+        if (["node_modules", "test"].includes(entry.name)) continue;
+        const path = join(folder, entry.name);
+        if (entry.isDirectory()) {
+          scan(path);
+          continue;
+        }
+        if (!path.endsWith(".ts") || path.endsWith(".test.ts")) continue;
+        // Comments stripped, as in importedPackages(): prose naming an
+        // import is not an import.
+        const source = readFileSync(path, "utf8")
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/.*$/gm, "");
+        for (const name of drivers) {
+          const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const staticValue = new RegExp(
+            `import\\s+(?!type\\b)[^;]*?from\\s+["']${escaped}["']`,
+          );
+          if (staticValue.test(source)) offenders.push(`${path}: ${name}`);
+        }
+      }
+    };
+    scan(join(root, "src"));
+    scan(join(root, "core_runtime"));
+
+    expect(offenders).toEqual([]);
+  });
 });

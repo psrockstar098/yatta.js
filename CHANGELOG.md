@@ -9,9 +9,13 @@ All notable changes to Yatta JS are documented here. The format follows
 ### Fixed — fresh install / dev / publish
 - Scaffold (`yatta new`) now declares `yatta.js` as a dependency; before, a
   fresh app could not resolve the framework and `npm run dev` died.
-- Heavy DB drivers (DuckDB, PGlite, libSQL/Turso, SurrealDB node engine) are
-  optional peers, lazy-loaded with a clear install message. Fresh
-  `npm install yatta.js`: 246MB/2min → 48MB/35s.
+- Heavy DB drivers (DuckDB, PGlite, libSQL/Turso, SurrealDB SDK + node
+  engine) are optional peers, lazy-loaded with a clear install message.
+  The `surrealdb` SDK was still a hard dependency statically imported at
+  startup, so an install without it crashed `bun dev` with "Cannot find
+  package 'surrealdb'" even on SQLite; it now loads only when
+  `driver: "surrealdb"` is selected. Fresh `npm install yatta.js`:
+  246MB/2min → 48MB/35s.
 - `dev` scripts are cross-platform (no `NODE_ENV=` shell prefix; uses
   `.env.development`), so `npm run dev` works on Windows too.
 - Scaffold `check` uses local `tsc` (no `bun x tsc` install prompt).
