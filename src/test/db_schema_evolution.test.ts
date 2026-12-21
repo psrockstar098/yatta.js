@@ -439,7 +439,9 @@ describe("backup and restore", () => {
   });
 
   it("refuses to restore into an in-memory database", () => {
-    const db = createDatabase({ path: ":memory:", schema });
+    // Every :memory: database shares one registry key, so another test file's
+    // in-memory schema may still be cached under it. forceNew opens our own.
+    const db = createDatabase({ path: ":memory:", schema, forceNew: true });
     const backupPath = dbPath("in-memory.bak");
 
     db.backup(backupPath);
