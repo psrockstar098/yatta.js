@@ -121,7 +121,12 @@ export { Table } from "./db/table";
 export {
   YattaDB,
   type DatabaseOptions,
+  type DuckDBDatabaseOptions,
   type Migration,
+  type PgliteDatabaseOptions,
+  type SqliteDatabaseOptions,
+  type SurrealDBDatabaseOptions,
+  type TursoDatabaseOptions,
 } from "./db/engine";
 export {
   DB,
@@ -146,8 +151,13 @@ export {
   SurrealDBSession,
   TursoAdapter,
   TursoSession,
+  DATABASE_DRIVERS,
+  DatabaseDriver,
+  assertDatabaseDriver,
   createAdapter,
+  isDatabaseDriver,
   type AdapterCapabilities,
+  type AsyncDatabaseDriver,
   type CompiledFindQuery,
   type CompiledSearchQuery,
   type CompiledUpsertPlan,

@@ -17,6 +17,8 @@ import type { DatabaseSchema, RelationsConfig } from "./schema";
 import { Table } from "./table";
 import { normalizeSynonyms } from "./search";
 import {
+  DatabaseDriver,
+  assertDatabaseDriver,
   chainResult,
   createAdapter,
   modeValue,
@@ -59,7 +61,7 @@ export interface Migration {
  */
 export interface SqliteDatabaseOptions {
   /** Which driver to use. SQLite is the default; omit it for the default. */
-  driver?: "sqlite";
+  driver?: typeof DatabaseDriver.Sqlite;
   /** File system path to the database (e.g. `"Database/app.db"`), or `":memory:"`. */
   path?: string;
   /** Full database table schema definition dictionary. */
@@ -84,7 +86,7 @@ export interface SqliteDatabaseOptions {
 /** Configuration options for a PGlite-backed database (embedded Postgres, WASM). */
 export interface PgliteDatabaseOptions {
   /** Which driver to use. */
-  driver: "pglite";
+  driver: typeof DatabaseDriver.PGlite;
   /** Directory holding the PGlite data files. Omit for an in-memory database. */
   dataDir?: string;
   /** Full database table schema definition dictionary. */
@@ -110,7 +112,7 @@ export interface PgliteDatabaseOptions {
  */
 export interface TursoDatabaseOptions {
   /** Which driver to use. */
-  driver: "turso";
+  driver: typeof DatabaseDriver.Turso;
   /** Full database URL. `file:` (or `":memory:"`) for an embedded database, `libsql:`/`http:`/`https:`/`ws:`/`wss:` for a remote one. Defaults to an embedded file. */
   url?: string;
   /** File system path to the embedded database, or `":memory:"`. Defaults to `Database/app.db`. Ignored when `url` is set. */
@@ -135,7 +137,7 @@ export interface TursoDatabaseOptions {
  */
 export interface DuckDBDatabaseOptions {
   /** Which driver to use. */
-  driver: "duckdb";
+  driver: typeof DatabaseDriver.DuckDB;
   /** File system path to the database, or `":memory:"`. Defaults to `":memory:"`. */
   path?: string;
   /** Full database table schema definition dictionary. */
@@ -157,7 +159,7 @@ export interface DuckDBDatabaseOptions {
  */
 export interface SurrealDBDatabaseOptions {
   /** Which driver to use. */
-  driver: "surrealdb";
+  driver: typeof DatabaseDriver.SurrealDB;
   /** Endpoint to connect to. Defaults to `"mem://"` (embedded, in-memory). */
   url?: string;
   /** Namespace to select. Defaults to `"yatta"`. */
@@ -221,6 +223,10 @@ function createAdapterForOptions(options: DatabaseOptions): DatabaseAdapter<Exec
         database: options.database,
         debug: options.debug,
       });
+    default:
+      // Plain-JS callers get the pick-list, not an undefined adapter.
+      assertDatabaseDriver((options as { driver?: unknown }).driver);
+      throw new YattaError("Unknown database driver.");
   }
 }
 
@@ -252,6 +258,9 @@ export function registryKeyForOptions(options: DatabaseOptions): string {
       return `duckdb:${normalizeDuckDBPath(options.path)}`;
     case "surrealdb":
       return `surrealdb:${options.url ?? "mem://"}:${options.namespace ?? "yatta"}:${options.database ?? "yatta"}`;
+    default:
+      assertDatabaseDriver((options as { driver?: unknown }).driver);
+      throw new YattaError("Unknown database driver.");
   }
 }
 

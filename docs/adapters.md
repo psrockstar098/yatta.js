@@ -97,24 +97,31 @@ restores only into SQLite, a PGlite backup only into PGlite, and so on.
 
 ## Choosing a driver
 
+Pick the driver from the `DatabaseDriver` enum — type `DatabaseDriver.`
+and the editor lists every option (`Sqlite`, `PGlite`, `Turso`, `DuckDB`,
+`SurrealDB`). The plain string values (`"sqlite"`, `"pglite"`, ...) are
+the same picks and stay valid; anything else is a type error, and at
+runtime (plain JS) it throws naming every pick. `DATABASE_DRIVERS` is the
+frozen pick-list and `isDatabaseDriver(value)` is its guard.
+
 ```ts
-import { createDatabase } from "yatta.js/db";
+import { createDatabase, DatabaseDriver } from "yatta.js/db";
 
 // SQLite (default) — same as before, no code change. Sync, returns the proxy.
-const db = createDatabase({ path: "Database/app.db", schema });
+const db = createDatabase({ driver: DatabaseDriver.Sqlite, path: "Database/app.db", schema });
 
 // PGlite — async, await it. First init takes ~3–6s, later opens ~3s.
-const pgdb = await createDatabase({ driver: "pglite", dataDir: "./pgdata", schema });
+const pgdb = await createDatabase({ driver: DatabaseDriver.PGlite, dataDir: "./pgdata", schema });
 
 // Turso (libSQL) — async, await it. Embedded file: (default) or :memory:.
 // A remote URL is accepted but was not tested against a live server here.
-const tdb = await createDatabase({ driver: "turso", url: "file:./app.db", schema });
+const tdb = await createDatabase({ driver: DatabaseDriver.Turso, url: "file:./app.db", schema });
 
 // DuckDB — async, await it. Embedded file or :memory:.
-const ddb = await createDatabase({ driver: "duckdb", path: "./app.duckdb", schema });
+const ddb = await createDatabase({ driver: DatabaseDriver.DuckDB, path: "./app.duckdb", schema });
 
 // SurrealDB — async, await it. Embedded mem:// (default) or a server URL.
-const sdb = await createDatabase({ driver: "surrealdb", url: "mem://", schema });
+const sdb = await createDatabase({ driver: DatabaseDriver.SurrealDB, url: "mem://", schema });
 ```
 
 SQLite needs nothing extra. The four async drivers are optional peers,

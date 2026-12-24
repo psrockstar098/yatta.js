@@ -76,6 +76,11 @@ options/report types, and the batch/sample-size constants (9 names,
 | createAdapter | function (3 overloads) | src/types/db/adapter.ts |
 | SqliteAdapter | class | src/types/db/adapters/sqlite.ts |
 | SqliteSession | class | src/types/db/adapters/sqlite.ts |
+| DatabaseDriver | const (driver pick-list) + type | src/types/db/adapter.ts |
+| DATABASE_DRIVERS | const | src/types/db/adapter.ts |
+| isDatabaseDriver | function | src/types/db/adapter.ts |
+| assertDatabaseDriver | function | src/types/db/adapter.ts |
+| AsyncDatabaseDriver | type | src/types/db/adapter.ts |
 | RelationalDriverName | type | src/types/db/adapter.ts |
 | DriverName | type | src/types/db/adapter.ts |
 | ExecutionMode | type | src/types/db/adapter.ts |

@@ -29,8 +29,52 @@ import { SurrealDBAdapter, SurrealDBSession, type SurrealDBAdapterOptions } from
 export { SqliteAdapter, SqliteSession, PGliteAdapter, PGliteSession, TursoAdapter, TursoSession, DuckDBAdapter, DuckDBSession, SurrealDBAdapter, SurrealDBSession };
 export type { TursoAdapterOptions, DuckDBAdapterOptions, SurrealDBAdapterOptions };
 
+/**
+ * Pick-list of drivers for `createDatabase({ driver: ... })` and
+ * `createAdapter(...)`. Type `DatabaseDriver.` in the editor and pick one;
+ * the plain string values (`"sqlite"`, `"pglite"`, ...) stay valid too.
+ *
+ * @example
+ * ```ts
+ * import { createDatabase, DatabaseDriver } from "yatta.js/db";
+ * const db = createDatabase({ driver: DatabaseDriver.Sqlite, path: "Database/app.db", schema });
+ * const pg = await createDatabase({ driver: DatabaseDriver.PGlite, dataDir: "./pgdata", schema });
+ * ```
+ */
+export const DatabaseDriver = Object.freeze({
+  /** Embedded SQLite (default, sync). */
+  Sqlite: "sqlite",
+  /** Embedded Postgres via PGlite WASM (async). */
+  PGlite: "pglite",
+  /** Turso / libSQL, embedded file or remote URL (async). */
+  Turso: "turso",
+  /** Embedded DuckDB (async). */
+  DuckDB: "duckdb",
+  /** SurrealDB, embedded `mem://` or a server URL (async). */
+  SurrealDB: "surrealdb",
+} as const);
+/** One driver pick: `"sqlite" | "pglite" | "turso" | "duckdb" | "surrealdb"`. */
+export type DatabaseDriver = (typeof DatabaseDriver)[keyof typeof DatabaseDriver];
+/** The async driver picks (every driver except SQLite). */
+export type AsyncDatabaseDriver = Exclude<DatabaseDriver, typeof DatabaseDriver.Sqlite>;
+/** Every driver pick, in pick-list order. */
+export const DATABASE_DRIVERS: readonly DatabaseDriver[] = Object.freeze(Object.values(DatabaseDriver));
+/** Whether a value is one of the driver picks. */
+export function isDatabaseDriver(value: unknown): value is DatabaseDriver {
+  return typeof value === "string" && (DATABASE_DRIVERS as readonly string[]).includes(value);
+}
+/** Throws a plain error naming every pick when `value` is not a driver. */
+export function assertDatabaseDriver(value: unknown): asserts value is DatabaseDriver {
+  if (!isDatabaseDriver(value)) {
+    throw new YattaError(
+      `Unknown database driver ${JSON.stringify(value) ?? String(value)}. ` +
+        `Pick one of: ${DATABASE_DRIVERS.map((d) => `"${d}"`).join(", ")} ` +
+        `(or use DatabaseDriver.Sqlite / .PGlite / .Turso / .DuckDB / .SurrealDB).`,
+    );
+  }
+}
 /** Relational drivers the ORM can target. ScyllaDB is deliberately absent: it is not relational. */
-export type RelationalDriverName = "sqlite" | "pglite" | "turso" | "duckdb" | "surrealdb";
+export type RelationalDriverName = DatabaseDriver;
 /** Every driver name, including the non-relational one. */
 export type DriverName = RelationalDriverName | "scylladb";
 /** Whether a driver executes synchronously or only through promises. */
@@ -473,11 +517,11 @@ export interface PgliteAdapterOptions {
  * sqlite is sync, pglite is async. Drivers with no implementation yet
  * throw a plain YattaError rather than returning a stub.
  */
-export function createAdapter(driver: "sqlite", options?: SqliteAdapterOptions): SqliteAdapter;
-export function createAdapter(driver: "pglite", options?: PgliteAdapterOptions): DatabaseAdapter<"async">;
-export function createAdapter(driver: "turso", options?: TursoAdapterOptions): DatabaseAdapter<"async">;
-export function createAdapter(driver: "duckdb", options?: DuckDBAdapterOptions): DatabaseAdapter<"async">;
-export function createAdapter(driver: "surrealdb", options?: SurrealDBAdapterOptions): DatabaseAdapter<"async">;
+export function createAdapter(driver: typeof DatabaseDriver.Sqlite, options?: SqliteAdapterOptions): SqliteAdapter;
+export function createAdapter(driver: typeof DatabaseDriver.PGlite, options?: PgliteAdapterOptions): DatabaseAdapter<"async">;
+export function createAdapter(driver: typeof DatabaseDriver.Turso, options?: TursoAdapterOptions): DatabaseAdapter<"async">;
+export function createAdapter(driver: typeof DatabaseDriver.DuckDB, options?: DuckDBAdapterOptions): DatabaseAdapter<"async">;
+export function createAdapter(driver: typeof DatabaseDriver.SurrealDB, options?: SurrealDBAdapterOptions): DatabaseAdapter<"async">;
 export function createAdapter(
   driver: RelationalDriverName,
   options?: SqliteAdapterOptions | PgliteAdapterOptions | TursoAdapterOptions | DuckDBAdapterOptions | SurrealDBAdapterOptions,
@@ -498,6 +542,10 @@ export function createAdapter(
     case "surrealdb":
       return new SurrealDBAdapter((options ?? {}) as SurrealDBAdapterOptions);
     default:
+      if ((driver as string) === "scylladb") {
+        throw new YattaError(`Driver "scylladb" is not implemented.`);
+      }
+      assertDatabaseDriver(driver);
       throw new YattaError(`Driver "${driver}" is not implemented.`);
   }
 }

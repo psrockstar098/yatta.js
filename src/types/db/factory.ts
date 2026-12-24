@@ -9,10 +9,17 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import type { ExecutionMode } from "./adapter";
+import { assertDatabaseDriver, type ExecutionMode } from "./adapter";
 import { YattaError } from "./errors";
 import { YattaDB, registryKeyForOptions } from "./engine";
-import type { DatabaseOptions } from "./engine";
+import type {
+  DatabaseOptions,
+  DuckDBDatabaseOptions,
+  PgliteDatabaseOptions,
+  SqliteDatabaseOptions,
+  SurrealDBDatabaseOptions,
+  TursoDatabaseOptions,
+} from "./engine";
 import { dbRegistry, getDefaultDatabase, resolveDatabasePath, setDefaultDatabase } from "./registry";
 import type { DatabaseSchema, InferInsert, InferRow, RegisteredSchema } from "./schema";
 import type { Table } from "./table";
@@ -190,23 +197,35 @@ function schemaDifferences(cached: DatabaseSchema | undefined, requested: Databa
  * ```ts
  * // PGlite (async — await it):
  * export const db = await createDatabase({
- *   driver: "pglite",
+ *   driver: DatabaseDriver.PGlite, // or "pglite"
  *   dataDir: "./pgdata",
  *   schema,
  * });
  * const user = await db.users.insert({ name: "Bob", email: "bob@example.com" });
  * ```
  */
+// One overload per driver pick: typing `driver:` lists every pick, and
+// each pick then only offers its own options (PGlite: dataDir, Turso: url…).
 export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
-  options: (DatabaseOptions & { driver?: "sqlite" }) & { schema?: S },
+  options: Omit<SqliteDatabaseOptions, "schema"> & { schema?: S },
 ): TypedDatabase<S, "sync">;
 export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
-  options: (DatabaseOptions & { driver: "pglite" | "turso" | "duckdb" | "surrealdb" }) & { schema?: S },
+  options: Omit<PgliteDatabaseOptions, "schema"> & { schema?: S },
+): Promise<AsyncTypedDatabase<S>>;
+export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
+  options: Omit<TursoDatabaseOptions, "schema"> & { schema?: S },
+): Promise<AsyncTypedDatabase<S>>;
+export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
+  options: Omit<DuckDBDatabaseOptions, "schema"> & { schema?: S },
+): Promise<AsyncTypedDatabase<S>>;
+export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
+  options: Omit<SurrealDBDatabaseOptions, "schema"> & { schema?: S },
 ): Promise<AsyncTypedDatabase<S>>;
 export function createDatabase<S extends DatabaseSchema = DatabaseSchema>(
   options: DatabaseOptions & { schema?: S } = {},
 ): TypedDatabase<S, "sync"> | Promise<AsyncTypedDatabase<S>> {
   const driver = options.driver ?? "sqlite";
+  assertDatabaseDriver(driver);
   const registryKey = registryKeyForOptions(options);
 
   if (!options.forceNew && dbRegistry.has(registryKey)) {
