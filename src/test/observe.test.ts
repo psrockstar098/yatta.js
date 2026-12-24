@@ -801,4 +801,182 @@ describe("observeDashboard handler", () => {
     expect(html).not.toContain("<img src=x");
     expect(html).toContain("&lt;img");
   });
+
+  it("ships the analysis view and operator controls", async () => {
+    const observer = new Observer({ service: "dash4", dashboard: true });
+    const html = await (
+      await observeDashboard(observer)(new Request("http://x/_yatta/dashboard"))
+    )!.text();
+
+    // The analysis engine existed behind /api/analysis/state with no UI;
+    // the palette even pointed at views that were never built.
+    expect(html).toContain('data-view="analysis"');
+    expect(html).toContain("/api/analysis/state");
+    expect(html).toContain('data-view="graph"'); // graph view now built (Nest inspector-style)
+    expect(html).not.toContain("setView('releases')");
+    expect(html).not.toContain("setView('memory')");
+    for (const id of ["health-strip", "slo-row", "incidents-tbody", "svcmap-tbody",
+      "nplus-tbody", "trace-status", "trace-sort", "refresh-rate"]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    for (const action of ["refresh-now", "toggle-density", "export-snapshot",
+      "logs-download", "logs-clear", "refresh-analysis"]) {
+      expect(html).toContain(`data-action="${action}"`);
+    }
+  });
+
+  it("returns job health as data, not a serialized Promise", async () => {
+    const observer = new Observer({ service: "dash5", dashboard: true });
+    const res = await observeDashboard(observer)(
+      new Request("http://x/_yatta/api/analysis/state"),
+    );
+    const body = await res!.json();
+    expect(body.jobs).toBeDefined();
+    expect(typeof body.jobs.queued).toBe("number");
+    expect(body.jobs.backlog).toBeDefined();
+  });
+
+  it("refuses cross-site writes and sets security headers", async () => {
+    const observer = new Observer({ service: "sec", dashboard: true });
+    const handler = observeDashboard(observer);
+
+    // No custom header: a cross-site form could send this.
+    const csrf = await handler(new Request("http://x/_yatta/api/runtime", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ logLevel: "debug" }),
+    }));
+    expect(csrf!.status).toBe(403);
+
+    const crossOrigin = await handler(new Request("http://x/_yatta/api/runtime", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-yatta-observe": "1", origin: "https://evil.test" },
+      body: JSON.stringify({ logLevel: "debug" }),
+    }));
+    expect(crossOrigin!.status).toBe(403);
+    expect(observer.runtimeState().logLevel).not.toBe("debug");
+
+    const page = await handler(new Request("http://x/_yatta/dashboard"));
+    expect(page!.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(page!.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(page!.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("edits runtime settings and flags live, validated and audited", async () => {
+    const observer = new Observer({
+      service: "rt", dashboard: true, featureFlags: { beta: false },
+    });
+    const handler = observeDashboard(observer);
+    const post = (body: unknown) => handler(new Request("http://x/_yatta/api/runtime", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-yatta-observe": "1", "x-observe-actor": "dominic" },
+      body: JSON.stringify(body),
+    }));
+
+    const ok = await post({ logLevel: "debug", tracesSampleRate: 0.25,
+      slowQueryThresholdMs: 120, featureFlags: { beta: true, "new-checkout": true } });
+    expect(ok!.status).toBe(200);
+    expect(observer.runtimeState().logLevel).toBe("debug");
+    expect(observer.flag("beta")).toBe(true);
+    expect(observer.flag("new-checkout")).toBe(true);
+    expect(observer.flag("unknown-flag")).toBe(false);
+    expect(observer.auditLogs.all().some((a) => a.action === "runtime.update")).toBe(true);
+
+    // Invalid patch applies nothing, not the valid half.
+    const bad = await post({ logLevel: "info", tracesSampleRate: 2 });
+    expect(bad!.status).toBe(400);
+    expect(observer.runtimeState().logLevel).toBe("debug");
+
+    const unknown = await post({ dashboardApiKey: "hunter2" });
+    expect(unknown!.status).toBe(400);
+  });
+
+  it("serves telemetry with ETag and rate-limits writes", async () => {
+    const observer = new Observer({ service: "fast", dashboard: true });
+    const handler = observeDashboard(observer);
+    const first = await handler(new Request("http://x/_yatta/api/telemetry"));
+    const etag = first!.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const second = await handler(new Request("http://x/_yatta/api/telemetry", {
+      headers: { "if-none-match": etag! },
+    }));
+    expect(second!.status).toBe(304);
+
+    let limited = false;
+    for (let i = 0; i < 70; i++) {
+      const res = await handler(new Request("http://x/_yatta/api/runtime", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-yatta-observe": "1" },
+        body: JSON.stringify({ logLevel: "info" }),
+      }));
+      if (res!.status === 429) { limited = true; break; }
+    }
+    expect(limited).toBe(true);
+  });
+
+  it("dashboard is monochrome + one accent with graphs, health and presets", async () => {
+    const observer = new Observer({ service: "mono", dashboard: true });
+    const handler = observeDashboard(observer);
+    const res = await handler(new Request("http://x/_yatta"));
+    const html = await res!.text();
+    expect(html).toContain("--accent: #2dd4bf");
+    expect(html).not.toContain("linear-gradient");
+    expect(html).not.toContain("#f43f5e");
+    expect(html).not.toContain("#22d3ee");
+    expect(html).toContain('id="chart-errors"');
+    expect(html).toContain('id="health-tbody"');
+    expect(html).toContain('id="window-min"');
+    expect(html).toContain('id="endpoint-sort"');
+    expect(html).toContain("runtime-preset");
+    expect(html).toContain("chartGrid");
+    const tel = await (await handler(new Request("http://x/_yatta/api/telemetry")))!.json() as any;
+    expect(tel.buckets.length).toBe(60);
+  });
+
+  it("Nest-style health, app graph and runtime redaction", async () => {
+    const observer = new Observer({ service: "nestish", dashboard: true, redactKeys: ["ssn"] });
+    observer.attach("cache", { getMetrics: () => ({ hits: 1, misses: 0, writes: 0, evictions: 0, size: 1, hitRatio: 100 }) });
+    const handler = observeDashboard(observer);
+
+    const live = await handler(new Request("http://x/_yatta/api/health?type=liveness"));
+    expect(live!.status).toBe(200);
+    const liveBody = await live!.json() as any;
+    expect(liveBody.status).toBe("ok");
+    expect(liveBody.details.process.status).toBe("up");
+    expect(liveBody.details.db).toBeUndefined();
+
+    const ready = await (await handler(new Request("http://x/_yatta/api/health")))!.json() as any;
+    expect(ready.kind).toBe("readiness");
+    expect(ready.details.cache.status).toBe("up");
+    expect(ready.details.db.status).toBe("down"); // visible, not fatal
+
+    // Redaction: config key + runtime-added key, nested, case-insensitive.
+    observer.log.info("signup", { ssn: "123", user: { Card_Number: "4111", name: "D" } });
+    let ctx = observer.logs.all().at(-1)!.context as any;
+    expect(ctx.ssn).toBe("[REDACTED]");
+    expect(ctx.user.Card_Number).toBe("4111");
+    observer.applyRuntime({ redactKeys: ["ssn", "card_number"] });
+    observer.log.info("signup2", { user: { Card_Number: "4111" } });
+    ctx = observer.logs.all().at(-1)!.context as any;
+    expect(ctx.user.Card_Number).toBe("[REDACTED]");
+    expect(() => observer.applyRuntime({ redactKeys: ["bad key!"] })).toThrow();
+
+    // Graph: partial before traffic, entrypoints/edges after a server span.
+    expect(observer.appGraph().status).toBe("partial");
+    const now = performance.timeOrigin + performance.now();
+    observer.recordSpan({ traceId: "t1", spanId: "root", name: "GET /users", kind: "server",
+      startTime: now, endTime: now + 12, durationMs: 12, status: "ok", sampled: true,
+      attributes: { "http.method": { string: "GET" }, "http.route": { string: "/users" } }, events: [] } as any);
+    observer.recordSpan({ traceId: "t1", spanId: "child", parentSpanId: "root", name: "db.users.findMany", kind: "client",
+      startTime: now + 1, endTime: now + 9, durationMs: 8, status: "ok", sampled: true, attributes: {}, events: [] } as any);
+    const graph = await (await handler(new Request("http://x/_yatta/api/graph")))!.json() as any;
+    expect(graph.status).toBe("complete");
+    expect(graph.entrypoints).toContain("GET /users");
+    expect(graph.nodes.some((n: any) => n.type === "subsystem" && n.label === "cache")).toBe(true);
+    expect(graph.edges.some((e: any) => e.from === "route:GET /users" && e.to === "svc:Database" && e.calls === 1)).toBe(true);
+
+    const html = await (await handler(new Request("http://x/_yatta")))!.text();
+    expect(html).toContain('data-view="graph"');
+    expect(html).toContain('id="graph-svg"');
+    expect(html).toContain('id="rt-redact"');
+  });
 });

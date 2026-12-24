@@ -33,7 +33,7 @@ const cacheWith = (over: Record<string, unknown>) => withSubsystem("g", "cache",
 const post = (path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
   new Request(`https://app.test/_yatta${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", "x-yatta-observe": "1", ...headers },
     body: JSON.stringify(body),
   });
 

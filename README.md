@@ -46,7 +46,7 @@ built in, no extra services to run.
 - [x] **Storage** — local + S3 drivers, range streaming, HMAC signed URLs
 - [x] **Mail** — SMTP / Resend / Postmark / SendGrid / SES / Gmail, templates, unsubscribe
 - [x] **Realtime** — SSE + WebSocket, topic pub/sub, backpressure
-- [x] **Observability** — tracing, metrics, logs, issue grouping, SLOs, dashboard at `/_yatta`
+- [x] **Observability** — tracing, metrics, logs, issue grouping, SLOs, incident analysis, dashboard at `/_yatta`. [Docs](docs/observability.md)
 - [x] **Runtime** — hardware-aware worker runtime; CPU work off the I/O loop
 - [x] **Reliability** — resilience policies, idempotency keys, signed webhooks, HTTP client, i18n, Standard Schema validation, route-conflict detection, HTTP QUERY. [Docs](docs/reliability.md)
 

@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- *  YATTA OBSERVE (v6.0) — Unified Application & Hardware Mission Control
+ *  YATTA OBSERVE (v6.0) — Unified Application & Hardware Observability
  * ============================================================================
  *
  *  Engineered for Bun. v6.0 changelog:
@@ -166,6 +166,7 @@ export function maskPayload<T>(
   seen = new WeakSet<object>(),
   depth = 0,
   maxDepth = 6,
+  extraKeys?: ReadonlySet<string>,
 ): T {
   if (!data || typeof data !== "object") return data;
   if (depth >= maxDepth) return "[MAX_DEPTH]" as any;
@@ -185,7 +186,7 @@ export function maskPayload<T>(
   if (Array.isArray(data)) {
     return data
       .slice(0, 50)
-      .map((item) => maskPayload(item, seen, depth + 1, maxDepth)) as any;
+      .map((item) => maskPayload(item, seen, depth + 1, maxDepth, extraKeys)) as any;
   }
 
   const masked: Record<string, any> = {};
@@ -195,10 +196,10 @@ export function maskPayload<T>(
       masked["__truncated__"] = "...";
       break;
     }
-    if (SENSITIVE_KEY_REGEX.test(k)) {
+    if (SENSITIVE_KEY_REGEX.test(k) || extraKeys?.has(k.toLowerCase())) {
       masked[k] = "[REDACTED]";
     } else if (typeof v === "object" && v !== null) {
-      masked[k] = maskPayload(v, seen, depth + 1, maxDepth);
+      masked[k] = maskPayload(v, seen, depth + 1, maxDepth, extraKeys);
     } else if (typeof v === "string" && v.length > 1000) {
       masked[k] = v.slice(0, 1000) + "...[TRUNCATED]";
     } else {
@@ -1369,7 +1370,7 @@ export class Logger {
   ): void {
     if (!logLevelAllows(this.observer.config.logLevel, level)) return;
 
-    const maskedContext = maskPayload(context);
+    const maskedContext = maskPayload(context, new WeakSet(), 0, 6, this.observer.redactKeys);
     const record: LogRecord = {
       timestamp: performance.timeOrigin + performance.now(),
       level,
@@ -1937,6 +1938,10 @@ export interface ObserveConfig {
    * response header happen at every rate, including 0.
    */
   tracesSampleRate?: number;
+  /** Runtime-editable feature flags, readable via observer.flag(name). */
+  featureFlags?: Record<string, boolean>;
+  /** Extra log-context keys to redact (case-insensitive, any depth). Runtime-editable. */
+  redactKeys?: string[];
   subsystems?: Record<string, any>;
   [key: string]: any;
 }
@@ -1967,6 +1972,8 @@ const OBSERVE_CONFIG_KEYS = new Set([
   "fatalErrorPolicy",
   "trustProxy",
   "tracesSampleRate",
+  "featureFlags",
+  "redactKeys",
   "subsystems",
 ]);
 
@@ -2131,6 +2138,10 @@ export class Observer {
   constructor(config: ObserveConfig) {
     validateObserveConfig(config);
     this.config = config;
+    for (const [k, v] of Object.entries(config.featureFlags ?? {})) {
+      this.flags.set(k, v === true);
+    }
+    for (const k of config.redactKeys ?? []) this.redactKeys.add(String(k).toLowerCase());
     this.service = config.service || "yatta";
     this.release = config.release;
     this.environment = config.environment || "development";
@@ -2166,6 +2177,126 @@ export class Observer {
    */
   get slowQueryThresholdMs(): number {
     return this.config.slowQueryThresholdMs ?? 50;
+  }
+
+  private flags = new Map<string, boolean>();
+  /** Extra redaction keys, lower-cased. Edited live via Runtime Control. */
+  readonly redactKeys = new Set<string>();
+
+  /** Read a runtime feature flag. Unknown flags are off, never guessed on. */
+  flag(name: string): boolean {
+    return this.flags.get(name) ?? false;
+  }
+
+  setFlag(name: string, value: boolean): void {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name)) {
+      throw new TypeError(`Invalid flag name: ${name}`);
+    }
+    this.flags.set(name, value === true);
+  }
+
+  /** Runtime state safe to show an operator: no secrets, no api keys. */
+  runtimeState() {
+    return {
+      service: this.service,
+      environment: this.environment,
+      version: this.version,
+      release: this.release ?? null,
+      uptimeMs: Math.round(performance.timeOrigin + performance.now() - this.startedAt),
+      logLevel: this.config.logLevel ?? "info",
+      tracesSampleRate: this.config.tracesSampleRate ?? 1,
+      slowQueryThresholdMs: this.slowQueryThresholdMs,
+      slowQueryMode: this.config.slowQueryMode ?? "fixed",
+      baselineWindowMs: this.config.baselineWindowMs ?? 900_000,
+      runtimeMetrics: this.config.runtimeMetrics !== false,
+      featureFlags: Object.fromEntries(this.flags),
+      redactKeys: [...this.redactKeys].sort(),
+      buffers: {
+        spans: this.spans.all().length,
+        logs: this.logs.all().length,
+        transactions: this.transactions.all().length,
+        slowQueries: this.slowQueries.all().length,
+        audit: this.auditLogs.all().length,
+      },
+      sseSubscribers: this.sseSubscribers.size,
+    };
+  }
+
+  /**
+   * Apply a validated runtime patch. Only listed keys can change; anything
+   * else is refused whole, so a typo cannot half-apply. Returns changed keys.
+   */
+  applyRuntime(patch: Record<string, unknown>): string[] {
+    const allowed = new Set([
+      "logLevel", "tracesSampleRate", "slowQueryThresholdMs",
+      "slowQueryMode", "baselineWindowMs", "featureFlags", "redactKeys",
+    ]);
+    const unknown = Object.keys(patch).filter((k) => !allowed.has(k));
+    if (unknown.length) throw new TypeError(`Unknown runtime key(s): ${unknown.join(", ")}`);
+    // Validate everything before mutating anything.
+    if (patch.logLevel !== undefined && !(String(patch.logLevel) in LOG_SEVERITY)) {
+      throw new TypeError("logLevel must be trace|debug|info|warn|error|fatal|silent");
+    }
+    if (patch.tracesSampleRate !== undefined) {
+      const r = patch.tracesSampleRate;
+      if (typeof r !== "number" || Number.isNaN(r) || r < 0 || r > 1) {
+        throw new TypeError("tracesSampleRate must be 0..1");
+      }
+    }
+    if (patch.slowQueryThresholdMs !== undefined) {
+      const v = patch.slowQueryThresholdMs;
+      if (typeof v !== "number" || !(v > 0) || v > 60_000) {
+        throw new TypeError("slowQueryThresholdMs must be 1..60000");
+      }
+    }
+    if (patch.slowQueryMode !== undefined && patch.slowQueryMode !== "fixed" && patch.slowQueryMode !== "adaptive") {
+      throw new TypeError("slowQueryMode must be fixed|adaptive");
+    }
+    if (patch.baselineWindowMs !== undefined) {
+      const v = patch.baselineWindowMs;
+      if (typeof v !== "number" || v < 60_000 || v > 86_400_000) {
+        throw new TypeError("baselineWindowMs must be 60000..86400000");
+      }
+    }
+    let flagPatch: Record<string, boolean> | undefined;
+    if (patch.featureFlags !== undefined) {
+      if (!patch.featureFlags || typeof patch.featureFlags !== "object" || Array.isArray(patch.featureFlags)) {
+        throw new TypeError("featureFlags must be an object of booleans");
+      }
+      flagPatch = patch.featureFlags as Record<string, boolean>;
+      for (const [k, v] of Object.entries(flagPatch)) {
+        if (typeof v !== "boolean") throw new TypeError(`featureFlags.${k} must be boolean`);
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(k)) throw new TypeError(`Invalid flag name: ${k}`);
+      }
+      if (Object.keys(flagPatch).length > 100) throw new TypeError("featureFlags: at most 100 per patch");
+    }
+    let redactPatch: string[] | undefined;
+    if (patch.redactKeys !== undefined) {
+      if (!Array.isArray(patch.redactKeys) || patch.redactKeys.length > 100) {
+        throw new TypeError("redactKeys must be an array of at most 100 key names");
+      }
+      redactPatch = patch.redactKeys.map((k) => String(k).trim().toLowerCase());
+      for (const k of redactPatch) {
+        if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(k)) throw new TypeError(`Invalid redact key: ${k}`);
+      }
+    }
+    const changed: string[] = [];
+    for (const key of ["logLevel", "tracesSampleRate", "slowQueryThresholdMs", "slowQueryMode", "baselineWindowMs"] as const) {
+      if (patch[key] !== undefined) {
+        (this.config as Record<string, unknown>)[key] = patch[key];
+        changed.push(key);
+      }
+    }
+    if (flagPatch) {
+      for (const [k, v] of Object.entries(flagPatch)) this.flags.set(k, v);
+      changed.push("featureFlags");
+    }
+    if (redactPatch) {
+      this.redactKeys.clear();
+      for (const k of redactPatch) this.redactKeys.add(k);
+      changed.push("redactKeys");
+    }
+    return changed;
   }
 
   private onUnhandledRejection = (reason: any) => {
@@ -3211,6 +3342,130 @@ export class Observer {
 
   // ── Unified Deep Application Intelligence ────────────────────────────────
 
+
+  /**
+   * Terminus-style health: liveness = process can answer; readiness =
+   * dependencies fit to take traffic. Each indicator reports its own
+   * detail so a 503 says which part failed, not just "unhealthy".
+   */
+  health(kind: "liveness" | "readiness" = "readiness") {
+    const hw = this.hardware.getSnapshot();
+    // Bun reports heapTotal ~= heapUsed, so heap % is meaningless there;
+    // judge memory by RSS against total system memory instead.
+    const heapPct = hw.memory.totalMb
+      ? Math.round((hw.memory.rssMb / hw.memory.totalMb) * 100)
+      : 0;
+    const indicators: Record<string, { status: "up" | "down"; detail: string }> = {
+      process: { status: "up", detail: `uptime ${Math.round((performance.timeOrigin + performance.now() - this.startedAt) / 1000)}s` },
+      eventLoop: {
+        status: hw.eventLoop.isBlocked ? "down" : "up",
+        detail: `${hw.eventLoop.delayMs}ms delay (budget 50ms)`,
+      },
+      memory: {
+        status: heapPct >= 95 ? "down" : "up",
+        detail: `rss ${hw.memory.rssMb}MB of ${hw.memory.totalMb}MB (${heapPct}%)`,
+      },
+    };
+    if (kind === "readiness") {
+      for (const name of ["db", "cache", "jobs", "auth", "mail", "storage", "realtime"]) {
+        const attached = name in this.attachedSubsystems;
+        indicators[name] = {
+          status: attached ? "up" : "down",
+          detail: attached ? "attached" : "not attached",
+        };
+      }
+      // Unattached optional subsystems do not fail readiness; only the
+      // core indicators above do. Their state stays visible in details.
+    }
+    const core = ["process", "eventLoop", "memory"];
+    const failed = core.filter((k) => indicators[k]!.status === "down");
+    return {
+      status: failed.length ? ("error" as const) : ("ok" as const),
+      kind,
+      service: this.service,
+      environment: this.environment,
+      version: this.version,
+      generatedAt: performance.timeOrigin + performance.now(),
+      details: indicators,
+      error: failed.length
+        ? Object.fromEntries(failed.map((k) => [k, indicators[k]]))
+        : {},
+    };
+  }
+
+  /**
+   * Inspector-style serialized app graph (nodes / edges / entrypoints),
+   * inferred from real spans in the last hour plus attached subsystems.
+   * Entrypoints are routes; edges carry calls, errors and p95 so the
+   * picture is measured, not declared. Status is "partial" until at
+   * least one server span has been seen.
+   */
+  appGraph() {
+    const now = performance.timeOrigin + performance.now();
+    const recent = this.spans.all().filter((s) => s.startTime >= now - 3600_000);
+    const classOf = (name: string) =>
+      name.startsWith("db.") ? "Database"
+      : name.startsWith("job.") ? "Jobs & Queues"
+      : name.startsWith("cache.") ? "Cache"
+      : name.startsWith("auth.") ? "Auth"
+      : name.startsWith("storage.") ? "Storage"
+      : name.startsWith("mail.") ? "Mail"
+      : name.startsWith("realtime.") ? "Realtime"
+      : "AppRouter";
+    const routeOf = new Map<string, string>();
+    for (const s of recent) {
+      if (s.kind === "server") {
+        routeOf.set(s.spanId, `${s.attributes["http.method"]?.string || "GET"} ${s.attributes["http.route"]?.string || s.name}`);
+      }
+    }
+    type Agg = { calls: number; errors: number; durs: number[] };
+    const nodes = new Map<string, { id: string; label: string; type: string; calls: number; errors: number }>();
+    const edges = new Map<string, Agg & { from: string; to: string }>();
+    const addNode = (id: string, label: string, type: string) => {
+      if (!nodes.has(id)) nodes.set(id, { id, label, type, calls: 0, errors: 0 });
+      return nodes.get(id)!;
+    };
+    addNode("app", this.service, "app");
+    for (const name of Object.keys(this.attachedSubsystems)) {
+      addNode(`sub:${name}`, name, "subsystem");
+      const key = `app->sub:${name}`;
+      if (!edges.has(key)) edges.set(key, { from: "app", to: `sub:${name}`, calls: 0, errors: 0, durs: [] });
+    }
+    for (const s of recent) {
+      const cls = classOf(s.name);
+      const svc = addNode(`svc:${cls}`, cls, "service");
+      svc.calls++;
+      if (s.status === "error") svc.errors++;
+      const route = s.parentSpanId ? routeOf.get(s.parentSpanId) : undefined;
+      const from = s.kind === "server"
+        ? (() => { const r = routeOf.get(s.spanId)!; const n = addNode(`route:${r}`, r, "entrypoint"); n.calls++; if (s.status === "error") n.errors++; return `route:${r}`; })()
+        : route ? `route:${route}` : "app";
+      if (from === `svc:${cls}`) continue;
+      const key = `${from}->svc:${cls}`;
+      let e = edges.get(key);
+      if (!e) { e = { from, to: `svc:${cls}`, calls: 0, errors: 0, durs: [] }; edges.set(key, e); }
+      e.calls++;
+      if (s.status === "error") e.errors++;
+      e.durs.push(s.durationMs ?? 0);
+    }
+    const entrypoints = [...nodes.values()].filter((n) => n.type === "entrypoint")
+      .sort((a, b) => b.calls - a.calls).slice(0, 40);
+    const keep = new Set(["app", ...entrypoints.map((n) => n.id),
+      ...[...nodes.values()].filter((n) => n.type !== "entrypoint").map((n) => n.id)]);
+    return {
+      status: routeOf.size ? "complete" : "partial",
+      metadata: { generatedAt: now, windowMs: 3600_000, spans: recent.length, service: this.service, environment: this.environment, version: this.version },
+      nodes: [...nodes.values()].filter((n) => keep.has(n.id)),
+      edges: [...edges.values()].filter((e) => keep.has(e.from) && keep.has(e.to)).map((e) => {
+        const sorted = [...e.durs].sort((a, b) => a - b);
+        return { from: e.from, to: e.to, calls: e.calls, errors: e.errors,
+          p95Ms: sorted.length ? Number(percentile(sorted, 95).toFixed(1)) : 0 };
+      }).sort((a, b) => b.calls - a.calls),
+      entrypoints: entrypoints.map((n) => n.label),
+      extras: { attachedSubsystems: Object.keys(this.attachedSubsystems), routesSeen: routeOf.size },
+    };
+  }
+
   async getDeepApplicationState() {
     const now = performance.timeOrigin + performance.now();
     const hardware = this.hardware.getSnapshot();
@@ -3414,40 +3669,29 @@ export class Observer {
       p95Ms: number;
     }> = [];
 
-    for (let i = 29; i >= 0; i--) {
-      const bStart = now - (i + 1) * 60_000;
-      const bEnd = now - i * 60_000;
-      const bSpans = recentSpans.filter(
-        (s) =>
-          s.kind === "server" && s.startTime >= bStart && s.startTime < bEnd,
-      );
-
-      let c2xx = 0,
-        c4xx = 0,
-        c5xx = 0;
-      const durs: number[] = [];
-      for (const bs of bSpans) {
-        const code = bs.attributes["http.status_code"]?.number ?? 200;
-        if (code >= 500) c5xx++;
-        else if (code >= 400) c4xx++;
-        else c2xx++;
-        durs.push(bs.durationMs ?? 0);
-      }
-      durs.sort((a, b) => a - b);
-      const avg = durs.reduce((a, b) => a + b, 0) / (durs.length || 1);
-      const p95 = percentile(durs, 95);
-
-      const dateObj = new Date(bEnd);
-      const timeStr = `${dateObj.getHours().toString().padStart(2, "0")}:${dateObj.getMinutes().toString().padStart(2, "0")}`;
-      buckets.push({
-        time: timeStr,
-        c2xx,
-        c4xx,
-        c5xx,
-        avgMs: Math.round(avg),
-        p95Ms: Math.round(p95),
-      });
+    // Single pass over spans into 60 one-minute buckets (was 30 rescans).
+    const bucketData = Array.from({ length: 60 }, () => ({ c2xx: 0, c4xx: 0, c5xx: 0, durs: [] as number[] }));
+    for (const bs of recentSpans) {
+      if (bs.kind !== "server") continue;
+      const idx = 59 - Math.floor((now - bs.startTime) / 60_000);
+      if (idx < 0 || idx > 59) continue;
+      const b = bucketData[idx]!;
+      const code = bs.attributes["http.status_code"]?.number ?? 200;
+      if (code >= 500) b.c5xx++;
+      else if (code >= 400) b.c4xx++;
+      else b.c2xx++;
+      b.durs.push(bs.durationMs ?? 0);
     }
+    bucketData.forEach((b, i) => {
+      b.durs.sort((a, b2) => a - b2);
+      const avg = b.durs.reduce((a, v) => a + v, 0) / (b.durs.length || 1);
+      const dateObj = new Date(now - (59 - i) * 60_000);
+      buckets.push({
+        time: `${dateObj.getHours().toString().padStart(2, "0")}:${dateObj.getMinutes().toString().padStart(2, "0")}`,
+        c2xx: b.c2xx, c4xx: b.c4xx, c5xx: b.c5xx,
+        avgMs: Math.round(avg), p95Ms: Math.round(percentile(b.durs, 95)),
+      });
+    });
 
     const alerts: Array<{ level: "critical" | "warning"; message: string }> =
       [];
@@ -3567,6 +3811,9 @@ export class ObserverRouter {
   readonly basePath: string;
   private readonly apiKey?: string;
   private readonly withDashboard: boolean;
+  private hits = new Map<string, { count: number; resetAt: number }>();
+  private telemetryCache: { at: number; body: string; etag: string } | null = null;
+  rateLimited = 0;
 
   constructor(
     private readonly observer: Observer,
@@ -3648,12 +3895,98 @@ export class ObserverRouter {
     );
   }
 
+  private secure(res: Response, html = false): Response {
+    const h = new Headers(res.headers);
+    h.set("X-Content-Type-Options", "nosniff");
+    h.set("X-Frame-Options", "DENY");
+    h.set("Referrer-Policy", "no-referrer");
+    h.set("Cache-Control", "no-store");
+    if (html) {
+      h.set(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      );
+    }
+    return new Response(res.body, { status: res.status, headers: h });
+  }
+
+  private keyOk(supplied: string | null): boolean {
+    if (!this.apiKey) return true;
+    if (!supplied || supplied.length !== this.apiKey.length) return false;
+    let diff = 0;
+    for (let i = 0; i < supplied.length; i++) {
+      diff |= supplied.charCodeAt(i) ^ this.apiKey.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  /** Fixed-window limiter. Reads are generous; writes are not. */
+  private rateOk(req: Request): boolean {
+    const now = Date.now();
+    const write = req.method !== "GET";
+    const who =
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      req.headers.get("x-real-ip") ||
+      "local";
+    const key = `${who}:${write ? "w" : "r"}`;
+    const limit = write ? 60 : 600;
+    let slot = this.hits.get(key);
+    if (!slot || slot.resetAt <= now) {
+      slot = { count: 0, resetAt: now + 60_000 };
+      this.hits.set(key, slot);
+      if (this.hits.size > 1000) {
+        for (const [k, v] of this.hits) if (v.resetAt <= now) this.hits.delete(k);
+      }
+    }
+    slot.count++;
+    if (slot.count > limit) {
+      this.rateLimited++;
+      return false;
+    }
+    return true;
+  }
+
   async handle(req: Request): Promise<Response | null> {
+    const res = await this.dispatch(req);
+    return res ? this.secure(res, (res.headers.get("content-type") ?? "").includes("text/html")) : null;
+  }
+
+  private async dispatch(req: Request): Promise<Response | null> {
     const url = new URL(req.url);
     if (!this.matches(url.pathname)) return null;
 
-    if (this.apiKey && req.headers.get("x-observe-key") !== this.apiKey) {
+    if (!this.keyOk(req.headers.get("x-observe-key"))) {
       return Response.json({ error: "Forbidden" }, { status: 403 });
+    }
+    if (!this.rateOk(req)) {
+      return Response.json(
+        { error: "Rate limited" },
+        { status: 429, headers: { "Retry-After": "60" } },
+      );
+    }
+    if (req.method !== "GET") {
+      // CSRF: a cross-site form cannot set a custom header, and a browser
+      // fetch that tries triggers a preflight this router never approves.
+      if (req.headers.get("x-yatta-observe") !== "1") {
+        return Response.json(
+          { error: "Missing x-yatta-observe header" },
+          { status: 403 },
+        );
+      }
+      const origin = req.headers.get("origin");
+      if (origin) {
+        try {
+          if (new URL(origin).host !== url.host) {
+            return Response.json({ error: "Cross-origin refused" }, { status: 403 });
+          }
+        } catch {
+          return Response.json({ error: "Bad origin" }, { status: 403 });
+        }
+      }
+      const len = Number(req.headers.get("content-length") ?? 0);
+      if (len > 65_536) {
+        return Response.json({ error: "Body too large" }, { status: 413 });
+      }
     }
 
     const route = url.pathname.slice(this.basePath.length) || "/";
@@ -3693,8 +4026,61 @@ export class ObserverRouter {
     }
 
     if (req.method === "GET" && route === "/api/telemetry") {
-      const data = await this.observer.getDeepApplicationState();
-      return Response.json(data);
+      // Deep state walks every buffer; a dashboard polling at 2s plus SSE
+      // should not pay that per request. 250ms cache + ETag/304.
+      const now = Date.now();
+      if (!this.telemetryCache || now - this.telemetryCache.at > 250) {
+        const data = await this.observer.getDeepApplicationState();
+        const body = JSON.stringify(data);
+        let hash = 0;
+        for (let i = 0; i < body.length; i++) hash = ((hash << 5) - hash + body.charCodeAt(i)) | 0;
+        this.telemetryCache = { at: now, body, etag: `W/"${hash}"` };
+      }
+      if (req.headers.get("if-none-match") === this.telemetryCache.etag) {
+        return new Response(null, { status: 304, headers: { ETag: this.telemetryCache.etag } });
+      }
+      return new Response(this.telemetryCache.body, {
+        headers: { "Content-Type": "application/json", ETag: this.telemetryCache.etag },
+      });
+    }
+
+    if (req.method === "GET" && route === "/api/health") {
+      const kind = url.searchParams.get("type") === "liveness" ? "liveness" : "readiness";
+      const h = this.observer.health(kind);
+      return Response.json(h, { status: h.status === "ok" ? 200 : 503 });
+    }
+
+    if (req.method === "GET" && route === "/api/graph") {
+      return Response.json(this.observer.appGraph());
+    }
+
+    if (req.method === "GET" && route === "/api/runtime") {
+      return Response.json({
+        ...this.observer.runtimeState(),
+        rateLimited: this.rateLimited,
+      });
+    }
+
+    if (req.method === "POST" && route === "/api/runtime") {
+      const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== "object") {
+        return Response.json({ error: "JSON object body required" }, { status: 400 });
+      }
+      try {
+        const changed = this.observer.applyRuntime(body);
+        this.observer.recordAudit({
+          action: "runtime.update",
+          target: changed.join(","),
+          actor: this.actorFor(req),
+          meta: { keys: changed.join(",") },
+        });
+        return Response.json({ ok: true, changed, runtime: this.observer.runtimeState() });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : "Invalid runtime patch" },
+          { status: 400 },
+        );
+      }
     }
 
     if (req.method === "GET" && route.startsWith("/api/traces/")) {
@@ -3795,7 +4181,7 @@ export class ObserverRouter {
         whatChanged: this.observer.whatChanged(),
         serviceMap: this.observer.serviceMap(),
         slos: this.observer.evaluateSlos(),
-        jobs: this.observer.jobHealth(),
+        jobs: await this.observer.jobHealth(),
         memory: this.observer.memoryTrend(),
         nPlusOne: this.observer.detectNPlusOne().slice(0, 10),
       });
@@ -3998,34 +4384,35 @@ function renderApplicationConsole(observer: Observer): string {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <title>${safeService} — Mission Control</title>
+  <title>${safeService} — Observability</title>
   <style>
     :root {
-      --bg: #08090d;
-      --bg-elev: #0c0e14;
-      --sidebar: #0a0c11;
-      --card: #10121a;
-      --card-2: #141724;
-      --hover: #181c2b;
-      --border: #1d2231;
-      --border-strong: #2a3047;
-      --text: #eef0f6;
-      --muted: #8e96ab;
-      --faint: #5a6178;
-      --accent: #f43f5e;
-      --accent-soft: rgba(244, 63, 94, 0.12);
-      --cyan: #22d3ee;
-      --indigo: #818cf8;
-      --amber: #fbbf24;
-      --emerald: #34d399;
-      --rose: #fb7185;
-      --violet: #c084fc;
-      --orange: #fb923c;
+      /* Monochrome + one accent. Semantic red/amber only for status. */
+      --bg: #0a0a0a;
+      --bg-elev: #0f0f0f;
+      --sidebar: #0a0a0a;
+      --card: #111111;
+      --card-2: #161616;
+      --hover: #1a1a1a;
+      --border: #262626;
+      --border-strong: #3f3f3f;
+      --text: #ededed;
+      --muted: #a3a3a3;
+      --faint: #737373;
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.10);
+      --cyan: #d4d4d4;
+      --indigo: #a3a3a3;
+      --amber: #d97706;
+      --emerald: #2dd4bf;
+      --rose: #f87171;
+      --violet: #a3a3a3;
+      --orange: #a3a3a3;
       --teal: #2dd4bf;
       --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-      --r-sm: 6px; --r-md: 9px; --r-lg: 12px;
-      --shadow: 0 8px 24px rgba(0,0,0,0.35);
+      --r-sm: 4px; --r-md: 6px; --r-lg: 6px;
+      --shadow: none;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; }
@@ -4040,7 +4427,7 @@ function renderApplicationConsole(observer: Observer): string {
       -webkit-font-smoothing: antialiased;
     }
     ::-webkit-scrollbar { width: 10px; height: 10px; }
-    ::-webkit-scrollbar-thumb { background: #232838; border-radius: 6px; border: 2px solid var(--bg); }
+    ::-webkit-scrollbar-thumb { background: #333; border-radius: 6px; border: 2px solid var(--bg); }
     ::-webkit-scrollbar-track { background: transparent; }
     .mono { font-family: var(--mono); }
     button { font-family: inherit; }
@@ -4062,10 +4449,10 @@ function renderApplicationConsole(observer: Observer): string {
     }
     .brand-mark {
       width: 32px; height: 32px; border-radius: 8px;
-      background: linear-gradient(135deg, #fb7185, #be123c);
+      background: var(--card-2);
       display: flex; align-items: center; justify-content: center;
       font-weight: 800; font-size: 15px; color: #fff;
-      box-shadow: 0 0 18px rgba(244,63,94,0.35), inset 0 1px 0 rgba(255,255,255,0.25);
+      border: 1px solid var(--border-strong); color: var(--accent);
       flex-shrink: 0;
     }
     .brand-name { font-weight: 700; font-size: 13.5px; letter-spacing: -0.01em; }
@@ -4093,18 +4480,18 @@ function renderApplicationConsole(observer: Observer): string {
     .nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
     .nav-item.active {
       color: #fff;
-      background: linear-gradient(90deg, var(--accent-soft), rgba(244,63,94,0.03));
+      background: var(--card-2);
       box-shadow: inset 2px 0 0 var(--accent);
     }
     .nav-item svg { width: 15px; height: 15px; opacity: 0.9; flex-shrink: 0; }
     .nav-count {
       margin-left: auto;
-      background: #2a1220; color: var(--rose);
+      background: var(--card-2); color: var(--rose);
       font-size: 10px; font-weight: 700;
-      padding: 1px 7px; border-radius: 999px;
-      border: 1px solid rgba(244,63,94,0.25);
+      padding: 1px 7px; border-radius: 4px;
+      border: 1px solid rgba(248,113,113,0.35);
     }
-    .nav-count.zero { background: #141826; color: var(--faint); border-color: var(--border); }
+    .nav-count.zero { background: var(--card-2); color: var(--faint); border-color: var(--border); }
     .sidebar-foot {
       padding: 12px 16px; border-top: 1px solid var(--border);
       font-family: var(--mono); font-size: 10.5px; color: var(--faint);
@@ -4117,8 +4504,7 @@ function renderApplicationConsole(observer: Observer): string {
       display: flex; align-items: center; gap: 16px;
       padding: 0 20px;
       border-bottom: 1px solid var(--border);
-      background: rgba(10,12,17,0.85);
-      backdrop-filter: blur(10px);
+      background: var(--bg);
       z-index: 20;
     }
     .view-title { font-size: 14px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
@@ -4143,7 +4529,7 @@ function renderApplicationConsole(observer: Observer): string {
     }
     .pill {
       display: inline-flex; align-items: center; gap: 7px;
-      padding: 5px 12px; border-radius: 999px;
+      padding: 5px 12px; border-radius: 4px;
       background: var(--card); border: 1px solid var(--border);
       font-size: 11px; font-weight: 600; cursor: pointer;
       color: var(--muted); white-space: nowrap;
@@ -4151,8 +4537,8 @@ function renderApplicationConsole(observer: Observer): string {
     }
     .pill:hover { border-color: var(--border-strong); color: var(--text); }
     .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-    .pill.live .dot { background: var(--emerald); box-shadow: 0 0 9px var(--emerald); animation: pulse 2.2s infinite; }
-    .pill.dead .dot { background: var(--amber); box-shadow: 0 0 9px var(--amber); }
+    .pill.live .dot { background: var(--emerald);  }
+    .pill.dead .dot { background: var(--amber);  }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
 
     .content { flex: 1; overflow-y: auto; padding: 20px; scroll-behavior: smooth; }
@@ -4205,8 +4591,8 @@ function renderApplicationConsole(observer: Observer): string {
     .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 
     /* ── Gauges ──────────────────────────────────────────── */
-    .gauge-track { height: 6px; background: var(--bg-elev); border-radius: 999px; margin-top: 10px; overflow: hidden; }
-    .gauge-fill { height: 100%; border-radius: 999px; transition: width 0.5s ease; }
+    .gauge-track { height: 6px; background: var(--bg-elev); border-radius: 4px; margin-top: 10px; overflow: hidden; }
+    .gauge-fill { height: 100%; border-radius: 4px; transition: width 0.5s ease; }
 
     /* ── Tables ──────────────────────────────────────────── */
     table.dt { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -4232,20 +4618,20 @@ function renderApplicationConsole(observer: Observer): string {
       padding: 2px 7px; border-radius: 5px;
       font-family: var(--mono); font-size: 10px; font-weight: 700;
     }
-    .m-get { background: rgba(34,211,238,0.12); color: var(--cyan); }
-    .m-post { background: rgba(129,140,248,0.12); color: var(--indigo); }
-    .m-put { background: rgba(251,191,36,0.12); color: var(--amber); }
-    .m-patch { background: rgba(52,211,153,0.12); color: var(--emerald); }
-    .m-delete { background: rgba(244,63,94,0.12); color: var(--rose); }
+    .m-get { background: rgba(212,212,212,0.10); color: var(--cyan); }
+    .m-post { background: rgba(163,163,163,0.12); color: var(--indigo); }
+    .m-put { background: rgba(217,119,6,0.14); color: var(--amber); }
+    .m-patch { background: rgba(45,212,191,0.12); color: var(--emerald); }
+    .m-delete { background: rgba(248,113,113,0.12); color: var(--rose); }
 
     .s-badge {
       display: inline-flex; align-items: center; gap: 6px;
-      padding: 2px 9px; border-radius: 999px;
+      padding: 2px 9px; border-radius: 4px;
       font-size: 10.5px; font-weight: 650; white-space: nowrap;
     }
     .s-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-    .s-open { background: rgba(244,63,94,0.1); color: var(--rose); border: 1px solid rgba(244,63,94,0.25); }
-    .s-resolved { background: rgba(52,211,153,0.1); color: var(--emerald); border: 1px solid rgba(52,211,153,0.25); }
+    .s-open { background: rgba(248,113,113,0.10); color: var(--rose); border: 1px solid rgba(248,113,113,0.35); }
+    .s-resolved { background: rgba(45,212,191,0.10); color: var(--emerald); border: 1px solid rgba(45,212,191,0.35); }
     .s-ignored { background: rgba(148,163,184,0.08); color: var(--muted); border: 1px solid var(--border); }
     .s-code-2 { color: var(--emerald); }
     .s-code-4 { color: var(--amber); }
@@ -4253,6 +4639,19 @@ function renderApplicationConsole(observer: Observer): string {
 
     .bar-mini { display: inline-block; height: 5px; border-radius: 3px; background: var(--rose); vertical-align: middle; }
     .bar-mini.ok { background: var(--emerald); }
+    .health-strip{display:grid;grid-template-columns:repeat(6,1fr);gap:14px;margin-bottom:14px}
+    .mixbar{display:flex;height:10px;border-radius:999px;overflow:hidden;background:var(--bg-elev);margin-top:10px}
+    .mixbar i{display:block;height:100%}
+    .ctl{display:inline-flex;align-items:center;gap:6px;background:var(--card);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--muted);padding:5px 9px;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}
+    .ctl:hover{color:var(--text);border-color:var(--border-strong)}
+    .ctl:focus-visible,.f-select:focus-visible,.f-input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+    select.ctl{appearance:none}
+    body.compact .content{padding:12px} body.compact .card-b{padding:10px}
+    body.compact table.dt td{padding:5px 10px} body.compact .grid{gap:9px;margin-bottom:9px}
+    .conf{display:inline-block;width:72px;height:6px;background:var(--bg-elev);border-radius:999px;vertical-align:middle;overflow:hidden}
+    .conf i{display:block;height:100%;background:var(--cyan)}
+    @media(max-width:1100px){.health-strip{grid-template-columns:repeat(3,1fr)}}
+    @media(max-width:700px){.health-strip{grid-template-columns:repeat(2,1fr)} header .ctl.hidem{display:none}}
     .bar-mini.warn { background: var(--amber); }
     .bar-track { display: inline-block; width: 64px; height: 5px; background: var(--bg-elev); border-radius: 3px; margin-right: 8px; vertical-align: middle; overflow: hidden; }
     .bar-track i { display: block; height: 100%; border-radius: 3px; background: var(--cyan); }
@@ -4284,13 +4683,13 @@ function renderApplicationConsole(observer: Observer): string {
 
     .chips { display: flex; gap: 6px; flex-wrap: wrap; }
     .chip {
-      padding: 4px 12px; border-radius: 999px; cursor: pointer;
+      padding: 4px 12px; border-radius: 4px; cursor: pointer;
       background: var(--card); border: 1px solid var(--border);
       color: var(--muted); font-size: 11.5px; font-weight: 600;
       transition: all 0.12s;
     }
     .chip:hover { color: var(--text); border-color: var(--border-strong); }
-    .chip.on { background: var(--accent-soft); border-color: rgba(244,63,94,0.4); color: #fff; }
+    .chip.on { background: var(--accent-soft); border-color: rgba(45,212,191,0.45); color: #fff; }
     .chip .n { font-family: var(--mono); font-size: 10px; opacity: 0.75; margin-left: 4px; }
 
     .filterbar {
@@ -4310,14 +4709,14 @@ function renderApplicationConsole(observer: Observer): string {
     /* ── Drawer ──────────────────────────────────────────── */
     .backdrop {
       position: fixed; inset: 0; background: rgba(3,4,8,0.65);
-      backdrop-filter: blur(3px); z-index: 60; opacity: 0; pointer-events: none;
+      z-index: 60; opacity: 0; pointer-events: none;
       transition: opacity 0.2s;
     }
     .backdrop.open { opacity: 1; pointer-events: auto; }
     .drawer {
       position: fixed; top: 0; right: 0; bottom: 0; width: 780px; max-width: 94vw;
       background: var(--bg-elev); border-left: 1px solid var(--border-strong);
-      box-shadow: -16px 0 48px rgba(0,0,0,0.55);
+      
       z-index: 70; display: flex; flex-direction: column;
       transform: translateX(102%);
       transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
@@ -4366,22 +4765,22 @@ function renderApplicationConsole(observer: Observer): string {
       width: 1px; background: var(--border);
     }
     .crumb:last-child::before { display: none; }
-    .crumb-cat {
+    .crumb-cat { background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
       width: 36px; height: 22px; border-radius: 5px; flex-shrink: 0;
       display: flex; align-items: center; justify-content: center;
       font-size: 9px; font-weight: 800; text-transform: uppercase;
       font-family: var(--mono);
     }
-    .cc-db { background: #12233f; color: #60a5fa; }
-    .cc-http { background: #0a2e2b; color: var(--teal); }
-    .cc-cache { background: #241a3f; color: var(--violet); }
-    .cc-job { background: #33123f; color: #e879f9; }
-    .cc-auth { background: #3a2410; color: var(--orange); }
-    .cc-log { background: #1a2233; color: #94a3b8; }
-    .cc-mail { background: #0a2e22; color: var(--emerald); }
-    .cc-storage { background: #33270f; color: var(--amber); }
-    .cc-realtime { background: #0a2e33; color: var(--cyan); }
-    .cc-system { background: #222738; color: var(--muted); }
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
     .crumb-msg { font-weight: 550; }
     .crumb-time { font-family: var(--mono); font-size: 10px; color: var(--faint); }
 
@@ -4408,7 +4807,7 @@ function renderApplicationConsole(observer: Observer): string {
 
     /* Terminal */
     .term {
-      background: #050609; border: 1px solid var(--border); border-radius: var(--r-lg);
+      background: #0a0a0a; border: 1px solid var(--border); border-radius: var(--r-lg);
       font-family: var(--mono); font-size: 11.5px;
       height: calc(100vh - 235px); min-height: 300px;
       overflow-y: auto; padding: 12px 8px;
@@ -4416,16 +4815,16 @@ function renderApplicationConsole(observer: Observer): string {
     .log-line { display: flex; gap: 10px; padding: 2.5px 8px; border-radius: 4px; white-space: nowrap; }
     .log-line:hover { background: rgba(255,255,255,0.025); }
     .log-time { color: var(--faint); flex-shrink: 0; }
-    .lv {
+    .lv { background: var(--card-2); color: var(--muted); border: 1px solid var(--border);
       flex-shrink: 0; width: 46px; text-align: center; border-radius: 4px;
       font-size: 9.5px; font-weight: 800; letter-spacing: 0.05em; align-self: center;
     }
-    .lv-trace { background: #151a28; color: var(--faint); }
-    .lv-debug { background: #12233f; color: #7dd3fc; }
-    .lv-info { background: #0a2e2b; color: var(--teal); }
-    .lv-warn { background: #33270f; color: var(--amber); }
-    .lv-error { background: #33121a; color: var(--rose); }
-    .lv-fatal { background: #4c0519; color: #fda4af; }
+    
+    
+    
+    
+    
+    
 
     /* Modal & toasts */
     /* ── Command palette ───────────────────────────────────────────────── */
@@ -4439,15 +4838,15 @@ function renderApplicationConsole(observer: Observer): string {
     .palette-wrap.open { opacity: 1; pointer-events: auto; }
     .palette {
       width: min(560px, 92vw);
-      background: var(--panel, #12161d);
-      border: 1px solid var(--line, #232a35);
+      background: var(--card);
+      border: 1px solid var(--border);
       border-radius: 10px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+      
       overflow: hidden;
     }
     .palette input {
       width: 100%; padding: 14px 16px; font-size: 15px;
-      background: transparent; border: 0; border-bottom: 1px solid var(--line, #232a35);
+      background: transparent; border: 0; border-bottom: 1px solid var(--border);
       color: inherit; outline: none; box-sizing: border-box;
     }
     .palette-list { max-height: 46vh; overflow-y: auto; }
@@ -4455,8 +4854,8 @@ function renderApplicationConsole(observer: Observer): string {
       display: flex; align-items: center; gap: 10px;
       padding: 10px 16px; cursor: pointer; font-size: 13px;
     }
-    .palette-item[aria-selected="true"] { background: rgba(88, 166, 255, .16); }
-    .palette-item:focus-visible { outline: 2px solid #58a6ff; outline-offset: -2px; }
+    .palette-item[aria-selected="true"] { background: rgba(45,212,191,.12); }
+    .palette-item:focus-visible { outline: 2px solid #2dd4bf; outline-offset: -2px; }
     .palette-item .hint { margin-left: auto; opacity: .55; font-size: 11px; }
     .palette-item[disabled] { opacity: .4; cursor: default; }
     .palette-empty { padding: 16px; opacity: .6; font-size: 13px; }
@@ -4464,7 +4863,7 @@ function renderApplicationConsole(observer: Observer): string {
     .modal-wrap {
       position: fixed; inset: 0; z-index: 90;
       display: flex; align-items: center; justify-content: center;
-      background: rgba(3,4,8,0.7); backdrop-filter: blur(4px);
+      background: rgba(3,4,8,0.7); 
       opacity: 0; pointer-events: none; transition: opacity 0.18s;
     }
     .modal-wrap.open { opacity: 1; pointer-events: auto; }
@@ -4524,7 +4923,7 @@ function renderApplicationConsole(observer: Observer): string {
       <div class="nav-label">Overview</div>
       <button class="nav-item active" data-action="nav" data-view="cockpit">
         <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
-        <span class="txt">Cockpit</span>
+        <span class="txt">Overview</span>
       </button>
       <button class="nav-item" data-action="nav" data-view="errors">
         <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="m21.7 18.4-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21.6h16a2 2 0 0 0 1.7-3.2Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
@@ -4566,6 +4965,19 @@ function renderApplicationConsole(observer: Observer): string {
         <span class="txt">Mail</span>
       </button>
 
+      <button class="nav-item" data-action="nav" data-view="analysis">
+        <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>
+        <span class="txt">Analysis</span>
+        <span class="nav-count zero" id="badge-analysis">0</span>
+      </button>
+      <button class="nav-item" data-action="nav" data-view="graph">
+        <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round"><circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.2 7.2 16.8 11M7.2 16.8 16.8 13"/></svg>
+        <span class="txt">App Graph</span>
+      </button>
+      <button class="nav-item" data-action="nav" data-view="runtime">
+        <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/></svg>
+        <span class="txt">Runtime Control</span>
+      </button>
       <div class="nav-label">Diagnostics</div>
       <button class="nav-item" data-action="nav" data-view="audit">
         <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -4581,12 +4993,18 @@ function renderApplicationConsole(observer: Observer): string {
 
   <main>
     <header>
-      <div class="view-title"><span class="view-crumb">${safeService}&nbsp;/</span>&nbsp;<span id="view-title">Cockpit</span></div>
+      <div class="view-title"><span class="view-crumb">${safeService}&nbsp;/</span>&nbsp;<span id="view-title">Overview</span></div>
       <div class="searchbox">
         <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
         <input id="global-search" type="text" placeholder="Filter current view..." autocomplete="off" spellcheck="false">
         <kbd>/</kbd>
       </div>
+      <select class="ctl hidem" id="refresh-rate" aria-label="Auto refresh interval" title="Auto refresh">
+        <option value="0">Refresh: live</option><option value="2000">2s</option><option value="5000">5s</option><option value="15000">15s</option><option value="60000">60s</option>
+      </select>
+      <button class="ctl hidem" data-action="refresh-now" title="Refresh now">Refresh</button>
+      <button class="ctl hidem" data-action="toggle-density" title="Toggle compact density">Density</button>
+      <button class="ctl hidem" data-action="export-snapshot" title="Download telemetry + analysis JSON">Export</button>
       <button class="pill live" id="live-pill" data-action="toggle-live" title="Toggle live stream">
         <span class="dot"></span><span id="live-label">LIVE</span>
       </button>
@@ -4597,11 +5015,20 @@ function renderApplicationConsole(observer: Observer): string {
 
       <!-- COCKPIT -->
       <section data-view="cockpit" class="on">
+        <div class="filterbar">
+          <label class="mono faint" style="font-size:11px">Window</label>
+          <select class="f-select" id="window-min" aria-label="Time window"><option value="15">15 min</option><option value="30">30 min</option><option value="60" selected>60 min</option></select>
+          <label class="mono faint" style="font-size:11px">Endpoints</label>
+          <select class="f-select" id="endpoint-sort" aria-label="Endpoint sort"><option value="count">Most requests</option><option value="p95">Slowest p95</option><option value="fail">Highest failure</option></select>
+          <div class="spacer"></div>
+          <span class="mono faint" style="font-size:11px" id="window-note"></span>
+        </div>
+        <div class="health-strip" id="health-strip"></div>
         <div class="grid kpi" id="kpi-row"></div>
         <div class="grid two">
           <div class="card">
             <div class="card-h"><span>Throughput</span>
-              <div class="legend"><span><i style="background:#3f4560"></i>2xx</span><span><i style="background:var(--amber)"></i>4xx</span><span><i style="background:var(--accent)"></i>5xx</span></div>
+              <div class="legend"><span><i style="background:#404040"></i>2xx</span><span><i style="background:var(--amber)"></i>4xx</span><span><i style="background:var(--accent)"></i>5xx</span></div>
             </div>
             <div class="card-b"><div class="chart-box"><svg id="chart-throughput" preserveAspectRatio="none"></svg></div></div>
           </div>
@@ -4611,6 +5038,12 @@ function renderApplicationConsole(observer: Observer): string {
             </div>
             <div class="card-b"><div class="chart-box"><svg id="chart-latency" preserveAspectRatio="none"></svg></div></div>
           </div>
+        </div>
+        <div class="grid two">
+          <div class="card"><div class="card-h"><span>Error Rate %</span><span class="mono faint" style="font-size:10px;text-transform:none;letter-spacing:0">5xx / all, per minute</span></div>
+            <div class="card-b"><div class="chart-box"><svg id="chart-errors" preserveAspectRatio="none"></svg></div></div></div>
+          <div class="card"><div class="card-h"><span>Health Indicators</span><span class="mono faint" style="font-size:10px;text-transform:none;letter-spacing:0">liveness + dependencies</span></div>
+            <table class="dt"><tbody id="health-tbody"></tbody></table></div>
         </div>
         <div class="grid two">
           <div class="card">
@@ -4647,6 +5080,9 @@ function renderApplicationConsole(observer: Observer): string {
             <option value="all">All methods</option><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option>
           </select>
           <input class="f-input" id="trace-search" type="text" placeholder="Search route or trace id..." spellcheck="false">
+          <select class="f-select" id="trace-status" aria-label="Status filter"><option value="all">All status</option><option value="2">2xx</option><option value="4">4xx</option><option value="5">5xx</option></select>
+          <select class="f-select" id="trace-sort" aria-label="Sort traces"><option value="new">Newest</option><option value="slow">Slowest</option><option value="fast">Fastest</option></select>
+          <span class="mono faint" id="trace-count" style="font-size:11px"></span>
         </div>
         <div class="card">
           <table class="dt"><thead><tr><th>Method</th><th>Route</th><th class="r">Status</th><th class="r">Duration</th><th>Time</th><th>Trace ID</th></tr></thead><tbody id="traces-tbody"></tbody></table>
@@ -4722,6 +5158,70 @@ function renderApplicationConsole(observer: Observer): string {
         <div class="grid four" id="mail-stats"></div>
       </section>
 
+      <!-- ANALYSIS -->
+      <section data-view="analysis">
+        <div class="filterbar">
+          <span class="mono faint" style="font-size:11px" id="analysis-updated">Incident analysis, SLOs, service map, releases, memory and N+1 — with unknowns and caveats kept visible.</span>
+          <div class="spacer"></div>
+          <button class="btn ghost sm" data-action="refresh-analysis">Refresh analysis</button>
+        </div>
+        <div class="grid four" id="slo-row"></div>
+        <div class="card" style="margin-bottom:14px">
+          <div class="card-h"><span>Incidents — likely cause &amp; evidence</span></div>
+          <table class="dt"><thead><tr><th>Fingerprint</th><th class="r">Events</th><th>Confidence</th><th>Coverage</th><th>Top suspect</th><th>Unknowns</th></tr></thead><tbody id="incidents-tbody"></tbody></table>
+        </div>
+        <div class="grid two">
+          <div class="card"><div class="card-h"><span>Service Map — edges</span></div>
+            <table class="dt"><thead><tr><th>From</th><th>To</th><th class="r">Spans</th><th class="r">Errors</th><th class="r">P95</th></tr></thead><tbody id="svcmap-tbody"></tbody></table>
+            <div class="card-b faint" style="font-size:11px" id="svcmap-limits"></div></div>
+          <div class="card"><div class="card-h"><span>What Changed — latest release</span></div>
+            <div class="card-b" id="whatchanged-body" style="font-size:12px"></div></div>
+        </div>
+        <div class="grid two">
+          <div class="card"><div class="card-h"><span>Release Health</span></div>
+            <table class="dt"><thead><tr><th>Release</th><th class="r">Req</th><th class="r">Err %</th><th class="r">P95</th><th>Verdict</th></tr></thead><tbody id="releases-tbody"></tbody></table></div>
+          <div class="card"><div class="card-h"><span>Memory Trend &amp; Job Health</span></div>
+            <div class="card-b" id="memory-body" style="font-size:12px"></div></div>
+        </div>
+        <div class="card"><div class="card-h"><span>N+1 Query Findings</span></div>
+          <table class="dt"><thead><tr><th>Severity</th><th>Parent</th><th>Statement</th><th class="r">Calls</th><th class="r">Avoidable</th></tr></thead><tbody id="nplus-tbody"></tbody></table></div>
+      </section>
+
+      <!-- GRAPH -->
+      <section data-view="graph">
+        <div class="filterbar">
+          <select class="f-select" id="graph-type" aria-label="Node type"><option value="all">All nodes</option><option value="entrypoint">Entrypoints</option><option value="service">Services</option><option value="subsystem">Subsystems</option></select>
+          <span class="mono faint" style="font-size:11px" id="graph-note">Routes to services, measured from spans (last 60 min). Edge width = calls, red = errors.</span>
+          <div class="spacer"></div>
+          <button class="btn ghost sm" data-action="refresh-graph">Refresh graph</button>
+        </div>
+        <div class="card" style="margin-bottom:14px"><div class="card-h"><span>Entrypoints &rarr; Services</span><span class="mono faint" id="graph-status" style="font-size:11px"></span></div>
+          <div class="card-b" id="graph-svg" style="overflow-x:auto"></div></div>
+        <div class="grid two">
+          <div class="card"><div class="card-h"><span>Nodes</span></div>
+            <table class="dt"><thead><tr><th>Node</th><th>Type</th><th class="r">Calls</th><th class="r">Errors</th></tr></thead><tbody id="graph-nodes"></tbody></table></div>
+          <div class="card"><div class="card-h"><span>Edges</span></div>
+            <table class="dt"><thead><tr><th>From</th><th>To</th><th class="r">Calls</th><th class="r">Err</th><th class="r">P95</th></tr></thead><tbody id="graph-edges"></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- RUNTIME -->
+      <section data-view="runtime">
+        <div class="filterbar"><span class="mono faint" style="font-size:11px">Edit live, no restart. Every change is validated, audit-logged, and CSRF + rate-limit protected.</span>
+        <div class="spacer"></div><button class="btn ghost sm" data-action="refresh-runtime">Refresh</button></div>
+        <div class="grid two">
+          <div class="card"><div class="card-h"><span>Live Settings</span></div><div class="card-b" id="runtime-form"></div></div>
+          <div class="card"><div class="card-h"><span>Feature Flags</span></div><div class="card-b">
+            <div id="flags-list"></div>
+            <div class="flex" style="margin-top:12px;gap:8px">
+              <input class="f-input" id="flag-name" placeholder="new-flag-name" spellcheck="false" style="flex:1">
+              <button class="btn sm" data-action="flag-add">Add flag (on)</button>
+            </div></div></div>
+        </div>
+        <div class="card"><div class="card-h"><span>Runtime State</span></div>
+          <table class="dt"><tbody id="runtime-tbody"></tbody></table></div>
+      </section>
+
       <!-- AUDIT -->
       <section data-view="audit">
         <div class="card">
@@ -4735,6 +5235,9 @@ function renderApplicationConsole(observer: Observer): string {
         <div class="filterbar">
           <div class="chips" id="log-chips"></div>
           <div class="spacer"></div>
+          <span class="mono faint" id="log-count" style="font-size:11px"></span>
+          <button class="btn ghost sm" data-action="logs-download">Download</button>
+          <button class="btn ghost sm" data-action="logs-clear">Clear view</button>
           <button class="btn ghost sm" id="logs-pause" data-action="logs-pause">Pause</button>
         </div>
         <div class="term" id="term"></div>
@@ -4810,11 +5313,16 @@ function renderApplicationConsole(observer: Observer): string {
     var curWf = null;
     var curSpan = null;
     var modalOkFn = null;
+    var analysis = null;
+    var graph = null;
+    var runtime = null;
+    var refreshTimer = null;
+    var lastUpdated = null;
 
     var TITLES = {
-      cockpit: 'Cockpit', errors: 'Issues', traces: 'Traces', 'slow-queries': 'Slow Queries',
+      cockpit: 'Overview', errors: 'Issues', traces: 'Traces', 'slow-queries': 'Slow Queries',
       hardware: 'Hardware', database: 'Database', jobs: 'Jobs & DLQ', cache: 'Cache',
-      realtime: 'Realtime', mail: 'Mail', audit: 'Audit Log', logs: 'Logs'
+      realtime: 'Realtime', mail: 'Mail', analysis: 'Analysis', graph: 'App Graph', runtime: 'Runtime Control', audit: 'Audit Log', logs: 'Logs'
     };
 
     // ── Helpers ────────────────────────────────────────────────────────────
@@ -4847,14 +5355,14 @@ function renderApplicationConsole(observer: Observer): string {
     function baseName(f) { if (!f) return ''; var i = f.lastIndexOf('/'); return i >= 0 ? f.slice(i + 1) : f; }
     function spanColor(n) {
       n = n || '';
-      if (n.indexOf('db.') === 0) return '#38bdf8';
-      if (n.indexOf('cache.') === 0) return '#c084fc';
-      if (n.indexOf('job.') === 0) return '#e879f9';
-      if (n.indexOf('auth.') === 0) return '#fb923c';
-      if (n.indexOf('storage.') === 0) return '#fbbf24';
-      if (n.indexOf('mail.') === 0) return '#34d399';
+      if (n.indexOf('db.') === 0) return '#d4d4d4';
+      if (n.indexOf('cache.') === 0) return '#737373';
+      if (n.indexOf('job.') === 0) return '#525252';
+      if (n.indexOf('auth.') === 0) return '#a3a3a3';
+      if (n.indexOf('storage.') === 0) return '#d97706';
+      if (n.indexOf('mail.') === 0) return '#2dd4bf';
       if (n.indexOf('realtime.') === 0) return '#2dd4bf';
-      return '#f43f5e';
+      return '#2dd4bf';
     }
     function attrVal(v) {
       if (v && typeof v === 'object') {
@@ -4865,7 +5373,9 @@ function renderApplicationConsole(observer: Observer): string {
       return String(v === undefined || v === null ? '' : v);
     }
     function api(path, opts) {
-      return fetch(BP + path, opts || {}).then(function (r) {
+      opts = opts || {};
+      opts.headers = Object.assign({ 'x-yatta-observe': '1' }, opts.headers || {});
+      return fetch(BP + path, opts).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (body) {
           /*
            * The server's own words, not "HTTP 400".
@@ -4902,6 +5412,9 @@ function renderApplicationConsole(observer: Observer): string {
     function fetchTelemetry() {
       api('/api/telemetry').then(function (data) {
         state = data;
+        lastUpdated = Date.now();
+        var foot = $('#foot-status');
+        if (foot) foot.textContent = 'yatta observe v6.1 · updated ' + fmtTime(lastUpdated);
         render();
       }).catch(function () {});
     }
@@ -4915,6 +5428,14 @@ function renderApplicationConsole(observer: Observer): string {
         renderNavBadge();
         if (view === 'errors') renderErrors();
       }).catch(function () {});
+    }
+    function loadAnalysis() {
+      api('/api/analysis/state').then(function (data) {
+        analysis = data;
+        var b = $('#badge-analysis');
+        if (b) { var n = (data.incidents || []).length; b.textContent = n; b.className = 'nav-count' + (n > 0 ? '' : ' zero'); }
+        if (view === 'analysis') renderAnalysis();
+      }).catch(function (err) { toast('Analysis failed: ' + err.message, 'err'); });
     }
     function scheduleIssuesReload() {
       issuesDirty = true;
@@ -4946,7 +5467,7 @@ function renderApplicationConsole(observer: Observer): string {
             state.recentTransactions.unshift(tx);
             if (state.recentTransactions.length > 50) state.recentTransactions.pop();
             state.inFlight = (state.inFlight || []).filter(function (r) { return r.id !== tx.id; });
-            if (view === 'cockpit') { renderCockpit(); }
+            if (view === 'cockpit') { renderOverview(); }
             else if (view === 'traces') { renderTraces(); }
           }
         } catch (err) {}
@@ -5013,6 +5534,9 @@ function renderApplicationConsole(observer: Observer): string {
       });
       $('#view-title').textContent = TITLES[v] || v;
       if (v === 'errors') loadIssues(false);
+      if (v === 'analysis') loadAnalysis();
+      if (v === 'runtime') loadRuntime();
+      if (v === 'graph') loadGraph();
       if (v === 'logs') startLogsTimer(); else stopLogsTimer();
       render();
     }
@@ -5020,7 +5544,7 @@ function renderApplicationConsole(observer: Observer): string {
       if (!state) return;
       renderNavBadge();
       renderAlerts();
-      if (view === 'cockpit') renderCockpit();
+      if (view === 'cockpit') renderOverview();
       else if (view === 'errors') renderErrors();
       else if (view === 'traces') renderTraces();
       else if (view === 'slow-queries') renderSlowQueries();
@@ -5030,6 +5554,8 @@ function renderApplicationConsole(observer: Observer): string {
       else if (view === 'cache') renderCache();
       else if (view === 'realtime') renderRealtime();
       else if (view === 'mail') renderMail();
+      else if (view === 'analysis') renderAnalysis();
+      else if (view === 'runtime') renderRuntime();
       else if (view === 'audit') renderAudit();
       else if (view === 'logs') renderLogs();
     }
@@ -5049,7 +5575,7 @@ function renderApplicationConsole(observer: Observer): string {
       }).join('');
     }
 
-    // ── Cockpit ────────────────────────────────────────────────────────────
+    // ── Overview ────────────────────────────────────────────────────────────
     function kpiCard(label, val, sub, sparkSvg) {
       return '<div class="card"><div class="card-b">' +
         '<div class="kpi-label">' + esc(label) + '</div>' +
@@ -5058,9 +5584,11 @@ function renderApplicationConsole(observer: Observer): string {
         (sparkSvg ? '<div class="kpi-spark">' + sparkSvg + '</div>' : '') +
         '</div></div>';
     }
-    function renderCockpit() {
+    function renderOverview() {
       var hw = state.hardware, ap = state.apdex;
-      var buckets = state.buckets || [];
+      var winMin = Number(($('#window-min') || {}).value || 60);
+      var buckets = (state.buckets || []).slice(-winMin);
+      var wn = $('#window-note'); if (wn) wn.textContent = 'last ' + buckets.length + ' min · analytics → operation → execution';
       var p95Series = buckets.map(function (b) { return b.p95Ms; });
       var errSeries = buckets.map(function (b) { return b.c5xx; });
       var thrSeries = buckets.map(function (b) { return b.c2xx + b.c4xx + b.c5xx; });
@@ -5068,19 +5596,34 @@ function renderApplicationConsole(observer: Observer): string {
       var apdexColor = ap.apdex >= 0.9 ? 'var(--emerald)' : ap.apdex >= 0.7 ? 'var(--amber)' : 'var(--rose)';
       $('#kpi-row').innerHTML =
         kpiCard('Apdex Score', '<span style="color:' + apdexColor + '">' + ap.apdex.toFixed(2) + '</span>',
-          'p50 ' + fmtMs(ap.p50) + ' · p95 ' + fmtMs(ap.p95) + ' · p99 ' + fmtMs(ap.p99), spark(p95Series, '#f43f5e')) +
+          'p50 ' + fmtMs(ap.p50) + ' · p95 ' + fmtMs(ap.p95) + ' · p99 ' + fmtMs(ap.p99), spark(p95Series, '#2dd4bf')) +
         kpiCard('Process CPU', hw.cpu.processCpuPercent + '<span style="font-size:13px;color:var(--muted)">%</span>',
-          hw.cpu.cores + ' cores · ' + esc(hw.os.platform), spark(thrSeries, '#22d3ee')) +
+          hw.cpu.cores + ' cores · ' + esc(hw.os.platform), spark(thrSeries, '#a3a3a3')) +
         kpiCard('Heap Used', fmtNum(hw.memory.heapUsedMb) + '<span style="font-size:13px;color:var(--muted)"> MB</span>',
           'rss ' + fmtNum(hw.memory.rssMb) + ' MB · total ' + fmtNum(hw.memory.totalMb) + ' MB', '') +
         kpiCard('Event Loop', hw.eventLoop.delayMs + '<span style="font-size:13px;color:var(--muted)"> ms</span>',
           hw.eventLoop.isBlocked ? '<span style="color:var(--rose)">BLOCKED</span>' : 'loop healthy',
-          spark(errSeries, '#fbbf24')) +
+          spark(errSeries, '#d97706')) +
         kpiCard('Unresolved Issues', '<span style="color:' + (state.errors.unresolved > 0 ? 'var(--rose)' : 'var(--emerald)') + '">' + state.errors.unresolved + '</span>',
-          fmtNum(state.errors.totalEvents) + ' total occurrences', spark(errSeries, '#fb7185'));
+          fmtNum(state.errors.totalEvents) + ' total occurrences', spark(errSeries, '#f87171'));
 
+      var tot2 = 0, tot4 = 0, tot5 = 0;
+      buckets.forEach(function (b) { tot2 += b.c2xx; tot4 += b.c4xx; tot5 += b.c5xx; });
+      var tot = tot2 + tot4 + tot5;
+      var errRate = tot ? ((tot5 / tot) * 100) : 0;
+      var slowest = (state.endpoints || []).slice().sort(function (a, b) { return b.p95Ms - a.p95Ms; })[0];
+      function hs(label, val, sub) { return '<div class="card"><div class="card-b"><div class="kpi-label">' + label + '</div><div class="kpi-val" style="font-size:19px">' + val + '</div><div class="kpi-sub">' + sub + '</div></div></div>'; }
+      $('#health-strip').innerHTML =
+        hs('Requests (1h)', fmtNum(tot), tot ? Math.round(tot / 60) + '/min avg' : 'no traffic yet') +
+        hs('Error Rate', '<span style="color:' + (errRate > 5 ? 'var(--rose)' : errRate > 1 ? 'var(--amber)' : 'var(--emerald)') + '">' + errRate.toFixed(2) + '%</span>', fmtNum(tot5) + ' server errors') +
+        hs('Status Mix', tot ? Math.round((tot2 / tot) * 100) + '% 2xx' : '—', '<div class="mixbar" role="img" aria-label="status mix"><i style="width:' + (tot ? (tot2 / tot) * 100 : 0) + '%;background:var(--emerald)"></i><i style="width:' + (tot ? (tot4 / tot) * 100 : 0) + '%;background:var(--amber)"></i><i style="width:' + (tot ? (tot5 / tot) * 100 : 0) + '%;background:var(--rose)"></i></div>' + fmtNum(tot4) + ' 4xx · ' + fmtNum(tot5) + ' 5xx') +
+        hs('Slowest Endpoint', slowest ? fmtMs(slowest.p95Ms) : '—', slowest ? esc(slowest.method + ' ' + slowest.operationId) : 'no endpoints yet') +
+        hs('In Flight', fmtNum((state.inFlight || []).length), 'requests running now') +
+        hs('Slow Queries', fmtNum((state.slowQueries || []).length), 'in recent window');
       renderThroughput(buckets);
       renderLatency(buckets);
+      renderErrorChart(buckets);
+      renderHealth();
 
       $('#services-tbody').innerHTML = (state.services || []).map(function (s) {
         var c = spanColor(s.className === 'Database' ? 'db.' : s.className === 'Cache' ? 'cache.' : s.className === 'Jobs & Queues' ? 'job.' : s.className === 'Auth' ? 'auth.' : s.className === 'Storage' ? 'storage.' : s.className === 'Mail' ? 'mail.' : s.className === 'Realtime' ? 'realtime.' : '');
@@ -5091,7 +5634,9 @@ function renderApplicationConsole(observer: Observer): string {
           '<td><div class="flex"><span class="bar-track"><i style="width:' + Math.min(100, s.ownTimePct) + '%;background:' + c + '"></i></span><span class="mono" style="font-size:11px">' + s.ownTimePct + '%</span></div></td></tr>';
       }).join('') || emptyRow(5, 'No spans recorded yet');
 
-      $('#endpoints-tbody').innerHTML = (state.endpoints || []).slice(0, 12).map(function (e) {
+      var epSort = ($('#endpoint-sort') || {}).value || 'count';
+      var eps = (state.endpoints || []).slice().sort(function (a, b) { return epSort === 'p95' ? b.p95Ms - a.p95Ms : epSort === 'fail' ? b.failureRate - a.failureRate : b.count - a.count; });
+      $('#endpoints-tbody').innerHTML = eps.slice(0, 12).map(function (e) {
         var failCls = e.failureRate > 5 ? '' : 'ok';
         if (e.failureRate > 1 && e.failureRate <= 5) failCls = 'warn';
         return '<tr class="clickable" data-action="nav" data-view="traces">' +
@@ -5115,20 +5660,57 @@ function renderApplicationConsole(observer: Observer): string {
     function emptyRow(cols, msg) {
       return '<tr class="empty-row"><td colspan="' + cols + '">' + esc(msg) + '</td></tr>';
     }
+    function chartGrid(W, H, max, unit) {
+      var g = '';
+      for (var i = 0; i <= 3; i++) {
+        var y = 8 + (i * (H - 20) / 3);
+        var v = Math.round(max * (1 - i / 3));
+        g += '<line x1="34" x2="' + W + '" y1="' + y + '" y2="' + y + '" stroke="#262626" stroke-width="1"/>' +
+          '<text x="30" y="' + (y + 3) + '" fill="#737373" font-size="9" font-family="monospace" text-anchor="end">' + v + unit + '</text>';
+      }
+      return g;
+    }
+    function renderErrorChart(buckets) {
+      var svg = $('#chart-errors'); if (!svg || !buckets || buckets.length < 2) return;
+      var W = 560, H = 140;
+      var rates = buckets.map(function (b) { var t = b.c2xx + b.c4xx + b.c5xx; return t ? (b.c5xx / t) * 100 : 0; });
+      var max = Math.max.apply(null, rates.concat([1]));
+      var step = (W - 40) / (buckets.length - 1);
+      var pts = rates.map(function (r, i) { return (36 + i * step).toFixed(1) + ',' + (H - 12 - (r / max) * (H - 28)).toFixed(1); });
+      svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      svg.innerHTML = chartGrid(W, H, Math.round(max), '%') +
+        '<polygon points="36,' + (H - 12) + ' ' + pts.join(' ') + ' ' + W + ',' + (H - 12) + '" fill="rgba(248,113,113,0.08)"/>' +
+        '<polyline points="' + pts.join(' ') + '" fill="none" stroke="#f87171" stroke-width="1.6" stroke-linejoin="round"/>';
+    }
+    function renderHealth() {
+      var hw = state.hardware, q = (state.queues || {}).metrics || {}, c = state.cache || {};
+      function row(name, ok, detail) {
+        return '<tr><td><span style="color:' + (ok ? 'var(--accent)' : 'var(--rose)') + '">●</span> <strong>' + name + '</strong></td>' +
+          '<td class="mono" style="font-size:11px">' + (ok ? 'up' : 'down') + '</td><td class="mono faint" style="font-size:11px">' + esc(detail) + '</td></tr>';
+      }
+      var heapPct = hw.memory.heapTotalMb ? Math.round((hw.memory.heapUsedMb / hw.memory.heapTotalMb) * 100) : 0;
+      $('#health-tbody').innerHTML =
+        row('Process', true, 'uptime ' + fmtUptime(state.uptimeSeconds || 0)) +
+        row('Database', !!(state.database && state.database.path), (state.database && state.database.journalMode) || 'not attached') +
+        row('Cache', true, Math.round((c.hitRatio || 0) * 100) + '% hit · ' + fmtNum(c.size || 0) + ' entries') +
+        row('Jobs', !(q.dead > 0), fmtNum(q.queued || 0) + ' queued · ' + fmtNum(q.dead || 0) + ' dead') +
+        row('Memory', heapPct < 90, heapPct + '% heap · rss ' + fmtNum(hw.memory.rssMb) + ' MB') +
+        row('Event loop', !hw.eventLoop.isBlocked, hw.eventLoop.delayMs + ' ms delay');
+    }
     function renderThroughput(buckets) {
       var svg = $('#chart-throughput');
       if (!svg || !buckets || !buckets.length) return;
       var W = 560, H = 140;
-      var bw = Math.max(3, (W / buckets.length) - 2.5);
+      var bw = Math.max(3, ((W - 40) / buckets.length) - 2.5);
       var max = Math.max.apply(null, buckets.map(function (b) { return b.c2xx + b.c4xx + b.c5xx; })) || 1;
-      var s = '';
+      var s = chartGrid(W, H, max, '');
       buckets.forEach(function (b, i) {
-        var x = i * (bw + 2.5);
+        var x = 36 + i * (bw + 2.5);
         var t = b.c2xx + b.c4xx + b.c5xx;
         var hT = (t / max) * (H - 12), h5 = (b.c5xx / max) * (H - 12), h4 = (b.c4xx / max) * (H - 12), h2 = hT - h5 - h4;
-        if (h2 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h2.toFixed(1) + '" rx="1" fill="#3f4560"/>';
-        if (h4 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2 - h4).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h4.toFixed(1) + '" rx="1" fill="#fbbf24"/>';
-        if (h5 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - hT).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h5.toFixed(1) + '" rx="1" fill="#f43f5e"/>';
+        if (h2 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h2.toFixed(1) + '" rx="1" fill="#404040"/>';
+        if (h4 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2 - h4).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h4.toFixed(1) + '" rx="1" fill="#d97706"/>';
+        if (h5 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - hT).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h5.toFixed(1) + '" rx="1" fill="#2dd4bf"/>';
       });
       svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
       svg.innerHTML = s;
@@ -5142,10 +5724,10 @@ function renderApplicationConsole(observer: Observer): string {
       var p95 = buckets.map(function (b, i) { return (i * step).toFixed(1) + ',' + (H - 8 - ((b.p95Ms / max) * (H - 22))).toFixed(1); });
       var avg = buckets.map(function (b, i) { return (i * step).toFixed(1) + ',' + (H - 8 - ((b.avgMs / max) * (H - 22))).toFixed(1); });
       svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
-      svg.innerHTML =
-        '<polygon points="0,' + H + ' ' + p95.join(' ') + ' ' + W + ',' + H + '" fill="rgba(244,63,94,0.10)"/>' +
-        '<polyline points="' + avg.join(' ') + '" fill="none" stroke="#22d3ee" stroke-width="1.3" stroke-dasharray="4 3"/>' +
-        '<polyline points="' + p95.join(' ') + '" fill="none" stroke="#f43f5e" stroke-width="1.8" stroke-linejoin="round"/>';
+      svg.innerHTML = chartGrid(W, H, Math.round(max), 'ms') +
+        '<polygon points="0,' + H + ' ' + p95.join(' ') + ' ' + W + ',' + H + '" fill="rgba(45,212,191,0.08)"/>' +
+        '<polyline points="' + avg.join(' ') + '" fill="none" stroke="#a3a3a3" stroke-width="1.3" stroke-dasharray="4 3"/>' +
+        '<polyline points="' + p95.join(' ') + '" fill="none" stroke="#2dd4bf" stroke-width="1.8" stroke-linejoin="round"/>';
     }
 
     // ── Issues ─────────────────────────────────────────────────────────────
@@ -5194,12 +5776,18 @@ function renderApplicationConsole(observer: Observer): string {
     // ── Traces ─────────────────────────────────────────────────────────────
     function renderTraces() {
       var m = $('#trace-method').value;
+      var st = $('#trace-status') ? $('#trace-status').value : 'all';
+      var sort = $('#trace-sort') ? $('#trace-sort').value : 'new';
       var q = ($('#trace-search').value || '').toLowerCase();
       var list = (state.recentTransactions || []).filter(function (t) {
         if (m !== 'all' && t.method !== m) return false;
+        if (st !== 'all' && Math.floor(t.status / 100) !== Number(st)) return false;
         if (!q) return true;
         return (t.route + ' ' + t.traceId + ' ' + t.url).toLowerCase().indexOf(q) >= 0;
       });
+      if (sort === 'slow') list = list.slice().sort(function (a, b) { return b.durationMs - a.durationMs; });
+      if (sort === 'fast') list = list.slice().sort(function (a, b) { return a.durationMs - b.durationMs; });
+      var tc = $('#trace-count'); if (tc) tc.textContent = list.length + ' traces';
       $('#traces-tbody').innerHTML = list.map(function (t) {
         var codeCls = t.status >= 500 ? 's-code-5' : t.status >= 400 ? 's-code-4' : 's-code-2';
         return '<tr class="clickable" data-action="open-trace" data-trace="' + esc(t.traceId) + '" data-title="' + esc(t.method + ' ' + t.route) + '">' +
@@ -5312,7 +5900,10 @@ function renderApplicationConsole(observer: Observer): string {
       // "member.updated" cannot answer which role changed, which is the reason
       // anyone reads an audit trail. esc() keeps a value containing markup from
       // being interpreted as HTML.
-      $('#audit-tbody').innerHTML = (state.audit || []).map(function (a) {
+      var aq = query.toLowerCase();
+      $('#audit-tbody').innerHTML = (state.audit || []).filter(function (a) {
+        return !aq || (a.action + ' ' + (a.target || '') + ' ' + a.actor).toLowerCase().indexOf(aq) >= 0;
+      }).map(function (a) {
         var detail = '';
         if (a.meta && typeof a.meta === 'object') {
           var parts = Object.keys(a.meta).map(function (k) {
@@ -5356,11 +5947,158 @@ function renderApplicationConsole(observer: Observer): string {
       var list = logsCache.filter(function (r) { return logFilter === 'all' || r.level === logFilter; });
       var q = query.toLowerCase();
       if (q) list = list.filter(function (r) { return (r.message + ' ' + JSON.stringify(r.context || {})).toLowerCase().indexOf(q) >= 0; });
+      var lc = $('#log-count'); if (lc) lc.textContent = list.length + ' lines';
       $('#term').innerHTML = list.map(function (l) {
         return '<div class="log-line"><span class="log-time">' + fmtTime(l.timestamp) + '</span>' +
           '<span class="lv lv-' + esc(l.level) + '">' + esc(l.level) + '</span>' +
           '<span class="truncate">' + esc(l.message) + '</span></div>';
       }).join('') || '<div style="padding:18px;color:var(--faint)">No log records' + (logFilter !== 'all' ? ' at level "' + esc(logFilter) + '"' : '') + '</div>';
+    }
+
+    // ── Analysis ───────────────────────────────────────────────────────────
+    function pct01(v) { return v === null || v === undefined ? '—' : Math.round(v * 100) + '%'; }
+    function renderAnalysis() {
+      if (!analysis) { loadAnalysis(); return; }
+      var a = analysis;
+      $('#analysis-updated').textContent = 'Updated ' + fmtTime(Date.now()) + ' · confidence ranks suspects, it is not a probability. Unknowns stay visible.';
+      $('#slo-row').innerHTML = (a.slos || []).map(function (slo) {
+        var col = slo.status === 'healthy' ? 'var(--emerald)' : slo.status === 'at-risk' ? 'var(--amber)' : slo.status === 'breached' ? 'var(--rose)' : 'var(--muted)';
+        return '<div class="card"><div class="card-b"><div class="kpi-label">SLO · ' + esc(slo.name) + '</div>' +
+          '<div class="kpi-val" style="color:' + col + '">' + (slo.achieved === null ? 'no data' : slo.achieved.toFixed(2) + '%') + '</div>' +
+          '<div class="kpi-sub">target ' + slo.target + '% · budget left ' + pct01(slo.errorBudgetRemaining) + ' · burn ' + (slo.burnRate === null ? '—' : slo.burnRate.toFixed(2) + 'x') + ' · ' + esc(slo.status) + '</div>' +
+          '<div class="gauge-track"><div class="gauge-fill" style="width:' + Math.round((slo.errorBudgetRemaining || 0) * 100) + '%;background:' + col + '"></div></div></div></div>';
+      }).join('') || '<div class="card"><div class="card-b muted">No SLOs configured.</div></div>';
+      $('#incidents-tbody').innerHTML = (a.incidents || []).map(function (inc) {
+        var top = (inc.suspects || [])[0];
+        return '<tr><td class="mono" style="font-size:11px">' + esc(String(inc.fingerprint).slice(0, 14)) + '…</td>' +
+          '<td class="r mono">' + fmtNum(inc.stats ? inc.stats.occurrences : 0) + '</td>' +
+          '<td><span class="conf"><i style="width:' + Math.round((inc.confidence || 0) * 100) + '%"></i></span> <span class="mono">' + pct01(inc.confidence) + '</span></td>' +
+          '<td class="mono">' + pct01(inc.evidenceCoverage) + '</td>' +
+          '<td>' + (top ? esc(top.label) + ' <span class="faint">(' + pct01(top.score) + ')</span>' : '—') + '</td>' +
+          '<td class="faint" style="font-size:11px;max-width:260px">' + esc((inc.unknowns || []).join(' · ') || 'none stated') + '</td></tr>';
+      }).join('') || emptyRow(6, 'No incidents analysed — no unresolved errors');
+      var edges = (a.serviceMap && a.serviceMap.edges) || [];
+      $('#svcmap-tbody').innerHTML = edges.map(function (e) {
+        return '<tr><td class="mono">' + esc(e.from) + '</td><td class="mono">' + esc(e.to) + '</td><td class="r mono">' + fmtNum(e.spans) + '</td><td class="r mono" style="color:' + (e.errors ? 'var(--rose)' : 'var(--muted)') + '">' + e.errors + '</td><td class="r mono">' + fmtMs(e.p95Ms) + '</td></tr>';
+      }).join('') || emptyRow(5, 'No service edges yet — needs traced calls');
+      $('#svcmap-limits').textContent = ((a.serviceMap && a.serviceMap.limitations) || []).join(' ');
+      var wc = a.whatChanged;
+      $('#whatchanged-body').innerHTML = wc
+        ? '<div class="mono" style="margin-bottom:8px">' + esc(wc.release) + (wc.previousRelease ? ' vs ' + esc(wc.previousRelease) : '') + '</div>' +
+          (wc.summary || []).map(function (line) { return '<div>• ' + esc(line) + '</div>'; }).join('') +
+          ((wc.caveats || []).length ? '<div class="faint" style="margin-top:8px;font-size:11px">' + esc(wc.caveats.join(' ')) + '</div>' : '')
+        : '<span class="muted">No release comparison yet.</span>';
+      $('#releases-tbody').innerHTML = (a.releases || []).map(function (r) {
+        var col = r.status === 'healthy' || r.status === 'improved' ? 'var(--emerald)' : r.status === 'unknown' ? 'var(--muted)' : 'var(--rose)';
+        return '<tr><td class="mono">' + esc(r.release) + '</td><td class="r mono">' + fmtNum(r.requests) + '</td><td class="r mono">' + r.errorRatePct.toFixed(2) + '%</td><td class="r mono">' + fmtMs(r.p95Ms) + '</td><td style="color:' + col + '">' + esc(r.status) + '</td></tr>';
+      }).join('') || emptyRow(5, 'No releases recorded');
+      var mem = a.memory || {}, jb = a.jobs || {};
+      $('#memory-body').innerHTML =
+        '<div>Memory <strong>' + esc(mem.verdict || 'insufficient-data') + '</strong> · ' + (mem.growthMbPerHour ? mem.growthMbPerHour.toFixed(2) : '0') + ' MB/h · R² ' + (mem.rSquared ? mem.rSquared.toFixed(2) : '—') + ' · ' + fmtNum(mem.samples || 0) + ' samples</div>' +
+        '<div class="faint" style="font-size:11px;margin:6px 0 12px">' + esc((mem.caveats || []).join(' ')) + '</div>' +
+        '<div>Jobs: ' + fmtNum(jb.queued || 0) + ' queued · ' + fmtNum(jb.running || 0) + ' running · ' + fmtNum(jb.dead || 0) + ' dead · success ' + (jb.successRate === null || jb.successRate === undefined ? '—' : Math.round(jb.successRate * 100) + '%') + ' · backlog ' + esc(jb.backlog || 'unknown') + '</div>';
+      $('#nplus-tbody').innerHTML = (a.nPlusOne || []).map(function (f) {
+        var col = f.severity === 'high' ? 'var(--rose)' : f.severity === 'medium' ? 'var(--amber)' : 'var(--muted)';
+        return '<tr><td style="color:' + col + ';font-weight:700">' + esc(f.severity) + '</td><td class="mono" style="font-size:11px">' + esc(f.parentName) + '</td><td class="mono truncate" style="max-width:340px;font-size:11px" title="' + esc(f.normalizedSql) + '">' + esc(f.normalizedSql) + '</td><td class="r mono">' + f.calls + '</td><td class="r mono">' + fmtMs(f.avoidableMs) + '</td></tr>';
+      }).join('') || emptyRow(5, 'No N+1 patterns detected');
+    }
+
+    // ── Runtime control ────────────────────────────────────────────────────
+
+    function loadGraph() {
+      api('/api/graph').then(function (d) { graph = d; if (view === 'graph') renderGraph(); })
+        .catch(function (err) { toast('Graph failed: ' + err.message, 'err'); });
+    }
+    function renderGraph() {
+      if (!graph) { loadGraph(); return; }
+      var typeF = ($('#graph-type') || {}).value || 'all';
+      var q = (query || '').toLowerCase();
+      var nodes = (graph.nodes || []).filter(function (n) {
+        return (typeF === 'all' || n.type === typeF || n.type === 'app') &&
+          (!q || n.label.toLowerCase().indexOf(q) >= 0);
+      });
+      var ids = {}; nodes.forEach(function (n) { ids[n.id] = n; });
+      var edges = (graph.edges || []).filter(function (e) { return ids[e.from] && ids[e.to]; });
+      $('#graph-status').textContent = graph.status + ' · ' + (graph.metadata ? graph.metadata.spans : 0) + ' spans · ' + nodes.length + ' nodes · ' + edges.length + ' edges';
+      var left = nodes.filter(function (n) { return n.type === 'entrypoint' || n.type === 'app'; }).slice(0, 18);
+      var right = nodes.filter(function (n) { return n.type === 'service' || n.type === 'subsystem'; }).slice(0, 18);
+      var rowH = 30, H = Math.max(left.length, right.length, 1) * rowH + 16, W = 920;
+      var pos = {};
+      left.forEach(function (n, i) { pos[n.id] = { x: 210, y: 18 + i * rowH, n: n }; });
+      right.forEach(function (n, i) { pos[n.id] = { x: W - 210, y: 18 + i * rowH, n: n }; });
+      var maxCalls = Math.max(1, Math.max.apply(null, edges.map(function (e) { return e.calls; }).concat([1])));
+      var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="min-width:720px;width:100%;height:auto" role="img" aria-label="App graph">';
+      edges.forEach(function (e) {
+        var a = pos[e.from], b = pos[e.to]; if (!a || !b) return;
+        var wdt = (0.7 + 3.3 * (e.calls / maxCalls)).toFixed(1);
+        svg += '<path d="M' + a.x + ' ' + a.y + ' C ' + (a.x + 150) + ' ' + a.y + ', ' + (b.x - 150) + ' ' + b.y + ', ' + b.x + ' ' + b.y +
+          '" fill="none" stroke="' + (e.errors ? 'var(--rose)' : 'var(--accent)') + '" stroke-width="' + wdt + '" opacity="0.55"><title>' +
+          esc(e.from + ' -> ' + e.to + ': ' + e.calls + ' calls, ' + e.errors + ' errors, p95 ' + e.p95Ms + 'ms') + '</title></path>';
+      });
+      Object.keys(pos).forEach(function (id) {
+        var p0 = pos[id], isLeft = p0.x < W / 2;
+        svg += '<circle cx="' + p0.x + '" cy="' + p0.y + '" r="4" fill="var(--surface)" stroke="' + (p0.n.errors ? 'var(--rose)' : 'var(--accent)') + '" stroke-width="2"/>' +
+          '<text x="' + (isLeft ? p0.x - 10 : p0.x + 10) + '" y="' + (p0.y + 4) + '" text-anchor="' + (isLeft ? 'end' : 'start') +
+          '" fill="var(--text)" font-size="11" font-family="ui-monospace,monospace">' + esc(p0.n.label.slice(0, 34)) +
+          (p0.n.calls ? ' (' + p0.n.calls + ')' : '') + '</text>';
+      });
+      svg += '</svg>';
+      $('#graph-svg').innerHTML = (left.length || right.length) ? svg
+        : '<div class="muted">No spans yet — graph fills in as traffic arrives. Attached subsystems still show in the node table.</div>';
+      $('#graph-nodes').innerHTML = nodes.map(function (n) {
+        return '<tr><td class="mono">' + esc(n.label) + '</td><td>' + esc(n.type) + '</td><td class="r mono">' + fmtNum(n.calls) +
+          '</td><td class="r mono" style="color:' + (n.errors ? 'var(--rose)' : 'var(--muted)') + '">' + n.errors + '</td></tr>';
+      }).join('') || emptyRow(4, 'No nodes match');
+      var label = {}; (graph.nodes || []).forEach(function (n) { label[n.id] = n.label; });
+      $('#graph-edges').innerHTML = edges.slice(0, 40).map(function (e) {
+        return '<tr><td class="mono">' + esc(label[e.from] || e.from) + '</td><td class="mono">' + esc(label[e.to] || e.to) +
+          '</td><td class="r mono">' + fmtNum(e.calls) + '</td><td class="r mono" style="color:' + (e.errors ? 'var(--rose)' : 'var(--muted)') + '">' +
+          e.errors + '</td><td class="r mono">' + fmtMs(e.p95Ms) + '</td></tr>';
+      }).join('') || emptyRow(5, 'No edges yet');
+    }
+    function loadRuntime() {
+      api('/api/runtime').then(function (d) { runtime = d; if (view === 'runtime') renderRuntime(); })
+        .catch(function (err) { toast('Runtime failed: ' + err.message, 'err'); });
+    }
+    function saveRuntime(patch, label) {
+      api('/api/runtime', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) })
+        .then(function (d) { runtime = d.runtime; renderRuntime(); toast(label + ' saved (audit-logged)'); })
+        .catch(function (err) { toast(err.message, 'err'); loadRuntime(); });
+    }
+    function ctlRow(label, control) {
+      return '<div class="flex" style="justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border)"><span>' + label + '</span>' + control + '</div>';
+    }
+    function renderRuntime() {
+      if (!runtime) { loadRuntime(); return; }
+      var r = runtime;
+      var levels = ['trace','debug','info','warn','error','fatal','silent'].map(function (l) {
+        return '<option' + (r.logLevel === l ? ' selected' : '') + '>' + l + '</option>';
+      }).join('');
+      $('#runtime-form').innerHTML =
+        ctlRow('Log level', '<select class="f-select" id="rt-loglevel">' + levels + '</select>') +
+        ctlRow('Trace sample rate <span class="faint">(0–1)</span>', '<input class="f-input" id="rt-sample" type="number" min="0" max="1" step="0.05" value="' + r.tracesSampleRate + '" style="width:90px">') +
+        ctlRow('Slow query threshold <span class="faint">(ms)</span>', '<input class="f-input" id="rt-slow" type="number" min="1" max="60000" value="' + r.slowQueryThresholdMs + '" style="width:90px">') +
+        ctlRow('Baseline window <span class="faint">(min)</span>', '<input class="f-input" id="rt-baseline" type="number" min="1" max="1440" value="' + Math.round((r.baselineWindowMs || 900000) / 60000) + '" style="width:90px">') +
+        ctlRow('Redact log keys <span class="faint">(comma list)</span>', '<input class="f-input" id="rt-redact" value="' + esc((r.redactKeys || []).join(', ')) + '" placeholder="ssn, card_number" spellcheck="false" style="width:190px">') +
+        ctlRow('Slow query mode', '<select class="f-select" id="rt-slowmode"><option' + (r.slowQueryMode === 'fixed' ? ' selected' : '') + '>fixed</option><option' + (r.slowQueryMode === 'adaptive' ? ' selected' : '') + '>adaptive</option></select>') +
+        '<div class="flex" style="margin-top:14px;gap:8px"><button class="btn sm" data-action="runtime-save">Save settings</button>' +
+        '<button class="btn ghost sm" data-action="runtime-pause-tracing">Pause tracing</button>' +
+        '<button class="btn ghost sm" data-action="runtime-debug">Debug logs 1 step</button></div>' +
+        '<div class="flex" style="margin-top:10px;gap:8px"><span class="mono faint" style="font-size:11px">Presets</span>' +
+        '<button class="btn ghost sm" data-action="runtime-preset" data-preset="quiet">Quiet</button>' +
+        '<button class="btn ghost sm" data-action="runtime-preset" data-preset="normal">Normal</button>' +
+        '<button class="btn ghost sm" data-action="runtime-preset" data-preset="incident">Incident</button></div>';
+      var flags = r.featureFlags || {};
+      $('#flags-list').innerHTML = Object.keys(flags).sort().map(function (name) {
+        return ctlRow('<span class="mono">' + esc(name) + '</span>',
+          '<button class="btn ' + (flags[name] ? '' : 'ghost ') + 'sm" data-action="flag-toggle" data-flag="' + esc(name) + '" data-value="' + (flags[name] ? '0' : '1') + '">' + (flags[name] ? 'ON' : 'OFF') + '</button>');
+      }).join('') || '<div class="muted">No flags yet. Add one below; read it with observer.flag(name).</div>';
+      $('#runtime-tbody').innerHTML =
+        kvRow('Service / env / version', esc(r.service + ' · ' + r.environment + ' · ' + r.version + (r.release ? ' · ' + r.release : ''))) +
+        kvRow('Uptime', esc(fmtUptime(Math.round(r.uptimeMs / 1000)))) +
+        kvRow('Buffers', esc('spans ' + r.buffers.spans + ' · logs ' + r.buffers.logs + ' · tx ' + r.buffers.transactions + ' · slow ' + r.buffers.slowQueries + ' · audit ' + r.buffers.audit)) +
+        kvRow('SSE subscribers', esc(String(r.sseSubscribers))) +
+        kvRow('Rate-limited requests', esc(String(r.rateLimited || 0)));
     }
 
     // ── Drawer ─────────────────────────────────────────────────────────────
@@ -5530,6 +6268,7 @@ function renderApplicationConsole(observer: Observer): string {
         .then(function () {
           toast('Issue ' + (action === 'resolve' ? 'resolved' : action === 'ignore' ? 'ignored' : 'reopened'));
           loadIssues(true);
+    loadAnalysis();
           if (curIssue && curIssue.fingerprint === fp) {
             for (var i = 0; i < issues.length; i++) {
               if (issues[i].fingerprint === fp) { curIssue = issues[i]; break; }
@@ -5581,6 +6320,56 @@ function renderApplicationConsole(observer: Observer): string {
       var a = t.getAttribute('data-action');
       if (a === 'nav') { setView(t.getAttribute('data-view')); }
       else if (a === 'toggle-live') { toggleLive(); }
+      else if (a === 'refresh-now') { fetchTelemetry(); loadIssues(true); if (view === 'analysis') loadAnalysis(); toast('Refreshed', 'info'); }
+      else if (a === 'refresh-analysis') { loadAnalysis(); }
+      else if (a === 'refresh-runtime') { loadRuntime(); }
+      else if (a === 'refresh-graph') { loadGraph(); }
+      else if (a === 'runtime-save') {
+        saveRuntime({
+          logLevel: $('#rt-loglevel').value,
+          tracesSampleRate: Number($('#rt-sample').value),
+          slowQueryThresholdMs: Number($('#rt-slow').value),
+          baselineWindowMs: Number($('#rt-baseline').value) * 60000,
+          slowQueryMode: $('#rt-slowmode').value,
+          redactKeys: $('#rt-redact').value.split(',').map(function (k) { return k.trim(); }).filter(Boolean),
+        }, 'Settings');
+      }
+      else if (a === 'runtime-pause-tracing') { saveRuntime({ tracesSampleRate: 0 }, 'Tracing paused'); }
+      else if (a === 'runtime-preset') {
+        var presets = { quiet: { logLevel: 'warn', tracesSampleRate: 0.1 }, normal: { logLevel: 'info', tracesSampleRate: 1 }, incident: { logLevel: 'debug', tracesSampleRate: 1, slowQueryThresholdMs: 10 } };
+        saveRuntime(presets[t.getAttribute('data-preset')] || {}, 'Preset');
+      }
+      else if (a === 'runtime-debug') { saveRuntime({ logLevel: 'debug' }, 'Debug logs'); }
+      else if (a === 'flag-toggle') {
+        var patch = { featureFlags: {} };
+        patch.featureFlags[t.getAttribute('data-flag')] = t.getAttribute('data-value') === '1';
+        saveRuntime(patch, 'Flag');
+      }
+      else if (a === 'flag-add') {
+        var name = ($('#flag-name').value || '').trim();
+        if (!name) { toast('Enter a flag name', 'err'); return; }
+        var add = { featureFlags: {} }; add.featureFlags[name] = true;
+        saveRuntime(add, 'Flag ' + name);
+      }
+      else if (a === 'toggle-density') { document.body.classList.toggle('compact'); toast(document.body.classList.contains('compact') ? 'Compact density' : 'Comfortable density', 'info'); }
+      else if (a === 'export-snapshot') {
+        var payload = { exportedAt: new Date().toISOString(), telemetry: state, analysis: analysis };
+        var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        var link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'yatta-observe-' + Date.now() + '.json';
+        link.click();
+        setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+        toast('Snapshot exported');
+      }
+      else if (a === 'logs-download') {
+        var text = logsCache.map(function (l) { return new Date(l.timestamp).toISOString() + ' ' + l.level.toUpperCase() + ' ' + l.message; }).join(String.fromCharCode(10));
+        var lb = new Blob([text], { type: 'text/plain' });
+        var la = document.createElement('a');
+        la.href = URL.createObjectURL(lb); la.download = 'yatta-logs-' + Date.now() + '.log'; la.click();
+        setTimeout(function () { URL.revokeObjectURL(la.href); }, 1000);
+      }
+      else if (a === 'logs-clear') { logsCache = []; renderLogs(); }
       else if (a === 'close-drawer') { closeDrawer(); }
       else if (a === 'open-issue') { openIssue(t.getAttribute('data-fp')); }
       else if (a === 'issue-resolve') { actOnIssue(t.getAttribute('data-fp'), 'resolve'); }
@@ -5618,9 +6407,21 @@ function renderApplicationConsole(observer: Observer): string {
       if (view === 'errors') renderErrors();
       else if (view === 'slow-queries') renderSlowQueries();
       else if (view === 'logs') renderLogs();
+      else if (view === 'audit') renderAudit();
     });
     $('#trace-method').addEventListener('change', renderTraces);
+    if ($('#window-min')) $('#window-min').addEventListener('change', renderCockpit);
+    if ($('#endpoint-sort')) $('#endpoint-sort').addEventListener('change', renderCockpit);
     $('#trace-search').addEventListener('input', renderTraces);
+    if ($('#graph-type')) $('#graph-type').addEventListener('change', renderGraph);
+    if ($('#trace-status')) $('#trace-status').addEventListener('change', renderTraces);
+    if ($('#trace-sort')) $('#trace-sort').addEventListener('change', renderTraces);
+    if ($('#refresh-rate')) $('#refresh-rate').addEventListener('change', function (e) {
+      if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+      var ms = Number(e.target.value);
+      if (ms > 0) refreshTimer = setInterval(function () { fetchTelemetry(); if (view === 'analysis') loadAnalysis(); }, ms);
+      toast(ms > 0 ? 'Auto-refresh every ' + (ms / 1000) + 's' : 'Auto-refresh off (live stream)', 'info');
+    });
 
     /* ── Command palette ───────────────────────────────────────────────────
      * Runs commands, not just text search, so the operator can jump to a view,
@@ -5640,9 +6441,13 @@ function renderApplicationConsole(observer: Observer): string {
         { label: 'Go to slow queries', hint: '', run: function () { setView('slow-queries'); } },
         { label: 'Go to logs', hint: '', run: function () { setView('logs'); } },
         { label: 'Show jobs and queues', hint: '', run: function () { setView('jobs'); } },
-        { label: 'Show the dependency map', hint: 'analysis', run: function () { setView('graph'); } },
-        { label: 'Show release health', hint: 'analysis', run: function () { setView('releases'); } },
-        { label: 'Show memory trend', hint: 'analysis', run: function () { setView('memory'); } },
+        { label: 'Show analysis and service map', hint: 'analysis', run: function () { setView('analysis'); } },
+        { label: 'Show release health', hint: 'analysis', run: function () { setView('analysis'); } },
+        { label: 'Show memory trend and SLOs', hint: 'analysis', run: function () { setView('analysis'); } },
+        { label: 'Refresh dashboard now', hint: '', run: function () { fetchTelemetry(); loadAnalysis(); } },
+        { label: 'Show app graph', hint: 'routes · services', run: function () { setView('graph'); } },
+        { label: 'Go to runtime control', hint: 'flags · log level', run: function () { setView('runtime'); } },
+        { label: 'Toggle compact density', hint: '', run: function () { document.body.classList.toggle('compact'); } },
         {
           label: 'Open a trace by id',
           hint: 'abc123',
