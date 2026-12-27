@@ -1,0 +1,34 @@
+; Yatta Drak helper — prebuilt native binary, users install nothing.
+; Drak emits executables (not shared libraries yet), so Yatta talks to
+; this helper over a batch pipe protocol instead of FFI:
+;   stdin:  0x01 + raw bytes
+;   stdout: decimal FNV-1a 64 checksum of the raw bytes + newline
+; Same value as the Zig yatta_checksum and the JS twin in src/native.
+; Future Drak packs (graphics/AI/world) extend this protocol with
+; more command bytes; a Drak shared-library output would move them
+; onto the same bun:ffi loader as Zig.
+
+use std.io
+
+start:
+ make buffer = allocate 4194304 bytes
+ make reader as i64 = io.reader(io.stdin())
+ make total as i64 = io.read_all(reader, buffer, 4194304)
+ if total is less than 1
+  exit 2
+ finish
+ make command as u8 = read u8 from buffer at byte 0
+ if command is not 1
+  exit 3
+ finish
+ make hash as u64 = 14695981039346656037
+ make index as i64 = 1
+ while index is less than total
+  make at_ptr as ptr = buffer + index
+  make byte_value as u8 = read u8 from at_ptr at byte 0
+  set hash to hash ^ cast byte_value as u64
+  set hash to hash * 1099511628211
+  increase index by 1
+ finish
+ show hash
+ exit 0

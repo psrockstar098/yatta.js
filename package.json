@@ -80,7 +80,8 @@
     "./idempotency": "./src/types/idempotency.ts",
     "./webhooks": "./src/types/webhooks.ts",
     "./http-client": "./src/types/http_client.ts",
-    "./i18n": "./src/types/i18n.ts"
+    "./i18n": "./src/types/i18n.ts",
+    "./native": "./src/native/index.ts"
   },
   "bin": {
     "yatta": "bin/yatta.js"
@@ -107,7 +108,11 @@
     "scripts/db-migrate.ts",
     "!src/test",
     "!**/*.test.ts",
-    "!**/fixtures"
+    "!**/fixtures",
+    "src/native",
+    "native/prebuilt",
+    "native/zig",
+    "native/drak"
   ],
   "scripts": {
     "dev": "bun --watch --env-file=.env.development src/main.ts",

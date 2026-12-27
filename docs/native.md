@@ -1,0 +1,148 @@
+# Yatta Native (Zig + Drak)
+
+Same easy Yatta. Faster engine underneath, more powers on top.
+**You install nothing extra** — no Zig, no Drak, no compiler.
+Prebuilt native binaries ship with Yatta; Bun loads them for you.
+
+## How it works
+
+```
+Your app (JS/TS, unchanged)
+        │
+Yatta core (Bun) — routing, ORM, auth, jobs, DX
+        │  src/native — one loader, JS twin for every function
+        ├── Zig shared library  → bun:ffi (dlopen), prebuilt per platform
+        └── Drak native binary  → batch pipe protocol, prebuilt
+```
+
+- **Zig** compiles to a shared library (`.so` / `.dll` / `.dylib`) with a
+  tiny C ABI. Bun calls it through `bun:ffi`. Batch APIs only — one call
+  per search/pipeline/request, never per tiny operation.
+- **Drak** compiles to a native executable today (Drak has no
+  shared-library output yet), so Yatta ships the prebuilt Drak helper
+  binary and speaks a batch pipe protocol to it. When Drak gains
+  shared-library output, Drak packs move onto the same FFI loader.
+  Graphics/AI/world packs are the Drak lane (experimental, next phases).
+- **Fallback always works.** Missing binary, wrong platform, ABI
+  mismatch → pure-JS twin, same answers, app keeps running.
+
+Binaries live in `native/prebuilt/<platform>/`
+(`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`).
+Developers rebuild them with `scripts/build-native.sh` (Zig cross-compiles
+every platform from one machine). Users never run that script.
+
+## Use it
+
+```ts
+import {
+  nativeStatus, sha256, hmacSha256, jsonCount,
+  vectorScores, checksum, beatPipeline, httpsGet,
+} from "yatta.js/native";
+
+nativeStatus();
+// { mode: "auto", platform: "linux-x64",
+//   zig:  { loaded: true, abiVersion: 1, ... },
+//   drak: { available: true, ... } }
+
+sha256("hello");                       // Uint8Array(32), Zig or JS
+hmacSha256(secret, "header.payload");  // JWT HS256 path
+jsonCount('{"a":[1,2]}');              // 4 — validate without building objects; -1 = invalid
+vectorScores(query, vectors, 384);     // cosine scores, one native call per search
+checksum(bigBuffer);                   // FNV-1a 64 bigint
+
+// BEAT native client — no beat-js package needed:
+await beatPipeline("127.0.0.1", 5555, ["SET k v", "GET k"]);
+// ["+OK", "$v"]
+
+// HTTPS with TLS in Zig (system CA verified; private CA optional):
+await httpsGet("https://example.com/");
+await httpsGet("https://internal.local/", { caPem: myCaPem });
+```
+
+## Control
+
+| Env | Meaning |
+|---|---|
+| `YATTA_NATIVE=auto` (default) | Native when present, JS fallback otherwise |
+| `YATTA_NATIVE=off` | JS twins only (deterministic tests, no-FFI hosts) |
+| `YATTA_NATIVE=required` | Throw instead of falling back (CI proof, benchmarks) |
+| `YATTA_NATIVE_DIR=/path` | Override where prebuilt binaries are loaded from |
+
+## Full lane: routing, cache, jobs, event, reliability, observability, HTTP
+
+Stateful primitives live in the Zig library (one process, mutex-guarded);
+`beatLane` is the shared multi-process version over BEAT. JS twins keep
+identical semantics when native is absent.
+
+```ts
+import { routeMatch, nativeCache, nativeJobs, nativeEvents,
+         reliability, observability, httpParse, beatLane } from "yatta.js/native";
+
+routeMatch(["/users/:id", "/files/*"], "/users/42"); // { index: 0, params: { id: "42" } }
+nativeCache.set("k", "v", 60_000); nativeCache.get("k"); nativeCache.stats();
+nativeJobs.push(Date.now() + 5_000, "send-email"); nativeJobs.popDue();
+nativeEvents.emit("user.created", "u1"); nativeEvents.poll(0);
+reliability.rateAllow("ip:1.2.3.4", 100, 10);        // token bucket
+reliability.breakerAllow("payments"); reliability.breakerRecord("payments", false);
+reliability.backoffMs(attempt);                        // exp backoff + jitter
+observability.inc("requests"); observability.observe("latency_ms", 12);
+observability.histogram("latency_ms");                 // count/sum/min/max/avg
+httpParse("POST /api HTTP/1.1\r\nContent-Length: 42\r\n\r\n");
+
+// Shared across processes via BEAT (native Zig client, no beat-js):
+const beat = { host: "127.0.0.1", port: 5555 };
+await beatLane.cacheSet(beat, "k", "v", 60);
+await beatLane.metricInc(beat, "requests");
+await beatLane.publish(beat, "news", "hello");
+await beatLane.jobPush(beat, Date.now() + 5_000, "send email");
+```
+
+Core Yatta paths (router/cache/jobs/realtime internals) are not rewired
+to native yet — this lane is the proven foundation they migrate onto,
+one path at a time with benchmarks. Claiming otherwise would be fake.
+
+## What's native today (Phase 0 spike + HTTPS/BEAT + full lane)
+
+| Function | Native | JS twin |
+|---|---|---|
+| `sha256`, `hmacSha256` | Zig std crypto | node:crypto |
+| `jsonCount` | Zig JSON scanner (no allocation of objects) | JSON.parse + walk |
+| `vectorScores` | Zig SIMD dot products | JS loop |
+| `checksum` | Zig FNV-1a; Drak helper proves the Drak lane | JS loop |
+| `beatPipeline` | Zig TCP client, BEAT v1 wire protocol (same port as v2) | Bun socket, identical bytes |
+| `httpsGet` | Zig `std.http` + TLS 1.3, CA verified | fetch() |
+| `routeMatch` | Zig pattern matcher (`:param`, `*`) | JS matcher |
+| `nativeCache` | Zig TTL map + hit/miss stats | JS Map |
+| `nativeJobs` | Zig delay queue | JS array |
+| `nativeEvents` | Zig ring buffer + seq cursor | JS array |
+| `reliability` | Zig token bucket / breaker / backoff | JS twins |
+| `observability` | Zig counters + histograms | JS twins |
+| `httpParse` | Zig request-head parser | JS parser |
+| `beatLane` | Zig BEAT client (cache/metric/publish/job) | Bun socket, same wire |
+
+Measured old JS (`YATTA_NATIVE=off`) vs new Zig FFI, same VM, same
+workloads (`benchmarks/native-vs-old.ts`, `benchmarks/native-parallel.ts`).
+Native wins heavy/scale work; JS wins single tiny in-process ops
+(FFI overhead) — that is why batch APIs exist and core paths migrate
+only where measured:
+
+- Route match 20k (100 routes): 622ms → 371ms (1.7x)
+- Jobs pop-due 20k: 841ms → 277ms (3.0x)
+- JSON validate+count 2k×76KiB: 2000ms → 730ms (2.7x)
+- Vector scores 20×(100k×384): 1405ms → 435ms (3.2x)
+- Checksum 200×1MiB: 24464ms → 339ms (72x)
+- Parallel workers (vectors+checksum): 1 worker 5358ms → 561ms (9.5x);
+  4 workers 4853ms → 835ms (5.8x; VM CPU caps scaling)
+- Memory RSS after suite: 423MB → 243MB. CPU total: 32.0s → 5.3s.
+- BEAT pipeline: 1000 SETs in 11.5ms via native client (BEAT-shaped
+  server; real beat-zig binary SIGILLs on this VM's current CPU).
+- Loses honestly: single cache/metric/event/rate ops (JS Map ~2-5x
+  faster than one FFI call), SHA-256 (node:crypto hardware path),
+  batch string-join overhead eats batch wins for tiny values.
+
+## Roadmap
+
+Phase 1 native core pack (crypto/compression/JSON in core paths) →
+Phase 2 native HTTP/WebSocket fan-out → Phase 3 vectors/uploads →
+Phase 4 Drak graphics pack → Phase 5 Drak AI/world. Each phase ships
+alone, fallback always works, claims only with measured numbers.

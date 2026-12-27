@@ -6,6 +6,17 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Added — native Zig + Drak + BEAT lane (`yatta.js/native`)
+- Prebuilt native binaries ship with Yatta — users install no Zig/Drak.
+  Zig shared library via Bun FFI (linux/mac/windows, x64+arm64) plus a
+  Drak native helper binary; JS fallback twins for every function.
+- Routing match, TTL cache, delay-queue jobs, event ring, token-bucket
+  rate limit, circuit breaker, backoff, counters/histograms, HTTP
+  request-head parse, SHA/HMAC, JSON validate+count, vector scores,
+  HTTPS GET (Zig TLS, CA verified), and a native BEAT client
+  (cache/metric/publish/job over the BEAT wire, no beat-js needed).
+- Docs: docs/native.md. Benchmarks: benchmarks/native-bench.ts.
+
 ### Fixed — fresh install / dev / publish
 - Scaffold (`yatta new`) now declares `yatta.js` as a dependency; before, a
   fresh app could not resolve the framework and `npm run dev` died.

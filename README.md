@@ -42,6 +42,7 @@ built in, no extra services to run.
 - [x] **Auth** — Argon2id, rotating JWTs, sessions, TOTP 2FA, WebAuthn passkeys, API keys, RBAC
 - [x] **Jobs** — queue, worker pools, cron, event bus, leases, DLQ, backoff
 - [x] **Cache** — L1 LRU + SQLite L2, singleflight, stale-while-revalidate, tag invalidation
+- [x] **Native Zig + Drak + BEAT** — prebuilt native binaries ship with Yatta (no Zig/Drak install): routing, cache, jobs, events, reliability, observability, HTTP parse, HTTPS client and a native BEAT client via Bun FFI, JS fallback always (`yatta.js/native`). [Docs](docs/native.md)
 - [x] **BEAT** — optional [BEAT](https://github.com/psrockstar098/BEAT) server as shared L2 cache, cluster event bus and rate limiter across instances (`yatta.js/beat`). [Docs](docs/beat.md)
 - [x] **Storage** — local + S3 drivers, range streaming, HMAC signed URLs
 - [x] **Mail** — SMTP / Resend / Postmark / SendGrid / SES / Gmail, templates, unsubscribe
