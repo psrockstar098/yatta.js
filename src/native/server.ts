@@ -103,6 +103,11 @@ function internMethod(a: Uint8Array): string {
   return decoder.decode(a);
 }
 const decoder = new TextDecoder();
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 interface PendingUpgrade {
@@ -138,7 +143,7 @@ class NativeServerImpl implements NativeServer {
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
-  private pollBuf = new Uint8Array(256 * 1024);
+  private pollBuf = new Uint8Array(512 * 1024);
   private peers = new WeakMap<Request, string>();
   private upgrades = new WeakMap<Request, PendingUpgrade>();
   private sockets = new Map<bigint, NativeWebSocketImpl>();
@@ -155,6 +160,15 @@ class NativeServerImpl implements NativeServer {
   // Repeated request heads (keep-alive clients) parse once. Key is the
   // raw head; credential-bearing heads are never cached.
   private headCache = new Map<string, { headers: Record<string, string>; host: string; wsKey: string }>();
+  // Last-seen raw bytes -> decoded/parsed: keep-alive clients repeat
+  // the identical head/target/peer every request; byte-compare is
+  // cheaper than three TextDecoder calls + a Map hash of the head.
+  private lastHeadBytes: Uint8Array | null = null;
+  private lastHeadParsed: { headers: Record<string, string>; host: string; wsKey: string } | null = null;
+  private lastTargetBytes: Uint8Array | null = null;
+  private lastTarget = "";
+  private lastPeerBytes: Uint8Array | null = null;
+  private lastPeer = "";
   private respHeadCache = new Map<string, Uint8Array>();
 
   constructor(
@@ -238,13 +252,19 @@ class NativeServerImpl implements NativeServer {
     return sent;
   }
 
+  private prof = process.env.YATTA_NATIVE_PROFILE
+    ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0 }
+    : null;
+
   private async loop(): Promise<void> {
     while (this.running) {
       // Futex wait in Zig (2ms cap so JS timers still run): no
       // spin-polling a core away under load.
+      const pt0 = this.prof ? performance.now() : 0;
       let n = Number(
         this.lib.yatta_server_poll_wait(this.handle, this.pollBuf, BigInt(this.pollBuf.length), 2),
       );
+      if (this.prof) this.prof.pollMs += performance.now() - pt0;
       if (n < 0) {
         this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024));
         continue;
@@ -253,7 +273,13 @@ class NativeServerImpl implements NativeServer {
         await new Promise((r) => setImmediate(r));
         continue;
       }
+      const dt0 = this.prof ? performance.now() : 0;
       this.dispatch(this.pollBuf.subarray(0, n));
+      if (this.prof) {
+        this.prof.dispatchMs += performance.now() - dt0;
+        this.prof.batches++;
+        if (this.prof.batches % 200 === 0) console.error("[native-prof]", JSON.stringify(this.prof));
+      }
       // Let sync handlers' body reads resolve, then flush responses
       // synchronously before polling again.
       await Promise.resolve();
@@ -285,11 +311,22 @@ class NativeServerImpl implements NativeServer {
       // synchronously by the event handler.
       const body = buf.subarray(off, off + bodyLen); off += bodyLen;
       if (kind === 1) {
-        void this.handleHttp(id, flags!, internMethod(a), decoder.decode(b), decoder.decode(c), decoder.decode(head), body);
+        void this.handleHttp(id, flags!, internMethod(a), this.decodeCached(b, "target"), this.decodeCached(c, "peer"), head, body);
       } else {
         this.handleWsEvent(kind!, flags!, id, body);
       }
     }
+  }
+
+  private decodeCached(bytes: Uint8Array, which: "target" | "peer"): string {
+    if (which === "target") {
+      if (this.lastTargetBytes !== null && bytesEqual(this.lastTargetBytes, bytes)) return this.lastTarget;
+      this.lastTargetBytes = bytes.slice();
+      return (this.lastTarget = decoder.decode(bytes));
+    }
+    if (this.lastPeerBytes !== null && bytesEqual(this.lastPeerBytes, bytes)) return this.lastPeer;
+    this.lastPeerBytes = bytes.slice();
+    return (this.lastPeer = decoder.decode(bytes));
   }
 
   private handleWsEvent(kind: number, flags: number, id: bigint, body: Uint8Array): void {
@@ -320,12 +357,17 @@ class NativeServerImpl implements NativeServer {
     method: string,
     target: string,
     peer: string,
-    rawHead: string,
+    headBytes: Uint8Array,
     body: Uint8Array,
   ): Promise<void> {
     const isTls = (flags & 1) !== 0;
     const isUpgrade = (flags & 2) !== 0;
-    let cached = this.headCache.get(rawHead);
+    let cached =
+      this.lastHeadBytes !== null && bytesEqual(this.lastHeadBytes, headBytes)
+        ? this.lastHeadParsed ?? undefined
+        : undefined;
+    const rawHead = cached ? "" : decoder.decode(headBytes);
+    if (!cached) cached = this.headCache.get(rawHead);
     if (!cached) {
       const headers: Record<string, string> = {};
       let host = `${this.hostname}:${this.port}`;
@@ -343,6 +385,10 @@ class NativeServerImpl implements NativeServer {
       }
       cached = { headers, host, wsKey };
       const sensitive = "authorization" in headers || "cookie" in headers;
+      if (!sensitive) {
+        this.lastHeadBytes = headBytes.slice();
+        this.lastHeadParsed = cached;
+      }
       if (!sensitive && rawHead.length < 4096) {
         if (this.headCache.size >= 512) {
           const oldest = this.headCache.keys().next().value;
@@ -521,7 +567,9 @@ class NativeServerImpl implements NativeServer {
     this.flushScheduled = false;
     if (this.respCount === 0) return;
     this.respView.setUint32(0, this.respCount, true);
+    const ft0 = this.prof ? performance.now() : 0;
     this.lib.yatta_server_respond(this.handle, this.respBuf.subarray(0, this.respLen), BigInt(this.respLen));
+    if (this.prof) this.prof.flushMs += performance.now() - ft0;
     this.respLen = 4;
     this.respCount = 0;
   }

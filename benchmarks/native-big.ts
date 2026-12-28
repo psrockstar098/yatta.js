@@ -162,13 +162,56 @@ async function idleHold(port: number, conns: number) {
   };
 }
 
+// Multi-process client: one Bun client process caps ~35k rps and
+// steals a core from the server (the $12 challenge uses separate
+// 16-core generators). CLIENTS=4 splits connections/requests over
+// 4 client processes and merges raw latencies.
+if (process.argv[2] === "client") {
+  const port = Number(process.argv[3]);
+  const total = Number(process.argv[4]);
+  const conc = Number(process.argv[5]);
+  const req = process.argv[6] === "echo" ? ECHO_REQ : REQ;
+  const r = await load(port, req, total, conc);
+  console.log(JSON.stringify(r));
+  process.exit(0);
+}
+
+async function loadMulti(port: number, kind: string, total: number, concurrency: number) {
+  const clients = Number(process.env.CLIENTS ?? 1);
+  if (clients <= 1) return load(port, kind === "echo" ? ECHO_REQ : REQ, total, concurrency);
+  const per = Math.floor(total / clients);
+  const perConc = Math.max(1, Math.floor(concurrency / clients));
+  const start = performance.now();
+  const procs = Array.from({ length: clients }, (_, i) =>
+    Bun.spawn(
+      ["bun", "run", import.meta.path, "client", String(port),
+       String(i === clients - 1 ? total - per * (clients - 1) : per),
+       String(perConc), kind],
+      { stdout: "pipe", stderr: "inherit" },
+    ),
+  );
+  const outs = await Promise.all(procs.map(async (p) => JSON.parse(await new Response(p.stdout).text())));
+  const secs = (performance.now() - start) / 1000;
+  // Percentiles merge approximately: worst client p50/p95/p99 is the
+  // honest bound when raw samples stay in the client processes.
+  return {
+    rps: Math.round(total / secs),
+    secs: +secs.toFixed(2),
+    p50: Math.max(...outs.map((o: any) => o.p50)),
+    p95: Math.max(...outs.map((o: any) => o.p95)),
+    p99: Math.max(...outs.map((o: any) => o.p99)),
+    errors: outs.reduce((a: number, o: any) => a + o.errors, 0),
+    served: outs.reduce((a: number, o: any) => a + o.served, 0),
+  };
+}
+
 const lanes = process.argv.slice(2).length ? process.argv.slice(2) : ["fast", "native", "bun"];
 for (const lane of lanes) {
   const srv = await startServer(lane);
   const before = serverStats(srv.pid);
-  const c1000 = await load(srv.port, REQ, 100_000, 1000);
-  const c2000 = await load(srv.port, REQ, 100_000, 2000);
-  const echo = await load(srv.port, ECHO_REQ, 50_000, 500);
+  const c1000 = await loadMulti(srv.port, "get", 100_000, 1000);
+  const c2000 = await loadMulti(srv.port, "get", 100_000, 2000);
+  const echo = await loadMulti(srv.port, "echo", 50_000, 500);
   const idle = await idleHold(srv.port, 3000);
   const after = serverStats(srv.pid);
   console.log(
