@@ -314,7 +314,7 @@ export class NativeServerImpl implements NativeServer {
   // every N sync responses bounds that tail (queueResponse already
   // flushes mid-dispatch when the buffer fills, so this is the
   // same safe path). 0 = flush only at batch end.
-  private flushEvery = Number(process.env.YATTA_NATIVE_FLUSH_EVERY ?? 16) || 0;
+  private flushEvery = Number(process.env.YATTA_NATIVE_FLUSH_EVERY ?? 32) || 0;
   // Minor-GC cadence in dispatch batches (0 = never): request
   // churn grows the JSC heap to a high-water mark; periodic minor
   // GC keeps RSS nearer live work at a small pause cost.

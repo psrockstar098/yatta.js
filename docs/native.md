@@ -563,6 +563,19 @@ throughput on the big bench, still losing CPU and RSS; the
   (template/cache lanes, already winning) remain the paths
   past parity.
 
+- **Mid-batch flush loop wave (2026-12-28).** Flush-every
+  swept 8/16/24/32/64 alternating; default 16→32 (best
+  c=1000/CPU balance, 64 hurt c=2000). Batch 128/512,
+  window 50/400µs and a lower idle-GC threshold measured
+  noise/no RSS gain, not kept. Big bench median of 3
+  alternating, 0 errors: dynamic 37.4k/35.5k rps
+  c=1000/2000, echo 32.3k, p99 65.3/87.1/54.4ms, idle
+  3,000 served 0.12s, CPU 4.92s, RSS 50.1MB; Bun.serve
+  37.1k/35.7k/36.8k, p99 61.3/87.7/47.2ms, idle 0.17s,
+  CPU 5.02s, RSS 41.5MB. Native wins c=1000/CPU/idle,
+  loses echo/RSS/p99. 1-2x in all is NOT claimed; loop
+  continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
