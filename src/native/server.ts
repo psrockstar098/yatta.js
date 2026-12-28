@@ -208,13 +208,13 @@ Object.defineProperties(LightRequest.prototype, {
   text: {
     value(this: any): Promise<string> {
       this.bodyUsed = true;
-      return Promise.resolve(decoder.decode(this._body));
+      return Promise.resolve(Buffer.from(this._body.buffer, this._body.byteOffset, this._body.byteLength).toString());
     },
   },
   json: {
     value(this: any): Promise<any> {
       this.bodyUsed = true;
-      return Promise.resolve(JSON.parse(decoder.decode(this._body)));
+      return Promise.resolve(JSON.parse(Buffer.from(this._body.buffer, this._body.byteOffset, this._body.byteLength).toString()));
     },
   },
   arrayBuffer: {
@@ -460,8 +460,15 @@ export class NativeServerImpl implements NativeServer {
         const nowMs = Date.now();
         if (nowMs - this.lastGcMs > 2000) {
           this.lastGcMs = nowMs;
-          if (process.memoryUsage().heapUsed > 16 * 1024 * 1024) {
+          const mem = process.memoryUsage();
+          if (mem.heapUsed > 4 * 1024 * 1024 || mem.heapTotal > 8 * 1024 * 1024) {
             (globalThis as any).Bun?.gc?.(true);
+          }
+          if (this.pollBuf.length > 65536) this.pollBuf = new Uint8Array(65536);
+          if (this.respBuf.length > 65536 && this.respCount === 0) {
+            this.respBuf = new Uint8Array(65536);
+            this.respView = new DataView(this.respBuf.buffer);
+            this.respLen = 4;
           }
         }
         await new Promise((r) => setImmediate(r));
@@ -497,6 +504,7 @@ export class NativeServerImpl implements NativeServer {
     let prevParsed: { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } | null = null;
     let prevTarget = "";
     let prevPeer = "";
+    let prevMethod = "";
     for (let i = 0; i < count; i++) {
       const kind = buf[off]!;
       const flags = buf[off + 1]!;
@@ -513,6 +521,8 @@ export class NativeServerImpl implements NativeServer {
       off = bodyOff + bodyLen;
       if (kind === 1) {
         const id = view.getUint32(aOff - 28, true) + view.getUint32(aOff - 24, true) * 4294967296;
+        const method = flags & 64 ? prevMethod : internMethod(buf, aOff, aLen);
+        prevMethod = method;
         const target = flags & 8 ? prevTarget : this.decodeCached(buf.subarray(bOff, bOff + bLen), "target");
         const peer = flags & 16 ? prevPeer : this.decodeCached(buf.subarray(cOff, cOff + cLen), "peer");
         prevTarget = target;
@@ -520,7 +530,7 @@ export class NativeServerImpl implements NativeServer {
         prevParsed = this.handleHttp(
           id,
           flags,
-          internMethod(buf, aOff, aLen),
+          method,
           target,
           peer,
           flags & 4 ? null : buf.subarray(headOff, headOff + headLen),

@@ -3310,7 +3310,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
     } else if (item.resp_flags & 24 != 0) {
         // Raw full response prebuilt by JS (bit4) or raw remainder
         // of a partial direct write (bit3): one write, no head build.
-        ok = loopWrite(loop, conn, item.resp_body, &.{});
+        ok = loopWrite(loop, conn, &.{}, item.resp_body);
     } else {
         const no_body = item.resp_status == 204 or item.resp_status == 304 or
             (item.resp_status >= 100 and item.resp_status < 200);
@@ -4372,7 +4372,7 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
     // newest requests go first — they are the ones still inside
     // their latency budget — except anything waiting over 8s,
     // which is promoted to the front so nothing starves.
-    if (items.items.len > 256) {
+    if (items.items.len > 512) {
         const now_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
         var aged: usize = 0;
         for (items.items) |it| {
@@ -4411,33 +4411,38 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
     // this poll batch (flags bit2/3/4, length 0); JS reuses the
     // previous item's parsed values. Self-contained per batch, so
     // handler workers each see a complete first item.
+    var prev_a: []u8 = &.{};
     var prev_b: []u8 = &.{};
     var prev_c: []u8 = &.{};
     var prev_head: []u8 = &.{};
     var have_prev = false;
     while (consumed < items.items.len) {
         const item = items.items[consumed];
+        const omit_a = have_prev and item.kind == .http and std.mem.eql(u8, item.a, prev_a);
         const omit_b = have_prev and item.kind == .http and std.mem.eql(u8, item.b, prev_b);
         const omit_c = have_prev and item.kind == .http and std.mem.eql(u8, item.c, prev_c);
         const omit_head = have_prev and item.kind == .http and std.mem.eql(u8, item.head, prev_head);
-        const need = 30 + item.a.len + (if (omit_b) 0 else item.b.len) +
+        const need = 30 + (if (omit_a) 0 else item.a.len) + (if (omit_b) 0 else item.b.len) +
             (if (omit_c) 0 else item.c.len) + (if (omit_head) 0 else item.head.len) + item.body.len;
-        if (written + need > cap or count >= 256) break;
+        if (written + need > cap or count >= 512) break;
         consumed += 1;
         var p = o[written..];
         p[0] = @intFromEnum(item.kind);
         p[1] = item.flags | (if (omit_head) @as(u8, 4) else 0) |
             (if (omit_b) @as(u8, 8) else 0) | (if (omit_c) @as(u8, 16) else 0) |
-            (if (item.kind == .http and item.keep_alive) @as(u8, 32) else 0);
+            (if (item.kind == .http and item.keep_alive) @as(u8, 32) else 0) |
+            (if (omit_a) @as(u8, 64) else 0);
         std.mem.writeInt(u64, p[2..10], item.id, .little);
-        std.mem.writeInt(u32, p[10..14], @intCast(item.a.len), .little);
+        std.mem.writeInt(u32, p[10..14], @intCast(if (omit_a) 0 else item.a.len), .little);
         std.mem.writeInt(u32, p[14..18], @intCast(if (omit_b) 0 else item.b.len), .little);
         std.mem.writeInt(u32, p[18..22], @intCast(if (omit_c) 0 else item.c.len), .little);
         std.mem.writeInt(u32, p[22..26], @intCast(if (omit_head) 0 else item.head.len), .little);
         std.mem.writeInt(u32, p[26..30], @intCast(item.body.len), .little);
         var off: usize = 30;
-        @memcpy(p[off .. off + item.a.len], item.a);
-        off += item.a.len;
+        if (!omit_a) {
+            @memcpy(p[off .. off + item.a.len], item.a);
+            off += item.a.len;
+        }
         if (!omit_b) {
             @memcpy(p[off .. off + item.b.len], item.b);
             off += item.b.len;
@@ -4453,6 +4458,7 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
         @memcpy(p[off .. off + item.body.len], item.body);
         off += item.body.len;
         if (item.kind == .http) {
+            prev_a = item.a;
             prev_b = item.b;
             prev_c = item.c;
             prev_head = item.head;
@@ -4512,7 +4518,7 @@ fn batchTarget() usize {
     if (cached != 0) return cached;
     const v = std.c.getenv("YATTA_NATIVE_BATCH");
     const parsed: usize = if (v) |p| std.fmt.parseInt(usize, std.mem.span(p), 10) catch 256 else 256;
-    const clamped = std.math.clamp(parsed, 1, 256);
+    const clamped = std.math.clamp(parsed, 1, 512);
     batch_target_cached.store(clamped, .monotonic);
     return clamped;
 }
@@ -4549,7 +4555,7 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
             if (qlen0 >= batch_target) break;
             if (qlen0 > 0 and waited >= batch_us) break;
             if (qlen0 == 0 and waited >= timeout_ms * 1000) break;
-            if (qlen0 >= 8 and batch_us < 300) batch_us = 300;
+            if (qlen0 >= 8 and batch_us < 150) batch_us = 150;
             const slice_ms: c_int = if (qlen0 == 0)
                 @intCast(@min(timeout_ms, 2))
             else
@@ -4574,7 +4580,7 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
         // Adaptive window: under load a longer accumulation cuts
         // wake/flush cycles ~5x (measured big bench); light load
         // keeps the short window so latency stays low.
-        if (qlen >= 8 and batch_us < 300) batch_us = 300;
+        if (qlen >= 8 and batch_us < 150) batch_us = 150;
         if (qlen > 0 and waited_us >= batch_us) break;
         if (qlen == 0 and waited_us >= timeout_ms * 1000) break;
         const epoch = server.pending_epoch.load(.acquire);

@@ -28,9 +28,9 @@ All notable changes to Yatta JS are documented here. The format follows
   socket, kernel socket-buffer autotuning restored.
 - Big bench (100k c=1000, 100k c=2000, echo 50k c=500, 3,000
   idle; median of 3 alternating, 0 errors, noisy VM): dynamic
-  32.5k/30.5k/28.8k rps vs Bun.serve 35.2k/33.1k/30.1k
-  (~0.92-0.96x, up from ~0.84-0.91x), CPU 5.96s vs 5.32s,
-  RSS ~58MB vs ~42MB, p99 and idle-serve still lose. Dynamic
+  35.2k/31.3k/34.1k rps vs Bun.serve 38.0k/34.0k/34.1k
+  (~0.92-1.0x, up from ~0.84-0.91x), CPU 5.47s vs 5.01s,
+  RSS ~55MB vs ~42MB, p99 and idle-serve still lose. Dynamic
   lane improved, 1-2x in all is NOT reached and not claimed;
   iteration continues.
 

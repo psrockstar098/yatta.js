@@ -401,9 +401,9 @@ Yatta's generic shape:
   head+body responses (repeated identical responses copy cached
   bytes) and Zig does one `write()`; TLS/cache lanes keep the
   split path. Big bench median-of-3 alternating, 0 errors:
-  dynamic 32.5k/30.5k rps c=1000/2000, echo 28.8k, CPU 5.96s,
-  RSS ~58MB; Bun.serve 35.2k/33.1k/30.1k, CPU 5.32s, RSS
-  ~42MB. Honest score: ~0.92-0.96x throughput (up from
+  dynamic 35.2k/31.3k rps c=1000/2000, echo 34.1k, CPU 5.47s,
+  RSS ~55MB; Bun.serve 38.0k/34.0k/34.1k, CPU 5.01s, RSS
+  ~42MB. Honest score: ~0.92-1.0x throughput (up from
   ~0.84-0.91x), still losing CPU/RSS/p99/idle-serve. 1-2x in
   all on the arbitrary-JS dynamic lane is not claimed.
 
