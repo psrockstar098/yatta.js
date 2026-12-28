@@ -6,6 +6,24 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: RSS/p99 loop
+- FIFO pending order (newest-first reorder removed: with a
+  bounded poll it starved old items into p99), poll batch cap
+  = accumulation target (default 256→128), mid-batch response
+  flush every 16 sync responses on the serialized lane
+  (`YATTA_NATIVE_FLUSH_EVERY`), minor-GC cadence tunable
+  (`YATTA_NATIVE_GC_BATCHES`, default unchanged), idle GC gate
+  2s→1s, `malloc_trim` only on idle epoll iterations (mid-load
+  trim re-faults pages into p99), glibc arena cap 2→1, item
+  pool caps →128, per-conn fast-route key copy removed (exact
+  pattern is the key), smaller initial poll/response buffers.
+  Big bench median of 3 alternating, 0 errors: dynamic
+  35.8k/34.0k rps c=1000/2000, echo 35.5k, p99
+  74.4/93.3/51.2ms, CPU 5.28s, RSS 52.2MB; Bun.serve
+  37.8k/35.4k/36.0k, p99 63.7/88.0/46.1ms, CPU 4.90s,
+  RSS 41.9MB. RSS gap ~11MB→~10MB, p99 still loses.
+  1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: finish/flush/RSS
 - `mallopt` arena/trim tuning, unconditional periodic
   `malloc_trim`, smaller retained item pools and per-connection

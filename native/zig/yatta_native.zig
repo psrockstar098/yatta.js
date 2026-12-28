@@ -1702,7 +1702,7 @@ const Server = struct {
             }
             self.slot_free.append(galloc, item.slot) catch {};
         }
-        if (self.item_pool.items.len < 384) {
+        if (self.item_pool.items.len < 128) {
             self.item_pool.append(galloc, item) catch {};
             self.item_pool_mutex.unlock();
             return;
@@ -1881,14 +1881,12 @@ const Conn = struct {
     dead: bool = false, // peer gone / closing; loop destroys
     done_queued: std.atomic.Value(bool) = .init(false),
     loop_index: i64 = -1,
-    fast_route: ?*FastRoute = null,
-    fast_key_len: usize = 0,
+    fast_route: ?*FastRoute = null, // exact-route cache; pattern == key
     fast_table: usize = 0,
     render_buf: std.ArrayList(u8) = .empty, // template/cache response build
     key_buf: std.ArrayList(u8) = .empty, // cache key build
-    // Inline buffers last: untouched tail pages stay out of RSS
+    // Inline buffer last: untouched tail pages stay out of RSS
     // for idle connections (3000-conn bench).
-    fast_key_buf: [64]u8 = undefined,
     rbuf_storage: [512]u8 = undefined,
 
     fn retain(self: *Conn) void {
@@ -3026,7 +3024,7 @@ const Loop = struct {
                 }
                 server.slot_free.append(galloc, item.slot) catch {};
             }
-            if (server.item_pool.items.len < 192) {
+            if (server.item_pool.items.len < 128) {
                 server.item_pool.append(galloc, item) catch {};
             } else {
                 // Destroy overflow under the lock is safe here: the
@@ -3474,23 +3472,21 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                 const table_raw = server.fast_ptr.load(.acquire);
                 var fmatch: ?FastMatch = null;
                 if (conn.fast_route != null and conn.fast_table == table_raw and
-                    conn.fast_key_len == key.len and
-                    std.mem.eql(u8, conn.fast_key_buf[0..conn.fast_key_len], key))
+                    std.mem.eql(u8, conn.fast_route.?.pattern, key))
                 {
                     fmatch = .{ .route = conn.fast_route.? };
                 } else {
                     fmatch = server.fastMatch(key, hr.method, hr.target[0..q]);
                     // Only exact routes go in the per-conn cache:
-                    // pattern params differ per request.
+                    // pattern params differ per request. An exact
+                    // route's pattern is the key itself, so no
+                    // per-conn key copy is needed to validate.
                     const exact = if (fmatch) |fm| std.mem.eql(u8, fm.route.pattern, key) else false;
-                    if (exact and key.len <= conn.fast_key_buf.len) {
-                        @memcpy(conn.fast_key_buf[0..key.len], key);
-                        conn.fast_key_len = key.len;
+                    if (exact) {
                         conn.fast_route = fmatch.?.route;
                         conn.fast_table = table_raw;
                     } else {
                         conn.fast_route = null;
-                        conn.fast_key_len = 0;
                     }
                 }
                 if (fmatch) |fm| {
@@ -3708,8 +3704,10 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
     var events: [512]std.c.epoll_event = undefined;
     const fresh = &loop.fresh_local;
     const done = &loop.done_local;
+    var epoll_n: c_int = 0;
     {
         const n = std.c.epoll_wait(loop.epfd, &events, events.len, timeout_ms);
+        epoll_n = n;
         // Register accepted connections.
         loop.mutex.lock();
         std.mem.swap(std.ArrayList(*Conn), fresh, &loop.fresh);
@@ -3847,7 +3845,10 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
         flushServed();
         // Return freed heap pages to the OS after load bursts so
         // RSS tracks live connections, not the historical peak.
-        if (now - loop.last_trim_ms > 1000) {
+        // Idle iterations only: trimming mid-load walks the heap
+        // and munmaps pages the next burst re-faults, which lands
+        // directly in p99. Idle epoll timeouts still trim ~1/s.
+        if (epoll_n <= 0 and now - loop.last_trim_ms > 1000) {
             loop.last_trim_ms = now;
             _ = malloc_trim(0);
         }
@@ -4162,7 +4163,7 @@ pub export fn yatta_server_start(
         // so burst allocations return to the OS instead of sitting
         // in the heap high-water mark. M_ARENA_MAX=-8,
         // M_TRIM_THRESHOLD=-1, M_MMAP_THRESHOLD=-3.
-        _ = mallopt(-8, 2);
+        _ = mallopt(-8, 1);
         _ = mallopt(-1, 64 * 1024);
         _ = mallopt(-3, 64 * 1024);
     }
@@ -4374,48 +4375,16 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
 /// apply the bounded-pass ordering shared by both poll lanes.
 fn takePending(server: *Server) std.ArrayList(*Item) {
     server.pending_mutex.lock();
-    var items = server.pending;
+    const items = server.pending;
     server.pending = server.pending_spare;
     server.pending.clearRetainingCapacity();
     server.pending_spare = .empty;
     server.pending_mutex.unlock();
-    // Bounded pass (top-$12 idea, own implementation): answer at
-    // most 256 per poll so one pass cannot monopolize the JS thread
-    // while completions pile up. Under deep backlog (>256) the
-    // newest requests go first — they are the ones still inside
-    // their latency budget — except anything waiting over 8s,
-    // which is promoted to the front so nothing starves.
-    if (items.items.len > 512) {
-        const now_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
-        var aged: usize = 0;
-        for (items.items) |it| {
-            if (now_ms - it.enqueued_ms > 8000) aged += 1;
-        }
-        if (aged == 0) {
-            std.mem.reverse(*Item, items.items);
-        } else if (aged < items.items.len) {
-            var reordered: std.ArrayList(*Item) = .empty;
-            reordered.ensureTotalCapacity(galloc, items.items.len) catch {};
-            for (items.items) |it| {
-                if (now_ms - it.enqueued_ms > 8000) reordered.appendAssumeCapacity(it);
-            }
-            var i = items.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (now_ms - items.items[i].enqueued_ms <= 8000)
-                    reordered.appendAssumeCapacity(items.items[i]);
-            }
-            // Keep the old list as the spare (capacity retained).
-            server.pending_mutex.lock();
-            if (server.pending_spare.capacity == 0) {
-                server.pending_spare = items;
-            } else {
-                items.deinit(galloc);
-            }
-            server.pending_mutex.unlock();
-            items = reordered;
-        }
-    }
+    // FIFO order, bounded by the poll cap (batchTarget). A
+    // newest-first reorder under deep backlog was measured and
+    // removed: with a bounded poll it starves the oldest items
+    // across successive polls and lands directly in p99, while
+    // FIFO bounds every wait by queue length / service rate.
     return items;
 }
 
@@ -4486,7 +4455,10 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
         const omit_head = have_prev and item.kind == .http and std.mem.eql(u8, item.head, prev_head);
         const need = (32 + (if (omit_a) 0 else item.a.len) + (if (omit_b) 0 else item.b.len) +
             (if (omit_c) 0 else item.c.len) + (if (omit_head) 0 else item.head.len) + item.body.len + 3) & ~@as(usize, 3);
-        if (written + need > cap or count >= 512) break;
+        // Cap the batch at the accumulation target: one epoll
+        // iteration can queue 512, and dispatching all of them
+        // serializes the tail behind the whole batch in JS.
+        if (written + need > cap or count >= batchTarget()) break;
         consumed += 1;
         var p = o[written..];
         p[0] = @intFromEnum(item.kind);
@@ -4560,7 +4532,7 @@ pub export fn yatta_server_poll_ptrs(handle: i64, out: ?[*]u8, cap_desc: usize) 
     for (server.ptr_ws.items) |item| server.releaseItem(item);
     server.ptr_ws.clearRetainingCapacity();
     const items = takePending(server);
-    const take = @min(@min(items.items.len, cap_desc), 512);
+    const take = @min(@min(items.items.len, cap_desc), batchTarget());
     // Reserve WS hold space up front: if this fails, nothing was
     // dispatched and every item goes back untouched.
     server.ptr_ws.ensureTotalCapacity(galloc, take) catch {
@@ -4617,7 +4589,7 @@ fn batchTarget() usize {
     const cached = batch_target_cached.load(.monotonic);
     if (cached != 0) return cached;
     const v = std.c.getenv("YATTA_NATIVE_BATCH");
-    const parsed: usize = if (v) |p| std.fmt.parseInt(usize, std.mem.span(p), 10) catch 256 else 256;
+    const parsed: usize = if (v) |p| std.fmt.parseInt(usize, std.mem.span(p), 10) catch 128 else 128;
     const clamped = std.math.clamp(parsed, 1, 512);
     batch_target_cached.store(clamped, .monotonic);
     return clamped;

@@ -300,8 +300,18 @@ export class NativeServerImpl implements NativeServer {
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
-  private pollBuf = new Uint8Array(128 * 1024);
-  private pollCap = 131072n;
+  private pollBuf = new Uint8Array(64 * 1024);
+  private pollCap = 65536n;
+  // Mid-batch flush: responses queued early in a dispatch batch
+  // otherwise wait for every later handler in the batch. Flushing
+  // every N sync responses bounds that tail (queueResponse already
+  // flushes mid-dispatch when the buffer fills, so this is the
+  // same safe path). 0 = flush only at batch end.
+  private flushEvery = Number(process.env.YATTA_NATIVE_FLUSH_EVERY ?? 16) || 0;
+  // Minor-GC cadence in dispatch batches (0 = never): request
+  // churn grows the JSC heap to a high-water mark; periodic minor
+  // GC keeps RSS nearer live work at a small pause cost.
+  private gcBatches = Number(process.env.YATTA_NATIVE_GC_BATCHES ?? 4000) || 0;
   // Pointer-dispatch descriptors: 512 x 96 bytes, reused per batch.
   private descBuf = new Uint8Array(0);
   private desc32 = new Uint32Array(0);
@@ -315,7 +325,7 @@ export class NativeServerImpl implements NativeServer {
   // count at [0..4], records after): no per-response allocation
   // and no copy on flush. Flushed synchronously over FFI, then
   // reset; async completions append between flushes.
-  private respBuf = new Uint8Array(64 * 1024);
+  private respBuf = new Uint8Array(32 * 1024);
   private respView = new DataView(this.respBuf.buffer);
   private resp32 = new Uint32Array(this.respBuf.buffer);
   private respLen = 4;
@@ -491,11 +501,13 @@ export class NativeServerImpl implements NativeServer {
         // tracks live work, not the historical peak. At most
         // once per 5s and only when the heap actually grew.
         const nowMs = Date.now();
-        if (nowMs - this.lastGcMs > 2000) {
+        if (nowMs - this.lastGcMs > 1000) {
           this.lastGcMs = nowMs;
           const mem = process.memoryUsage();
-          if (mem.heapUsed > 2 * 1024 * 1024 || mem.heapTotal > 4 * 1024 * 1024) {
+          if (mem.heapUsed > 2 * 1024 * 1024 || mem.heapTotal > 3 * 1024 * 1024) {
+            if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(mem));
             (globalThis as any).Bun?.gc?.(true);
+            if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc-after]", JSON.stringify(process.memoryUsage()));
           }
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respBuf.length > 32768 && this.respCount === 0) {
@@ -512,7 +524,8 @@ export class NativeServerImpl implements NativeServer {
       else this.dispatch(this.pollBuf, n);
       // Periodic minor GC: request/response churn otherwise grows
       // the JSC heap to a high-water mark RSS never returns from.
-      if (++this.dispatchBatches % 4000 === 0) (globalThis as any).Bun?.gc?.(false);
+      if (this.gcBatches > 0 && ++this.dispatchBatches % this.gcBatches === 0)
+        (globalThis as any).Bun?.gc?.(false);
       if (this.prof) {
         this.prof.dispatchMs += performance.now() - dt0;
         this.prof.batches++;
@@ -581,6 +594,11 @@ export class NativeServerImpl implements NativeServer {
         const id = BigInt(u32[w + 1]!) + (BigInt(u32[w + 2]!) << 32n);
         this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
       }
+      // Serialized lane only: poll bytes are copies, so flushing
+      // (which resumes connections in Zig) cannot invalidate the
+      // rest of this batch. Pointer descriptors view conn buffers
+      // directly, so that lane keeps batch-end flush.
+      if (this.flushEvery > 0 && this.respCount >= this.flushEvery) this.flushResponses();
     }
     for (const r of this.dispatchBodies) {
       if (!r.bodyUsed) r._body = r._body.slice();

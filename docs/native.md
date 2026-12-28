@@ -468,6 +468,31 @@ throughput on the big bench, still losing CPU and RSS; the
   1-2x in all on the arbitrary-JS dynamic lane is NOT
   claimed; template/cache/fast lanes remain the winners.
 
+- **RSS/p99 loop wave (2026-12-28).** Smaps breakdown first:
+  native idle RSS already +6MB vs Bun (more Bun binary pages
+  touched, JSC heap arena, extra JIT/GC helper threads), after
+  load anon 23.6MB vs 16.4MB, idle GC returns it to ~16MB vs
+  7.5MB (live JS heap only ~1.9MB; the rest is JSC arena/code
+  cache, glibc conn/item heap, file pages). Changes: FIFO
+  pending order — the newest-first reorder under deep backlog
+  starved old items across bounded polls and landed in p99;
+  poll batch cap = accumulation target, default 256→128;
+  mid-batch flush every 16 sync responses (serialized lane;
+  `YATTA_NATIVE_FLUSH_EVERY`, pointer lane keeps batch-end);
+  minor-GC cadence tunable (`YATTA_NATIVE_GC_BATCHES`, sweep
+  showed no clear RSS/p99 effect, default kept); idle GC gate
+  2s→1s so a 2s idle hold cannot miss the GC window;
+  `malloc_trim` only on idle epoll iterations; glibc arena
+  cap 2→1; item pool caps →128; per-conn fast-route key copy
+  removed (exact pattern is the key); smaller initial
+  poll/response buffers. Big bench median of 3 alternating,
+  0 errors: dynamic 35.8k/34.0k rps c=1000/2000, echo 35.5k,
+  p99 74.4/93.3/51.2ms, idle 3,000 served 0.12-0.15s, CPU
+  5.28s, RSS 52.2MB; Bun.serve 37.8k/35.4k/36.0k, p99
+  63.7/88.0/46.1ms, CPU 4.90s, RSS 41.9MB. Honest score:
+  RSS gap narrowed ~11MB→~10MB, throughput ~0.95x, p99/CPU
+  still lose. 1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
