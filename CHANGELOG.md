@@ -6,6 +6,19 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native server optimize wave
+- Accept queue (one acceptor, no thundering herd), epoll idle
+  keep-alive lane on Linux (2,000 idle connections verified, all
+  served; workers default 128 → 32), futex poll-wait instead of JS
+  spin-polling, direct nonblocking response write from the FFI
+  respond call, poll swap-out (was O(n^2) under the spinlock),
+  single-pass header parse, reusable buffers, writev head+body,
+  JS request-head/response-head caches.
+- Measured (VM, external client): JSON c=10 ~11.5k → ~14-16k rps,
+  echo 1KB c=100 ~9.8k → ~14k rps, server CPU 72k requests
+  ~9.9s → ~4-5.2s. Bun.serve still wins raw small-JSON throughput
+  (~21-25k rps c=10) and RSS — honest numbers in docs/native.md.
+
 ### Added — native Zig HTTP/HTTPS server
 - The app server is Zig by default: worker threads accept, parse
   HTTP/1.1 (keep-alive, pipelining, chunked), terminate TLS 1.3

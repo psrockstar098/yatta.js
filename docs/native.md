@@ -176,19 +176,28 @@ server.native; // true = Zig server, false = Bun.serve fallback
 - The app server uses it by default. `YATTA_SERVER=bun` forces
   Bun.serve, `YATTA_SERVER=native-required` refuses the fallback,
   `YATTA_TLS_CERT_FILE` + `YATTA_TLS_KEY_FILE` enable HTTPS,
-  `YATTA_NATIVE_WORKERS` sizes the Zig worker pool (default 128).
+  `YATTA_NATIVE_WORKERS` sizes the Zig worker pool (default 32).
+  On Linux, idle keep-alive connections are held by an epoll IO
+  thread, not workers — thousands of idle sockets cost no threads
+  (verified 2,000 idle connections, all served). TLS and WebSocket
+  connections stay worker-bound; macOS/Windows keep the
+  thread-per-connection lane for now.
 - TLS 1.3 in Zig: X25519, AES-128-GCM and ChaCha20-Poly1305,
   Ed25519 or ECDSA-P256 certificates, ALPN http/1.1. No 0-RTT, no
   client certs, no session resumption. RSA keys fall back to
   Bun.serve TLS with the reason logged — same handler either way.
-- Honest speed (this VM, external client, JSON handler): native
-  ~4.5-5.3k rps at c=1, ~10-12k at c=10-100, ~9-10k at c=500;
-  Bun.serve ~4.2-9.2k / ~17-26k / ~12k on the same runs (VM is
-  noisy; ranges across repeated runs). Bun.serve is still faster
-  for raw small-JSON throughput today — its Request/Response work
-  happens in C++, ours crosses FFI into JS. The native lane wins
-  control: our TLS, our parser limits, BEAT beside it, and the
-  same fallback switch if you want Bun's speed. Benchmark:
+- Honest speed (this VM, external client process, JSON handler,
+  after the optimize wave): native ~6.5k rps at c=1, ~14-16k at
+  c=10, ~12-15k at c=100, ~8-15k at c=500, echo 1KB ~14k at
+  c=100; Bun.serve ~7.8-10k / ~21-25k / ~20-25k / ~12-14k /
+  ~18-26k on the same runs (VM is noisy; ranges across repeated
+  runs). Server CPU for the 72k-request suite: native ~4-5.2s vs
+  Bun ~2.1s; RSS native ~64-80MB vs Bun ~39MB. Bun.serve is still
+  faster and lighter for raw small-JSON throughput today — its
+  Request/Response work happens in C++, ours crosses FFI into JS
+  with worker-thread hops. The native lane wins control: our TLS,
+  our parser limits, BEAT beside it, idle-connection scale, and
+  the same fallback switch if you want Bun's speed. Benchmark:
   `benchmarks/native-server-bench.ts`.
 
 ## Roadmap

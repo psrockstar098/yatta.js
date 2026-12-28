@@ -204,4 +204,46 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("idle keep-alive connections beyond worker count are served", async () => {
+    const server = makeServer({ workers: 4 });
+    const sockets: any[] = [];
+    try {
+      const { connect } = await import("node:net");
+      // Open far more connections than workers and hold them idle;
+      // the epoll lane must not starve them.
+      for (let i = 0; i < 64; i++) {
+        const sock = connect(server.port, "127.0.0.1");
+        await new Promise<void>((resolve, reject) => {
+          sock.once("connect", resolve);
+          sock.once("error", reject);
+        });
+        sockets.push(sock);
+      }
+      let ok = 0;
+      await Promise.all(
+        sockets.map(
+          (sock) =>
+            new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error("idle conn timeout")), 10000);
+              let data = "";
+              sock.on("data", (chunk: Buffer) => {
+                data += chunk.toString();
+                if (data.includes('"ok":true')) {
+                  clearTimeout(timer);
+                  ok++;
+                  resolve();
+                }
+              });
+              sock.once("error", reject);
+              sock.write("GET /hello HTTP/1.1\r\nhost: x\r\n\r\n");
+            }),
+        ),
+      );
+      expect(ok).toBe(64);
+    } finally {
+      for (const sock of sockets) sock.destroy();
+      await server.stop(true);
+    }
+  });
 });
