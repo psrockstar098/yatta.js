@@ -6,6 +6,26 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: syscall-trim loop
+- `accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)` on Linux (accepted
+  sockets born nonblocking; fcntl GETFL+SETFL pair per
+  connection gone), TCP_QUICKACK setsockopt dropped (the
+  response packet ACKs request data; TCP_NODELAY kept),
+  epoll DEL skipped when the closing fd auto-removes itself
+  (sole-ref destroy), read buffer grows once to the full
+  request size instead of doubling from 512B (1KB echo body
+  was 3 reads + 2 allocs, now 2 reads + 1 alloc, retained),
+  JS last-content-type head shortcut skips the Map hash.
+  Strace before: already 1 read + 1 send per request,
+  epoll_wait batched ~220 events/call. Big bench median of
+  3 alternating, 0 errors: dynamic 34.8k/36.0k rps
+  c=1000/2000, echo 34.2k, p99 69.4/86.7/51.3ms, idle 3,000
+  served 0.14s, CPU 5.17s, RSS 52.3MB; Bun.serve
+  38.9k/34.9k/35.1k, p99 57.3/86.4/45.2ms, idle 0.11s,
+  CPU 4.90s, RSS 42.1MB. Honest score ~0.89-1.03x
+  throughput (VM-noisy), CPU/RSS/p99 still lose.
+  1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: RSS/p99 loop
 - FIFO pending order (newest-first reorder removed: with a
   bounded poll it starved old items into p99), poll batch cap

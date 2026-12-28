@@ -2000,6 +2000,30 @@ fn setSockOpts(server: *Server, stream: std.Io.net.Stream) void {
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv2)) catch {};
 }
 
+/// accept4(SOCK_NONBLOCK|SOCK_CLOEXEC) on Linux: the accepted
+/// socket is born nonblocking, saving the fcntl GETFL+SETFL pair
+/// per connection. Peer address parsed from sockaddr_storage into
+/// the std Stream shape peerString/close already consume.
+/// Returns null on EAGAIN/error (caller breaks the drain).
+fn acceptStream(server: *Server, nonblock: bool) ?std.Io.net.Stream {
+    if (builtin.os.tag != .linux) {
+        return server.listen.accept(server.io) catch null;
+    }
+    var storage: [128]u8 align(8) = undefined;
+    var addrlen: std.c.socklen_t = storage.len;
+    const flags: c_uint = 0o2000000 | (if (nonblock) @as(c_uint, 0o4000) else 0); // CLOEXEC|NONBLOCK
+    const fd = std.c.accept4(server.listen.socket.handle, @ptrCast(&storage), &addrlen, flags);
+    if (fd < 0) return null;
+    const family = std.mem.readInt(u16, storage[0..2], .little);
+    const port = std.mem.readInt(u16, storage[2..4], .big);
+    const address: std.Io.net.IpAddress = if (family == 10) .{ .ip6 = .{
+        .port = port,
+        .bytes = storage[8..24].*,
+        .flow = std.mem.readInt(u32, storage[4..8], .little),
+    } } else .{ .ip4 = .{ .bytes = storage[4..8].*, .port = port } };
+    return .{ .socket = .{ .handle = fd, .address = address } };
+}
+
 fn peerString(stream: std.Io.net.Stream, buf: []u8) []u8 {
     const addr = stream.socket.address;
     switch (addr) {
@@ -3066,7 +3090,11 @@ fn loopEpollMod(loop: *Loop, conn: *Conn) void {
 
 /// Remove from loop ownership and destroy (owner ref released).
 fn loopDestroy(loop: *Loop, conn: *Conn) void {
-    if (builtin.os.tag == .linux)
+    // Sole ref: destroyConn closes the fd, which removes it from
+    // epoll automatically — skip the DEL syscall. With refs held
+    // (in-flight item) the fd stays open, so DEL explicitly or a
+    // readable dead conn would spin level-triggered epoll.
+    if (builtin.os.tag == .linux and conn.refs.load(.acquire) > 1)
         _ = std.c.epoll_ctl(loop.epfd, 2, conn.stream.socket.handle, null); // DEL
     if (conn.loop_index >= 0) {
         const idx: usize = @intCast(conn.loop_index);
@@ -3450,7 +3478,18 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             return;
         }
         const total = head_end + 4 + body_len;
-        if (buf.len < total) return; // wait for the rest of the body
+        if (buf.len < total) {
+            // Grow once to the full request size: doubling from the
+            // 512B inline buffer took 3 reads + 2 allocs for a 1KB
+            // echo body. Retained after, so steady state is 1 read.
+            if (conn.rbuf.len < conn.rstart + total) {
+                const nb = galloc.alloc(u8, conn.rstart + total) catch return;
+                @memcpy(nb[0..conn.rend], conn.rbuf[0..conn.rend]);
+                if (conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
+                conn.rbuf = nb;
+            }
+            return; // wait for the rest of the body
+        }
         const head_slice = buf[0..head_end];
         const body_slice = buf[head_end + 4 .. total];
         var pending_cache_route: ?*FastRoute = null;
@@ -3757,7 +3796,7 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
                     // Accept drain: register + serve inline.
                     var accepted: u32 = 0;
                     while (accepted < 512) : (accepted += 1) {
-                        const stream = server.listen.accept(server.io) catch break;
+                        const stream = acceptStream(server, true) orelse break;
                         const conn = galloc.create(Conn) catch {
                             stream.close(server.io);
                             continue;
@@ -3772,11 +3811,8 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
                         conn.peer_len = peer.len;
                         conn.registered = true;
                         conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
-                        const flags = std.c.fcntl(conn.stream.socket.handle, 3, @as(c_int, 0));
-                        if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags | 0o4000);
                         const one_q: c_int = 1;
-                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int)); // TCP_QUICKACK
-                _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
+                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
                         conn.loop = loop;
                         var cev: std.c.epoll_event = .{ .events = EPOLLIN, .data = .{ .ptr = @intFromPtr(conn) } };
                         if (std.c.epoll_ctl(loop.epfd, 1, conn.stream.socket.handle, &cev) == 0) {
@@ -4042,7 +4078,7 @@ fn acceptorMain(server: *Server) void {
         while (n_batch < batch.len) {
             // Listen socket is nonblocking on Linux: accept until
             // EAGAIN instead of a poll(0) syscall per connection.
-            const stream = server.listen.accept(server.io) catch break;
+            const stream = acceptStream(server, server.loop_count > 0) orelse break;
             // TCP_NODELAY + clamped buffers are set once on the
             // listen socket and inherited by accepted sockets
             // (verified on Linux): 3 setsockopt syscalls per
@@ -4078,11 +4114,8 @@ fn acceptorMain(server: *Server) void {
                 conn.peer_len = peer.len;
                 conn.registered = true;
                 conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
-                const flags = std.c.fcntl(conn.stream.socket.handle, 3, @as(c_int, 0));
-                if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags | 0o4000);
                 const one_q: c_int = 1;
-                _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int)); // TCP_QUICKACK
-                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
+                _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
                 const li = server.loop_rr.fetchAdd(1, .monotonic) % server.loop_count;
                 const loop = server.loops[li].?;
                 conn.loop = loop;

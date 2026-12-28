@@ -856,6 +856,8 @@ export class NativeServerImpl implements NativeServer {
   }
 
   private singleHeadCache = new Map<string, string>();
+  private lastSingleCt: string | null = null;
+  private lastSingleHead = "";
   private dispatchBodies: any[] = [];
   private lastCt: string | null = null;
   private lastCtText = false;
@@ -868,9 +870,20 @@ export class NativeServerImpl implements NativeServer {
     if (hcount === 1 || hcount === 0) {
       const ct = hcount === 1 ? res.headers.get("content-type") : null;
       if (hcount === 0 || ct) {
-        const head = ct ? (this.singleHeadCache.get(ct) ?? `content-type: ${ct}`) : "";
-        if (ct && !this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
-          this.singleHeadCache.set(ct, head);
+        // Last-content-type shortcut: fleets repeat one type, skip
+        // the Map hash on the hot path.
+        let head = "";
+        if (ct) {
+          if (ct === this.lastSingleCt) {
+            head = this.lastSingleHead;
+          } else {
+            head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
+            if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
+              this.singleHeadCache.set(ct, head);
+            this.lastSingleCt = ct;
+            this.lastSingleHead = head;
+          }
+        }
         this.sendResponseBody(id, res, head, ct ?? "", 0, false, keepAlive);
         return;
       }

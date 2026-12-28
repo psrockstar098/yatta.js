@@ -493,6 +493,22 @@ throughput on the big bench, still losing CPU and RSS; the
   RSS gap narrowed ~11MB→~10MB, throughput ~0.95x, p99/CPU
   still lose. 1-2x in all is NOT claimed; loop continues.
 
+- **Syscall-trim loop wave (2026-12-28).** Strace showed the
+  dynamic lane already at 1 read + 1 send per request with
+  epoll_wait batching ~220 events/call; remaining trims were
+  per-connection: `accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)` (no
+  fcntl pair), TCP_QUICKACK dropped (NODELAY kept), epoll DEL
+  skipped when close auto-removes (sole ref), read buffer
+  grows once to full request size (1KB echo: 3 reads + 2
+  allocs → 2 reads + 1 alloc, retained), JS
+  last-content-type head shortcut. Big bench median of 3
+  alternating, 0 errors: dynamic 34.8k/36.0k rps c=1000/2000,
+  echo 34.2k, p99 69.4/86.7/51.3ms, idle 3,000 served 0.14s,
+  CPU 5.17s, RSS 52.3MB; Bun.serve 38.9k/34.9k/35.1k, p99
+  57.3/86.4/45.2ms, idle 0.11s, CPU 4.90s, RSS 42.1MB.
+  Honest score ~0.89-1.03x throughput (VM-noisy), CPU/RSS/p99
+  still lose. 1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
