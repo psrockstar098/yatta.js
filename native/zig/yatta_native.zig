@@ -1698,7 +1698,7 @@ const Server = struct {
             }
             self.slot_free.append(galloc, item.slot) catch {};
         }
-        if (self.item_pool.items.len < 1024) {
+        if (self.item_pool.items.len < 384) {
             self.item_pool.append(galloc, item) catch {};
             self.item_pool_mutex.unlock();
             return;
@@ -3021,7 +3021,7 @@ const Loop = struct {
                 }
                 server.slot_free.append(galloc, item.slot) catch {};
             }
-            if (server.item_pool.items.len < 1024) {
+            if (server.item_pool.items.len < 384) {
                 server.item_pool.append(galloc, item) catch {};
             } else {
                 // Destroy overflow under the lock is safe here: the
@@ -4553,6 +4553,7 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
             const qlen0 = server.pending.items.len;
             server.pending_mutex.unlock();
             if (qlen0 >= batch_target) break;
+            if (qlen0 >= 32 and waited > 0) break;
             if (qlen0 > 0 and waited >= batch_us) break;
             if (qlen0 == 0 and waited >= timeout_ms * 1000) break;
             if (qlen0 >= 8 and batch_us < 150) batch_us = 150;
