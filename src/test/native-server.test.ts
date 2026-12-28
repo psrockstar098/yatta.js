@@ -246,4 +246,40 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("fast routes serve from Zig without touching the JS handler", async () => {
+    let handlerHits = 0;
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: {
+        "GET /fast": { json: { ok: true, lane: "zig" } },
+        "HEAD /fast": { json: { ok: true, lane: "zig" } },
+        "POST /fast-echo": { status: 201, body: "created" },
+      },
+      fetch(req: Request) {
+        handlerHits++;
+        return Response.json({ ok: true, path: new URL(req.url).pathname });
+      },
+    } as any);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/fast?x=1`);
+      expect(await res.json()).toEqual({ ok: true, lane: "zig" });
+      const head = await fetch(`http://127.0.0.1:${server.port}/fast`, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+      const post = await fetch(`http://127.0.0.1:${server.port}/fast-echo`, {
+        method: "POST",
+        body: "ignored",
+      });
+      expect(post.status).toBe(201);
+      expect(await post.text()).toBe("created");
+      expect(handlerHits).toBe(0);
+      const dyn = await fetch(`http://127.0.0.1:${server.port}/dynamic`);
+      expect(await dyn.json()).toEqual({ ok: true, path: "/dynamic" });
+      expect(handlerHits).toBe(1);
+    } finally {
+      await server.stop(true);
+    }
+  });
 });

@@ -1060,7 +1060,18 @@ const WsConn = struct {
     const PendingFrame = struct { opcode: u8, data: []u8 };
 };
 
+const FastRoute = struct {
+    head_keep: []u8,
+    head_close: []u8,
+    body: []u8,
+};
+
 const Server = struct {
+    // Prebuilt responses served entirely in Zig: no FFI crossing, no
+    // JS Request/Response per hit. Replaced tables are leaked (bounded
+    // by call count) so in-flight workers never race a free.
+    fast_mutex: SpinMutex = .{},
+    fast_routes: std.StringHashMapUnmanaged(*FastRoute) = .empty,
     threaded: std.Io.Threaded,
     io: std.Io,
     listen: std.Io.net.Server,
@@ -1566,6 +1577,54 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             galloc.free(hr.head);
             return .destroy;
         };
+        // Fast lane: registered route -> prebuilt bytes straight from
+        // Zig. This is the architecture fix: the JS-handler lane pays
+        // two FFI crossings + Request/Response construction per request,
+        // which is why Bun (native handler objects) beat it. Hot,
+        // cacheable routes never leave Zig.
+        if (!hr.upgrade_ws) {
+            const q = std.mem.indexOfScalar(u8, hr.target, '?') orelse hr.target.len;
+            var key_buf: [2048]u8 = undefined;
+            if (hr.method.len + 1 + q <= key_buf.len) {
+                @memcpy(key_buf[0..hr.method.len], hr.method);
+                key_buf[hr.method.len] = ' ';
+                @memcpy(key_buf[hr.method.len + 1 .. hr.method.len + 1 + q], hr.target[0..q]);
+                const key = key_buf[0 .. hr.method.len + 1 + q];
+                server.fast_mutex.lock();
+                const route = server.fast_routes.get(key);
+                server.fast_mutex.unlock();
+                if (route) |r| {
+                    const head_bytes = if (hr.keep_alive) r.head_keep else r.head_close;
+                    const is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                    const ok = blk: {
+                        if (is_head or r.body.len == 0) {
+                            conn.writeAll(head_bytes) catch break :blk false;
+                        } else {
+                            conn.writeHeadBody(head_bytes, r.body) catch break :blk false;
+                        }
+                        break :blk true;
+                    };
+                    _ = server.served.fetchAdd(1, .monotonic);
+                    galloc.free(hr.head);
+                    if (body.len > 0) galloc.free(body);
+                    if (!ok or !hr.keep_alive) return .destroy;
+                    if (comptime builtin.os.tag == .linux) {
+                        if (conn.tls == null and conn.rstart >= conn.rend and
+                            !server.stopping.load(.acquire))
+                        {
+                            var pfd = [1]std.posix.pollfd{.{
+                                .fd = conn.stream.socket.handle,
+                                .events = std.posix.POLL.IN,
+                                .revents = 0,
+                            }};
+                            const ready = std.posix.poll(&pfd, 1) catch 0;
+                            if (ready == 0) return .idle;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         const item = galloc.create(Item) catch break;
         const req_id = server.next_id.fetchAdd(1, .monotonic);
         // Register the socket before JS sees the upgrade, so a welcome
@@ -2434,6 +2493,61 @@ pub export fn yatta_server_ws_close(handle: i64, id: u64, code: u32, reason: ?[*
     w.closed.store(true, .release);
     w.stream.shutdown(server.io, .both) catch {};
     return 0;
+}
+
+/// Install/replace the fast-route table. Format: u32 count; per route
+/// key_len u32 ("GET /path"), status u16, head_len u32, body_len u32,
+/// key, head (header lines, no trailing CRLF needed), body.
+/// Responses are prebuilt here (keep-alive + close variants) so a hit
+/// is one hash lookup + one writev in Zig. Returns routes installed.
+pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    const d = (data orelse return -1)[0..len];
+    if (len < 4) return -1;
+    const count = std.mem.readInt(u32, d[0..4], .little);
+    var table: std.StringHashMapUnmanaged(*FastRoute) = .empty;
+    var off: usize = 4;
+    var installed: i64 = 0;
+    for (0..count) |_| {
+        if (off + 14 > len) break;
+        const key_len = std.mem.readInt(u32, d[off..][0..4], .little);
+        const status = std.mem.readInt(u16, d[off + 4 ..][0..2], .little);
+        const head_len = std.mem.readInt(u32, d[off + 6 ..][0..4], .little);
+        const body_len = std.mem.readInt(u32, d[off + 10 ..][0..4], .little);
+        off += 14;
+        if (off + key_len + head_len + body_len > len) break;
+        const key = d[off .. off + key_len];
+        const head = d[off + key_len .. off + key_len + head_len];
+        const body = d[off + key_len + head_len .. off + key_len + head_len + body_len];
+        off += key_len + head_len + body_len;
+        const route = galloc.create(FastRoute) catch break;
+        const build = struct {
+            fn headBytes(st: u16, hd: []const u8, blen: usize, close: bool) []u8 {
+                var buf: std.ArrayList(u8) = .empty;
+                buf.print(galloc, "HTTP/1.1 {d} {s}\r\n", .{ st, reasonPhrase(st) }) catch {};
+                if (hd.len > 0) {
+                    buf.appendSlice(galloc, hd) catch {};
+                    if (!std.mem.endsWith(u8, hd, "\r\n")) buf.appendSlice(galloc, "\r\n") catch {};
+                }
+                buf.print(galloc, "content-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                    blen, if (close) "close" else "keep-alive",
+                }) catch {};
+                return buf.toOwnedSlice(galloc) catch &.{};
+            }
+        };
+        route.* = .{
+            .head_keep = build.headBytes(status, head, body.len, false),
+            .head_close = build.headBytes(status, head, body.len, true),
+            .body = galloc.dupe(u8, body) catch &.{},
+        };
+        const key_copy = galloc.dupe(u8, key) catch break;
+        table.put(galloc, key_copy, route) catch break;
+        installed += 1;
+    }
+    server.fast_mutex.lock();
+    server.fast_routes = table; // old table leaked on purpose (see Server)
+    server.fast_mutex.unlock();
+    return installed;
 }
 
 pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {

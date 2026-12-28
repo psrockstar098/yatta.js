@@ -186,19 +186,43 @@ server.native; // true = Zig server, false = Bun.serve fallback
   Ed25519 or ECDSA-P256 certificates, ALPN http/1.1. No 0-RTT, no
   client certs, no session resumption. RSA keys fall back to
   Bun.serve TLS with the reason logged — same handler either way.
-- Honest speed (this VM, external client process, JSON handler,
-  after the optimize wave): native ~6.5k rps at c=1, ~14-16k at
-  c=10, ~12-15k at c=100, ~8-15k at c=500, echo 1KB ~14k at
-  c=100; Bun.serve ~7.8-10k / ~21-25k / ~20-25k / ~12-14k /
-  ~18-26k on the same runs (VM is noisy; ranges across repeated
-  runs). Server CPU for the 72k-request suite: native ~4-5.2s vs
-  Bun ~2.1s; RSS native ~64-80MB vs Bun ~39MB. Bun.serve is still
-  faster and lighter for raw small-JSON throughput today — its
-  Request/Response work happens in C++, ours crosses FFI into JS
-  with worker-thread hops. The native lane wins control: our TLS,
-  our parser limits, BEAT beside it, idle-connection scale, and
-  the same fallback switch if you want Bun's speed. Benchmark:
-  `benchmarks/native-server-bench.ts`.
+- **Fast routes — the hot path stays in Zig.** The JS-handler lane
+  pays two FFI crossings plus JS `Request`/`Response` construction
+  per request; Bun's handler objects are native C++, so Bun won that
+  lane. That was architecture, not Zig. Registered fast routes are
+  prebuilt response bytes served entirely in Zig (one hash lookup +
+  one writev, zero JS per hit):
+
+  ```ts
+  nativeServe({
+    port: 3000,
+    fastRoutes: {
+      "GET /health": { json: { ok: true } },
+      "GET /": { json: { name: "yatta", version: "1.1.0" } },
+    },
+    fetch(req) { /* dynamic work, unchanged */ },
+  });
+  ```
+
+  Exact `METHOD /path` match (query ignored). Use for health
+  checks, cached/static JSON, landing payloads — anything whose
+  response does not depend on the request. On the Bun.serve
+  fallback the same table is checked in JS first.
+- Honest speed (this VM, external client process,
+  `benchmarks/native-server-external.ts`, JSON response, 0 errors):
+  sequential keep-alive — Bun.serve 13.6k/28.4k/29.1k/28.0k rps at
+  c=1/10/100/500; native JS-handler lane 6.9k/19.7k/18.3k/17.0k;
+  native fast route 17.9k/30.3k/25.6k/23.1k. Pipelined (depth 20,
+  server-ceiling view) — Bun 40.6k/45.4k/51.8k/32.4k; fast route
+  45.3k/55.5k/50.0k/46.1k. So: fast route beats Bun at c=1 and
+  c=10 sequential, and c=1/10/500 pipelined, near parity c=100
+  pipelined; Bun still wins sequential c=100/500 (client-process
+  ceiling ~28k rps on this VM) and echo 1KB (dynamic JS lane).
+  Server CPU for the 72k suite: Bun 1.6s, fast 2.1s, JS lane 3.5s;
+  RSS Bun 43MB, fast 62MB. VM is noisy — treat ratios, not
+  absolutes, as the signal. Dynamic handlers still cross FFI;
+  moving more of Yatta's own routing/cache into the fast lane is
+  the next step, not a claim made today.
 
 ## Roadmap
 

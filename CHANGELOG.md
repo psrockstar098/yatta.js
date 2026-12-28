@@ -6,6 +6,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Added — native fast routes (hot path in Zig)
+- `nativeServe({ fastRoutes })`: exact `METHOD /path` routes served
+  from prebuilt response bytes entirely in Zig — no FFI crossing, no
+  JS Request/Response per hit. This fixes the architecture that let
+  Bun.serve beat the native server (two FFI crossings + JS objects
+  per request vs Bun's native handler objects).
+- Measured (VM, external client, 0 errors): sequential keep-alive
+  fast route 17.9k/30.3k rps at c=1/10 vs Bun 13.6k/28.4k;
+  pipelined depth-20 fast 45.3k/55.5k/50.0k/46.1k at c=1/10/100/500
+  vs Bun 40.6k/45.4k/51.8k/32.4k. Bun still wins sequential
+  c=100/500, echo, CPU and RSS — full numbers in docs/native.md.
+  New `benchmarks/native-server-external.ts` (separate client
+  process; the in-process bench understated the native lane).
+
 ### Improved — native server optimize wave
 - Accept queue (one acceptor, no thundering herd), epoll idle
   keep-alive lane on Linux (2,000 idle connections verified, all

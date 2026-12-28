@@ -42,12 +42,15 @@ async function load(port: number, path: string, total: number, concurrency: numb
   return { rps: Math.round(total / elapsed), p50: +p50.toFixed(2), p99: +p99.toFixed(2), errors };
 }
 
-async function benchLane(label: string, native: "auto" | "off") {
+async function benchLane(label: string, native: "auto" | "off", fast = false) {
   const server = nativeServe({
     port: 0,
     hostname: "127.0.0.1",
     native,
     fetch: handler,
+    ...(fast
+      ? { fastRoutes: { "GET /hello": { json: { ok: true, path: "/hello", n: 42 } } } }
+      : {}),
   } as any);
   console.log(`\n== ${label} (native=${server.native}) ==`);
   const cpu0 = process.cpuUsage();
@@ -68,5 +71,6 @@ async function benchLane(label: string, native: "auto" | "off") {
 }
 
 await benchLane("old Bun.serve", "off");
-await benchLane("native Zig server", "auto");
+await benchLane("native Zig server (JS handler lane)", "auto");
+await benchLane("native Zig fast route (no JS per request)", "auto", true);
 process.exit(0);

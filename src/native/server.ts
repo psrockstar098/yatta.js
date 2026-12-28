@@ -21,7 +21,23 @@
 import { createHash } from "node:crypto";
 import { zigSymbols } from "./index";
 
+export interface FastRouteResponse {
+  status?: number;
+  headers?: Record<string, string>;
+  body?: string | Uint8Array;
+  json?: unknown;
+}
+
 export interface NativeServeOptions {
+  /**
+   * Hot routes served entirely in Zig from prebuilt response bytes —
+   * no FFI crossing, no JS Request/Response per hit. Key is
+   * "GET /path" (exact path, query ignored). Use for health checks,
+   * cached/static JSON, landing payloads: anything whose response
+   * does not depend on the request. Everything else goes to `fetch`.
+   * On the Bun.serve fallback the same table is checked in JS first.
+   */
+  fastRoutes?: Record<string, FastRouteResponse>;
   port?: number;
   hostname?: string;
   fetch: (req: Request, server: NativeServer) => Response | Promise<Response> | undefined;
@@ -530,6 +546,50 @@ class NativeWebSocketImpl implements NativeWebSocket {
   }
 }
 
+function fastRouteParts(r: FastRouteResponse): { status: number; head: string; body: Uint8Array } {
+  const headers = { ...(r.headers ?? {}) };
+  let body: Uint8Array;
+  if (r.json !== undefined) {
+    body = encoder.encode(JSON.stringify(r.json));
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type"))
+      headers["content-type"] = "application/json";
+  } else if (typeof r.body === "string") body = encoder.encode(r.body);
+  else body = r.body ?? new Uint8Array(0);
+  const head = Object.entries(headers)
+    .filter(([k]) => !["content-length", "transfer-encoding", "connection"].includes(k.toLowerCase()))
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\r\n");
+  return { status: r.status ?? 200, head, body };
+}
+
+function installFastRoutes(
+  lib: NonNullable<ReturnType<typeof zigSymbols>>,
+  handle: bigint,
+  routes: Record<string, FastRouteResponse>,
+): void {
+  const entries = Object.entries(routes).map(([key, r]) => ({
+    key: encoder.encode(key),
+    ...fastRouteParts(r),
+  }));
+  const total = entries.reduce((n, e) => n + 14 + e.key.length + encoder.encode(e.head).length + e.body.length, 4);
+  const buf = new Uint8Array(total);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, entries.length, true);
+  let off = 4;
+  for (const e of entries) {
+    const head = encoder.encode(e.head);
+    view.setUint32(off, e.key.length, true);
+    view.setUint16(off + 4, e.status, true);
+    view.setUint32(off + 6, head.length, true);
+    view.setUint32(off + 10, e.body.length, true);
+    off += 14;
+    buf.set(e.key, off); off += e.key.length;
+    buf.set(head, off); off += head.length;
+    buf.set(e.body, off); off += e.body.length;
+  }
+  lib.yatta_server_set_fast_routes(handle, buf, BigInt(buf.length));
+}
+
 function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
   const server = Bun.serve({
     port: opts.port ?? 0,
@@ -539,7 +599,19 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
     reusePort: opts.reusePort,
     development: opts.development,
     tls: opts.tls,
-    fetch: (req: Request, srv: any) => opts.fetch(req, wrapBunServer(srv, reason)) as any,
+    fetch: (req: Request, srv: any) => {
+      const fast = opts.fastRoutes?.[`${req.method} ${new URL(req.url).pathname}`];
+      if (fast) {
+        const { status, head, body } = fastRouteParts(fast);
+        const headers: Record<string, string> = {};
+        for (const line of head.split("\r\n")) {
+          const i = line.indexOf(":");
+          if (i > 0) headers[line.slice(0, i)] = line.slice(i + 2);
+        }
+        return new Response(req.method === "HEAD" ? null : (body as BodyInit), { status, headers });
+      }
+      return opts.fetch(req, wrapBunServer(srv, reason)) as any;
+    },
     websocket: opts.websocket as any,
     error: opts.error,
   } as any);
@@ -610,6 +682,9 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     if (mode === "required") throw new Error(`yatta native server required: ${reason}`);
     console.warn(`[native-server] ${reason}; falling back to Bun.serve`);
     return bunFallback(opts, reason);
+  }
+  if (opts.fastRoutes && typeof lib.yatta_server_set_fast_routes === "function") {
+    installFastRoutes(lib, handle, opts.fastRoutes);
   }
   return new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts);
 }
