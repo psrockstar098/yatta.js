@@ -121,7 +121,7 @@ interface ZigLib {
     host: Uint8Array, hostLen: bigint, port: number, workers: number,
     maxBody: bigint, idleMs: number,
     cert: Uint8Array, certLen: bigint, key: Uint8Array, keyLen: bigint,
-    outPort: Uint16Array,
+    reusePort: number, outPort: Uint16Array,
   ): bigint;
   yatta_server_stop(handle: bigint, force: number): number;
   yatta_server_poll(handle: bigint, out: Uint8Array, cap: bigint): bigint;
@@ -212,7 +212,7 @@ function loadZig(): ZigLib | null {
       yatta_job_push_many: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_event_emit_many: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_server_start: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.u16, FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+        args: [FFIType.ptr, FFIType.u64, FFIType.u16, FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
         returns: FFIType.i64,
       },
       yatta_server_stop: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },

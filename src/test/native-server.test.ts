@@ -184,6 +184,15 @@ describe("native server", () => {
     }
   });
 
+  test("second server on same port refuses (no silent SO_REUSEPORT)", async () => {
+    const first = makeServer();
+    try {
+      expect(() => makeServer({ port: first.port })).toThrow();
+    } finally {
+      await first.stop(true);
+    }
+  });
+
   test("native off falls back to Bun.serve with same handler", async () => {
     const server = makeServer({ native: "off" });
     try {

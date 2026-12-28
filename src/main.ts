@@ -389,6 +389,7 @@ async function bootstrap() {
         : undefined;
     const activeServer = nativeServe({
       port,
+      reusePort: isCluster,
       workers: env.YATTA_NATIVE_WORKERS,
       tls,
       native:

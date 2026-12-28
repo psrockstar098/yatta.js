@@ -38,6 +38,9 @@ export interface NativeServeOptions {
   maxRequestBodySize?: number;
   /** Zig worker threads (one in-flight request each). Default 128. */
   workers?: number;
+  /** Share the port via SO_REUSEPORT (cluster workers). Default off:
+   *  a second process on the same port fails with EADDRINUSE. */
+  reusePort?: boolean;
   development?: boolean;
   error?: (err: Error) => Response;
   /** "auto" (default) falls back to Bun.serve; "required" throws. */
@@ -501,6 +504,7 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
     hostname: opts.hostname,
     idleTimeout: opts.idleTimeout,
     maxRequestBodySize: opts.maxRequestBodySize,
+    reusePort: opts.reusePort,
     development: opts.development,
     tls: opts.tls,
     fetch: (req: Request, srv: any) => opts.fetch(req, wrapBunServer(srv, reason)) as any,
@@ -559,6 +563,7 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     BigInt(certBytes.length),
     keyBytes,
     BigInt(keyBytes.length),
+    opts.reusePort ? 1 : 0,
     outPort,
   );
   if (handle < 0n) {

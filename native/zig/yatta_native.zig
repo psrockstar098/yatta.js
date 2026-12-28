@@ -1718,6 +1718,7 @@ pub export fn yatta_server_start(
     cert_len: usize,
     key_pem: ?[*]const u8,
     key_len: usize,
+    reuse_port: u32,
     out_port: ?*u16,
 ) i64 {
     if (host_len == 0 or host == null) return -1;
@@ -1732,8 +1733,11 @@ pub export fn yatta_server_start(
     server.threaded = std.Io.Threaded.init(galloc, .{});
     server.io = server.threaded.io();
     const addr = std.Io.net.IpAddress.resolve(server.io, host.?[0..host_len], port) catch return -2;
+    // SO_REUSEPORT only when asked (cluster workers). Default off so a
+    // second process on the same port fails loudly with EADDRINUSE
+    // instead of silently sharing it.
     server.listen = addr.listen(server.io, .{
-        .reuse_address = true,
+        .reuse_address = reuse_port != 0,
         .kernel_backlog = 4096,
     }) catch return -2;
     server.port = server.listen.socket.address.getPort();
