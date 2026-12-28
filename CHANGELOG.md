@@ -6,6 +6,26 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: id-word dispatch + content-type shortcut
+- Request ids now travel as the two u32 words Zig already
+  serializes, end to end (dispatch -> handler -> response
+  record): the per-request JS multiply to build a 64-bit id
+  and the mod/divide pair to split it back for the response
+  record are gone (BigInt only on upgrade/stream paths).
+  The last-seen content-type shortcut now carries its
+  text/json classification, skipping three string scans per
+  response. Profile after: request-build ~124ms + finish
+  ~333ms per 250k-request suite; handler ~1.04s, the rest
+  poll/flush syscall path. Big bench under shared VM load
+  (Isaiah render + client on the same cores; absolutes are a
+  floor, ratios are the signal), 2 alternating rounds,
+  0 errors: dynamic 15.6k/13.8k rps c=1000, 14.9k/15.2k
+  c=2000, echo 13.2k/14.7k, CPU 5.45/5.41s, RSS
+  47.9/48.4MB; Bun.serve 13.9k/14.6k, 15.4k/15.2k, echo
+  12.8k/10.6k, CPU 5.80/5.96s, RSS 39.0/41.3MB. Native wins
+  CPU both rounds, throughput mixed within load noise, RSS
+  still loses ~7MB. 1-2x in all NOT reached; loop continues.
+
 ### Improved — native dynamic lane: RSS idle release + server-only FFI
 - Idle release now frees burst-sized JS state before the idle
   GC (parse/head/response caches, last-seen copies, 256KiB poll

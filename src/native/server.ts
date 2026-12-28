@@ -537,6 +537,7 @@ export class NativeServerImpl implements NativeServer {
           this.lastRespHeadBytes = null;
           this.lastSingleCt = null;
           this.lastSingleHead = "";
+          this.lastSingleCtOk = false;
           this.lastRaw = null;
           this.lastRawCandidate = "";
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
@@ -617,7 +618,6 @@ export class NativeServerImpl implements NativeServer {
       const bodyOff = headOff + headLen;
       off = (bodyOff + bodyLen + 3) & ~3;
       if (kind === 1) {
-        const id = u32[w + 1]! + u32[w + 2]! * 4294967296;
         const method = flags & 64 ? prevMethod : internMethod(buf, aOff, aLen);
         prevMethod = method;
         const target = flags & 8 ? prevTarget : this.decodeCached(buf.subarray(bOff, bOff + bLen), "target");
@@ -625,7 +625,8 @@ export class NativeServerImpl implements NativeServer {
         prevTarget = target;
         prevPeer = peer;
         prevParsed = this.handleHttp(
-          id,
+          u32[w + 1]!,
+          u32[w + 2]!,
           flags,
           method,
           target,
@@ -676,7 +677,6 @@ export class NativeServerImpl implements NativeServer {
       const kind = buf[off]!;
       const flags = buf[off + 1]!;
       if (kind === 1) {
-        const id = d32[off / 4 + 2]! + d32[off / 4 + 3]! * 4294967296;
         let method = prevMethod;
         if (!(flags & 64)) {
           const a = sliceAt(off, 0);
@@ -688,7 +688,8 @@ export class NativeServerImpl implements NativeServer {
         prevTarget = target;
         prevPeer = peer;
         prevParsed = this.handleHttp(
-          id,
+          d32[off / 4 + 2]!,
+          d32[off / 4 + 3]!,
           flags,
           method,
           target,
@@ -746,7 +747,8 @@ export class NativeServerImpl implements NativeServer {
   // on the hot path. Sync handlers complete synchronously; async
   // handlers chain with .then exactly once.
   private handleHttp(
-    id: number,
+    idLo: number,
+    idHi: number,
     flags: number,
     method: string,
     target: string,
@@ -825,7 +827,7 @@ export class NativeServerImpl implements NativeServer {
     );
     if (body.length > 0) this.dispatchBodies.push(req);
     if (isUpgrade) {
-      (req as any).__yattaUpgrade = { id: BigInt(id), data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
+      (req as any).__yattaUpgrade = { id: BigInt(idLo) + (BigInt(idHi) << 32n), data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
     }
     if (this.prof) this.prof.reqMs += performance.now() - profT0;
     const profT1 = this.prof ? performance.now() : 0;
@@ -843,23 +845,23 @@ export class NativeServerImpl implements NativeServer {
     if (maybe !== undefined && !(maybe instanceof Response)) {
       this.asyncPending++;
       maybe.then(
-        (res) => { this.asyncPending--; this.finishHttp(id, isUpgrade, req, peer, res, (flags & 32) !== 0); },
+        (res) => { this.asyncPending--; this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0); },
         (err) => {
           this.asyncPending--;
           const res = this.opts.error
             ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
             : Response.json({ error: "Internal Server Error" }, { status: 500 });
           if (!this.opts.error) logError("[native-server:error]", err);
-          this.finishHttp(id, isUpgrade, req, peer, res, (flags & 32) !== 0);
+          this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0);
         },
       );
       if (this.prof) this.prof.finishMs += performance.now() - profT2;
       return cached!;
     }
     if (!isUpgrade && maybe) {
-      if (!this.inlineFinish(id, maybe, (flags & 32) !== 0))
-        this.sendResponse(id, maybe, (flags & 32) !== 0);
-    } else this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
+      if (!this.inlineFinish(idLo, idHi, maybe, (flags & 32) !== 0))
+        this.sendResponse(idLo, idHi, maybe, (flags & 32) !== 0);
+    } else this.finishHttp(idLo, idHi, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
   }
@@ -870,42 +872,46 @@ export class NativeServerImpl implements NativeServer {
   // classification per request. Anything else returns false and
   // the full path runs untouched. Async completions (echo) use
   // the same lane as sync handlers.
-  private inlineFinish(id: number, res: Response, keepAlive: boolean): boolean {
+  private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean): boolean {
     if (!this.rawOk) return false;
     const hcount = (res.headers as any).count as number | undefined;
     if (hcount !== 0 && hcount !== 1) return false;
     const ct = hcount === 1 ? res.headers.get("content-type") : null;
     if (hcount === 1 && !ct) return false;
-    if (ct && (ct.includes("text/event-stream") ||
-        !(ct.startsWith("text/") || ct.startsWith("application/json"))))
-      return false;
     let head = "";
     if (ct) {
-      if (ct === this.lastSingleCt) head = this.lastSingleHead;
+      // Fleets repeat one content-type: the last-seen shortcut
+      // carries its classification, skipping three string scans.
+      if (ct === this.lastSingleCt && this.lastSingleCtOk) head = this.lastSingleHead;
       else {
+        if (ct.includes("text/event-stream") ||
+            !(ct.startsWith("text/") || ct.startsWith("application/json")))
+          return false;
         head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
         if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
           this.singleHeadCache.set(ct, head);
         this.lastSingleCt = ct;
         this.lastSingleHead = head;
+        this.lastSingleCtOk = true;
       }
     }
     const status = res.status;
     const peeked = (globalThis as any).Bun?.peek?.(res.text());
     if (typeof peeked === "string") {
-      this.queueResponseText(id, status, head, peeked, keepAlive);
+      this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive);
     } else if (peeked && typeof peeked.then === "function") {
       void (peeked as Promise<string>).then((text) =>
-        this.queueResponseText(id, status, head, text, keepAlive),
+        this.queueResponseText(idLo, idHi, status, head, text, keepAlive),
       );
     } else {
-      this.queueResponseText(id, status, head, "", keepAlive);
+      this.queueResponseText(idLo, idHi, status, head, "", keepAlive);
     }
     return true;
   }
 
   private finishHttp(
-    id: number,
+    idLo: number,
+    idHi: number,
     isUpgrade: boolean,
     req: Request,
     peer: string,
@@ -919,9 +925,9 @@ export class NativeServerImpl implements NativeServer {
       if (upgrade.headers) {
         for (const [k, v] of Object.entries(upgrade.headers)) head += `\r\n${k}: ${v}`;
       }
-      const ws = new NativeWebSocketImpl(this, BigInt(id), upgrade.data, peer);
-      this.sockets.set(id, ws);
-      this.queueResponse(id, 101, head, new Uint8Array(0), 0);
+      const ws = new NativeWebSocketImpl(this, upgrade.id, upgrade.data, peer);
+      this.sockets.set(Number(upgrade.id), ws);
+      this.queueResponse(idLo, idHi, 101, head, new Uint8Array(0), 0);
       // Open after the 101 response flushes (microtask queued by
       // queueResponse runs first), or a welcome frame sent from
       // open() would reach the client before the upgrade response.
@@ -935,20 +941,21 @@ export class NativeServerImpl implements NativeServer {
       return;
     }
     if (!res) {
-      this.queueResponse(id, 404, "content-type: text/plain", encoder.encode("not found"), 0);
+      this.queueResponse(idLo, idHi, 404, "content-type: text/plain", encoder.encode("not found"), 0);
       return;
     }
-    if (!this.inlineFinish(id, res, keepAlive)) this.sendResponse(id, res, keepAlive);
+    if (!this.inlineFinish(idLo, idHi, res, keepAlive)) this.sendResponse(idLo, idHi, res, keepAlive);
   }
 
   private singleHeadCache = new Map<string, string>();
   private lastSingleCt: string | null = null;
   private lastSingleHead = "";
+  private lastSingleCtOk = false;
   private dispatchBodies: any[] = [];
   private lastCt: string | null = null;
   private lastCtText = false;
 
-  private sendResponse(id: number, res: Response, keepAlive = false): void {
+  private sendResponse(idLo: number, idHi: number, res: Response, keepAlive = false): void {
     // Fast path: single content-type header (Response.json/text),
     // the overwhelmingly common shape. headers.count is a Bun
     // extension; fall through to forEach when unavailable.
@@ -968,9 +975,10 @@ export class NativeServerImpl implements NativeServer {
               this.singleHeadCache.set(ct, head);
             this.lastSingleCt = ct;
             this.lastSingleHead = head;
+            this.lastSingleCtOk = false;
           }
         }
-        this.sendResponseBody(id, res, head, ct ?? "", 0, false, keepAlive);
+        this.sendResponseBody(idLo, idHi, res, head, ct ?? "", 0, false, keepAlive);
         return;
       }
     }
@@ -1012,11 +1020,12 @@ export class NativeServerImpl implements NativeServer {
     } else {
       head = headLines.join("\r\n");
     }
-    this.sendResponseBody(id, res, head, contentType, declared, streamMark, keepAlive);
+    this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive);
   }
 
   private sendResponseBody(
-    id: number,
+    idLo: number,
+    idHi: number,
     res: Response,
     head: string,
     contentType: string,
@@ -1030,7 +1039,7 @@ export class NativeServerImpl implements NativeServer {
         streamMark ||
         declared > 1024 * 1024);
     if (!res.body) {
-      this.queueResponse(id, res.status, head, new Uint8Array(0), 0);
+      this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 0);
       return;
     }
     if (!wantStream) {
@@ -1051,32 +1060,32 @@ export class NativeServerImpl implements NativeServer {
         const peeked = (globalThis as any).Bun?.peek?.(res.text());
         if (typeof peeked === "string") {
           if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-          this.queueResponseText(id, status, head, peeked, keepAlive);
+          this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive);
         } else {
           void (peeked as Promise<string>).then((text) => {
             if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-            this.queueResponseText(id, status, head, text, keepAlive);
+            this.queueResponseText(idLo, idHi, status, head, text, keepAlive);
           });
         }
       } else {
         const status = res.status;
         const peeked = (globalThis as any).Bun?.peek?.(res.arrayBuffer());
         if (peeked instanceof ArrayBuffer) {
-          this.queueResponse(id, status, head, new Uint8Array(peeked), 0);
+          this.queueResponse(idLo, idHi, status, head, new Uint8Array(peeked), 0);
         } else {
           void (peeked as Promise<ArrayBuffer>).then((ab) =>
-            this.queueResponse(id, status, head, new Uint8Array(ab), 0),
+            this.queueResponse(idLo, idHi, status, head, new Uint8Array(ab), 0),
           );
         }
       }
       return;
     }
-    this.queueResponse(id, res.status, head, new Uint8Array(0), 1);
-    void this.pumpStream(id, res.body.getReader());
+    this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 1);
+    void this.pumpStream(BigInt(idLo) + (BigInt(idHi) << 32n), res.body.getReader());
   }
 
   private async pumpStream(
-    id: number,
+    id: bigint,
     reader: ReadableStreamDefaultReader<Uint8Array>,
   ): Promise<void> {
     try {
@@ -1088,7 +1097,7 @@ export class NativeServerImpl implements NativeServer {
           // reading the stream until the worker drains, instead
           // of buffering without limit in native memory.
           while (
-            this.lib.yatta_server_chunk(this.handle, BigInt(id), value, BigInt(value.length), 0) === -4
+            this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0) === -4
           ) {
             await new Promise((r) => setTimeout(r, 1));
           }
@@ -1098,13 +1107,13 @@ export class NativeServerImpl implements NativeServer {
       // Client gone or stream errored: end the body either way.
     } finally {
       const empty = new Uint8Array(0);
-      while (this.lib.yatta_server_chunk(this.handle, BigInt(id), empty, 0n, 1) === -4) {
+      while (this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1) === -4) {
         await new Promise((r) => setTimeout(r, 1));
       }
     }
   }
 
-  private queueResponse(id: number, status: number, head: string, body: Uint8Array, flags: number): void {
+  private queueResponse(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, flags: number): void {
     const headBytes = this.respHeadBytes(head);
     const recLen = 20 + headBytes.length + body.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
@@ -1118,7 +1127,7 @@ export class NativeServerImpl implements NativeServer {
     }
     const off = this.respLen;
     const r32 = this.resp32; const w = off >> 2;
-    r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+    r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (flags << 16); r32[w + 3] = headBytes.length; r32[w + 4] = body.length;
     this.respBuf.set(headBytes, off + 20);
     this.respBuf.set(body, off + 20 + headBytes.length);
@@ -1136,7 +1145,7 @@ export class NativeServerImpl implements NativeServer {
   // the split head/body for encryption and cache routes store
   // head/body separately, so those lanes keep the classic path.
   private rawOk = false;
-  private queueResponseText(id: number, status: number, head: string, text: string, keepAlive = false): void {
+  private queueResponseText(idLo: number, idHi: number, status: number, head: string, text: string, keepAlive = false): void {
     if (!this.rawOk) {
       const headBytes = this.respHeadBytes(head);
       const maxBody = text.length * 3;
@@ -1154,7 +1163,7 @@ export class NativeServerImpl implements NativeServer {
       const bodyOff = off + 20 + headBytes.length;
       const { written } = encoder.encodeInto(text, this.respBuf.subarray(bodyOff, bodyOff + maxBody));
       const r32 = this.resp32; const w = off >> 2;
-      r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+      r32[w] = idLo; r32[w + 1] = idHi;
       r32[w + 2] = status; r32[w + 3] = headBytes.length; r32[w + 4] = written;
       this.respBuf.set(headBytes, off + 20);
       this.respLen = (bodyOff + written + 3) & ~3;
@@ -1178,7 +1187,7 @@ export class NativeServerImpl implements NativeServer {
       }
       const off2 = this.respLen;
       const r32 = this.resp32; const w = off2 >> 2;
-      r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+      r32[w] = idLo; r32[w + 1] = idHi;
       r32[w + 2] = status | (16 << 16); r32[w + 3] = 0; r32[w + 4] = last.bytes.length;
       this.respBuf.set(last.bytes, off2 + 20);
       this.respLen = (off2 + 20 + last.bytes.length + 3) & ~3;
@@ -1236,7 +1245,7 @@ export class NativeServerImpl implements NativeServer {
     }
     encoder.encodeInto(headText, this.respBuf.subarray(off + 20, bodyOff));
     const r32 = this.resp32; const w = off >> 2;
-    r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+    r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
     r32[w + 4] = headLen + written;
     this.respLen = (bodyOff + written + 3) & ~3;

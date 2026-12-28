@@ -627,6 +627,24 @@ throughput on the big bench, still losing CPU and RSS; the
   release returns anon, bench RSS reads after serve churn.
   1-2x in all is NOT claimed; loop continues.
 
+- **Id-word dispatch wave (2026-12-28).** Request ids travel
+  as the two u32 words Zig serializes, dispatch to response
+  record — no per-request JS multiply to build a 64-bit id,
+  no mod/divide pair splitting it back (BigInt only on
+  upgrade/stream paths). Last-seen content-type shortcut
+  carries its text/json classification (three string scans
+  skipped per response). Profile: request-build ~124ms,
+  finish ~333ms, handler ~1.04s per 250k-request suite;
+  poll/flush syscall path dominates the rest. Big bench
+  under shared VM load (render job + client sharing cores,
+  absolutes a floor), 2 alternating rounds, 0 errors:
+  dynamic 15.6k/13.8k rps c=1000, 14.9k/15.2k c=2000, echo
+  13.2k/14.7k, CPU 5.45/5.41s, RSS 47.9/48.4MB; Bun.serve
+  13.9k/14.6k, 15.4k/15.2k, echo 12.8k/10.6k, CPU
+  5.80/5.96s, RSS 39.0/41.3MB. CPU wins both rounds,
+  throughput mixed within load noise, RSS loses ~7MB.
+  1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
