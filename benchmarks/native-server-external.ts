@@ -13,6 +13,12 @@ if (mode === "server") {
     port: 0,
     hostname: "127.0.0.1",
     native: lane === "bun" ? "off" : "auto",
+    ...(lane.startsWith("workers")
+      ? {
+          handlerWorkers: Number(lane.slice("workers".length)) || 2,
+          handlerModule: new URL("./native-handler.ts", import.meta.url).pathname,
+        }
+      : {}),
     workers: Number(process.env.WORKERS ?? 32),
     ...(lane === "fast"
       ? { fastRoutes: { "GET /hello": { json: { ok: true, path: "/hello", n: 42 } } } }

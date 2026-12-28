@@ -288,6 +288,36 @@ describe("native server", () => {
     }
   });
 
+  test("handlerWorkers run fetch in parallel worker threads", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      handlerWorkers: 2,
+      handlerModule: new URL("./native-handler-fixture.ts", import.meta.url).pathname,
+      fetch: () => new Response("fallback"),
+    } as any);
+    try {
+      // Workers import the module asynchronously; poll until live.
+      let body: any = null;
+      for (let i = 0; i < 50; i++) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${server.port}/hello`);
+          body = await res.json();
+          if (body?.worker) break;
+        } catch {}
+        await Bun.sleep(100);
+      }
+      expect(body).toEqual({ ok: true, path: "/hello", worker: true });
+      const echo = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+        method: "POST",
+        body: "hi workers",
+      });
+      expect(await echo.json()).toEqual({ echo: "hi workers" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("pipelined POST body then GET (zero-copy body keeps leftover)", async () => {
     const server = makeServer();
     try {

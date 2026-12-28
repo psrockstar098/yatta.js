@@ -1178,6 +1178,12 @@ const Item = struct {
     upgrade_ws: bool = false,
     enqueued_ms: i64 = 0,
     loop_conn: ?*Conn = null, // epoll-loop lane owner (ref held)
+    // Retained copy buffers (pool reuse): steady-state dynamic
+    // requests do zero malloc for head/body/response copies.
+    head_buf: []u8 = &.{},
+    body_buf: []u8 = &.{},
+    resp_head_buf: []u8 = &.{},
+    resp_body_buf: []u8 = &.{},
 
     /// Free owned slices and reset for the pool. The struct and its
     /// chunk-list capacity survive: per-request Item alloc/free was
@@ -1190,17 +1196,29 @@ const Item = struct {
         }
         if (self.head_owned and self.head.len > 0) galloc.free(self.head);
         if (self.body_owned and self.body.len > 0) galloc.free(self.body);
-        if (self.resp_head.len > 0) galloc.free(self.resp_head);
-        if (self.resp_body.len > 0) galloc.free(self.resp_body);
+        if (self.resp_head.len > 0 and self.resp_head.ptr != self.resp_head_buf.ptr) galloc.free(self.resp_head);
+        if (self.resp_body.len > 0 and self.resp_body.ptr != self.resp_body_buf.ptr) galloc.free(self.resp_body);
         for (self.chunks.items[self.chunk_head..]) |ch| galloc.free(ch);
         if (self.loop_conn) |c| c.releaseRef();
         const keep_chunks = self.chunks;
+        const hb = self.head_buf;
+        const bb = self.body_buf;
+        const rhb = self.resp_head_buf;
+        const rbb = self.resp_body_buf;
         self.* = .{ .kind = .http, .id = 0 };
+        self.head_buf = hb;
+        self.body_buf = bb;
+        self.resp_head_buf = rhb;
+        self.resp_body_buf = rbb;
         self.chunks = keep_chunks;
         self.chunks.clearRetainingCapacity();
     }
     fn destroy(self: *Item) void {
         self.reset();
+        if (self.head_buf.len > 0) galloc.free(self.head_buf);
+        if (self.body_buf.len > 0) galloc.free(self.body_buf);
+        if (self.resp_head_buf.len > 0) galloc.free(self.resp_head_buf);
+        if (self.resp_body_buf.len > 0) galloc.free(self.resp_body_buf);
         self.chunks.deinit(galloc);
         galloc.destroy(self);
     }
@@ -1438,7 +1456,15 @@ const Server = struct {
     fn enqueueEvent(self: *Server, kind: ItemKind, id: u64, flags: u8, body: []const u8) void {
         const item = self.acquireItem() orelse return;
         const keep_chunks = item.chunks;
+        const hb = item.head_buf;
+        const bb = item.body_buf;
+        const rhb = item.resp_head_buf;
+        const rbb = item.resp_body_buf;
         item.* = .{ .kind = kind, .id = id, .flags = flags, .body = galloc.dupe(u8, body) catch &.{} };
+        item.head_buf = hb;
+        item.body_buf = bb;
+        item.resp_head_buf = rhb;
+        item.resp_body_buf = rbb;
         item.chunks = keep_chunks;
         if (!self.enqueue(item)) self.releaseItem(item);
     }
@@ -1768,8 +1794,14 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         // accept...) match nothing and skip every comparison.
         switch (name.len) {
             10 => if (std.ascii.eqlIgnoreCase(name, "connection")) {
-                if (containsIgnoreCase(value, "close")) keep_alive = false;
-                if (containsIgnoreCase(value, "keep-alive")) keep_alive = true;
+                if (std.ascii.eqlIgnoreCase(value, "keep-alive")) {
+                    keep_alive = true;
+                } else if (std.ascii.eqlIgnoreCase(value, "close")) {
+                    keep_alive = false;
+                } else {
+                    if (containsIgnoreCase(value, "close")) keep_alive = false;
+                    if (containsIgnoreCase(value, "keep-alive")) keep_alive = true;
+                }
             },
             14 => if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                 content_length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
@@ -2125,6 +2157,10 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             } else |_| {}
         }
         const keep_chunks = item.chunks;
+        const hb2 = item.head_buf;
+        const bb2 = item.body_buf;
+        const rhb2 = item.resp_head_buf;
+        const rbb2 = item.resp_body_buf;
         item.* = .{
             .kind = .http,
             .id = req_id,
@@ -2142,6 +2178,10 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             .keep_alive = hr.keep_alive,
             .is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD"),
             .upgrade_ws = hr.upgrade_ws,
+            .head_buf = hb2,
+            .body_buf = bb2,
+            .resp_head_buf = rhb2,
+            .resp_body_buf = rbb2,
         };
         item.chunks = keep_chunks;
         if (!server.enqueue(item)) {
@@ -2476,6 +2516,17 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
 // the worker lane with their buffered bytes intact.
 
 extern fn malloc_trim(pad: usize) c_int;
+
+/// Copy src into a retained buffer, growing only when needed.
+fn copyInto(buf: *[]u8, src: []const u8) ?[]u8 {
+    if (buf.len < src.len) {
+        const nb = galloc.alloc(u8, src.len) catch return null;
+        if (buf.len > 0) galloc.free(buf.*);
+        buf.* = nb;
+    }
+    @memcpy(buf.*[0..src.len], src);
+    return buf.*[0..src.len];
+}
 
 const Loop = struct {
     server: *Server,
@@ -2929,14 +2980,13 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             conn.dead = true;
             return;
         };
-        const head_copy = galloc.dupe(u8, head_slice) catch {
+        const head_copy = copyInto(&item.head_buf, head_slice) orelse {
             server.releaseItem(item);
             conn.dead = true;
             return;
         };
         const body_copy: []u8 = if (body_len > 0)
-            (galloc.dupe(u8, body_slice) catch {
-                galloc.free(head_copy);
+            (copyInto(&item.body_buf, body_slice) orelse {
                 server.releaseItem(item);
                 conn.dead = true;
                 return;
@@ -2957,13 +3007,17 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             .head = head_copy,
             .body = body_copy,
             .abc_owned = false,
-            .head_owned = true,
-            .body_owned = body_len > 0,
+            .head_owned = false, // retained item buffer, reset keeps it
+            .body_owned = false,
             .conn_stream = conn.stream,
             .conn_tls = false,
             .keep_alive = hr.keep_alive,
             .is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD"),
             .loop_conn = conn,
+            .head_buf = item.head_buf,
+            .body_buf = item.body_buf,
+            .resp_head_buf = item.resp_head_buf,
+            .resp_body_buf = item.resp_body_buf,
         };
         item.chunks = keep_chunks;
         conn.rstart += total;
@@ -3030,6 +3084,13 @@ fn loopMain(loop: *Loop) void {
     if (loop.wake_fd < 0) return;
     var wake_ev: std.c.epoll_event = .{ .events = EPOLLIN, .data = .{ .ptr = 0 } };
     _ = std.c.epoll_ctl(loop.epfd, 1, loop.wake_fd, &wake_ev);
+    // Accept directly in the loop (EPOLLEXCLUSIVE wakes one loop):
+    // no acceptor thread, no fresh-queue wake hop per connection.
+    var listen_ev: std.c.epoll_event = .{
+        .events = EPOLLIN | (1 << 28), // EPOLLEXCLUSIVE
+        .data = .{ .ptr = 1 },
+    };
+    _ = std.c.epoll_ctl(loop.epfd, 1, server.listen.socket.handle, &listen_ev);
     var events: [512]std.c.epoll_event = undefined;
     var fresh: std.ArrayList(*Conn) = .empty;
     defer fresh.deinit(galloc);
@@ -3082,6 +3143,50 @@ fn loopMain(loop: *Loop) void {
                 if (ev.data.ptr == 0) {
                     var buf: [64]u8 = undefined;
                     _ = std.c.read(loop.wake_fd, &buf, buf.len);
+                    continue;
+                }
+                if (ev.data.ptr == 1) {
+                    // Accept drain: register + serve inline.
+                    var accepted: u32 = 0;
+                    while (accepted < 512) : (accepted += 1) {
+                        const stream = server.listen.accept(server.io) catch break;
+                        const conn = galloc.create(Conn) catch {
+                            stream.close(server.io);
+                            continue;
+                        };
+                        conn.* = .{ .server = server, .stream = stream };
+                        conn.rbuf = &conn.rbuf_storage;
+                        _ = server.active_conns.fetchAdd(1, .monotonic);
+                        server.streams_mutex.lock();
+                        server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
+                        server.streams_mutex.unlock();
+                        const peer = peerString(conn.stream, &conn.peer_buf);
+                        conn.peer_len = peer.len;
+                        conn.registered = true;
+                        conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
+                        const flags = std.c.fcntl(conn.stream.socket.handle, 3, @as(c_int, 0));
+                        if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags | 0o4000);
+                        const one_q: c_int = 1;
+                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int));
+                        const busy: c_int = 50;
+                        _ = std.c.setsockopt(conn.stream.socket.handle, 1, 46, &busy, @sizeOf(c_int));
+                        conn.loop = loop;
+                        var cev: std.c.epoll_event = .{ .events = EPOLLIN | EPOLLRDHUP, .data = .{ .ptr = @intFromPtr(conn) } };
+                        if (std.c.epoll_ctl(loop.epfd, 1, conn.stream.socket.handle, &cev) == 0) {
+                            conn.loop_index = @intCast(loop.conns.items.len);
+                            loop.conns.append(galloc, conn) catch {
+                                conn.loop = null;
+                                conn.releaseRef();
+                                continue;
+                            };
+                            if (conn.last_active_ms < earliest_ms) earliest_ms = conn.last_active_ms;
+                            loopReadable(loop, conn);
+                            if (conn.loop == loop and conn.dead) loopDestroy(loop, conn);
+                        } else {
+                            conn.loop = null;
+                            conn.releaseRef();
+                        }
+                    }
                     continue;
                 }
                 const conn: *Conn = @ptrFromInt(ev.data.ptr);
@@ -3353,6 +3458,10 @@ fn acceptorMain(server: *Server) void {
                 conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
                 const flags = std.c.fcntl(conn.stream.socket.handle, 3, @as(c_int, 0));
                 if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags | 0o4000);
+                const one_q: c_int = 1;
+                _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int)); // TCP_QUICKACK
+                const busy: c_int = 50;
+                _ = std.c.setsockopt(conn.stream.socket.handle, 1, 46, &busy, @sizeOf(c_int)); // SO_BUSY_POLL
                 const li = server.loop_rr.fetchAdd(1, .monotonic) % server.loop_count;
                 const loop = server.loops[li].?;
                 conn.loop = loop;
@@ -3436,7 +3545,7 @@ pub export fn yatta_server_start(
         };
     }
     const server = galloc.create(Server) catch return -2;
-    server.threaded = std.Io.Threaded.init(galloc, .{});
+    server.threaded = std.Io.Threaded.init(galloc, .{ .async_limit = .nothing });
     server.io = server.threaded.io();
     const addr = std.Io.net.IpAddress.resolve(server.io, host.?[0..host_len], port) catch return -2;
     // SO_REUSEPORT only when asked (cluster workers). Default off so a
@@ -3547,7 +3656,9 @@ pub export fn yatta_server_start(
         const t = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerMain, .{server}) catch break;
         t.detach();
     }
-    if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptorMain, .{server})) |t| t.detach() else |_| {}
+    if (server.loop_count == 0) {
+        if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptorMain, .{server})) |t| t.detach() else |_| {}
+    }
     if (comptime builtin.os.tag == .linux) {
         if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, ioMain, .{server})) |t| t.detach() else |_| {}
     }
@@ -3878,8 +3989,8 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
                 // Partial direct write: resp_body holds raw remainder.
                 it.resp_state.store(1, .release);
             } else {
-                it.resp_head = galloc.dupe(u8, e.head) catch &.{};
-                it.resp_body = galloc.dupe(u8, e.body) catch &.{};
+                it.resp_head = copyInto(&it.resp_head_buf, e.head) orelse &.{};
+                it.resp_body = copyInto(&it.resp_body_buf, e.body) orelse &.{};
                 it.resp_state.store(1, .release);
             }
             server.io.futexWake(u32, &it.resp_state.raw, 1);

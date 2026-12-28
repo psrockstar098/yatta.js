@@ -61,6 +61,15 @@ export interface NativeServeOptions {
   error?: (err: Error) => Response;
   /** "auto" (default) falls back to Bun.serve; "required" throws. */
   native?: "auto" | "required" | "off";
+  /**
+   * Parallel JS handler threads sharing the Zig server queue.
+   * Requires `handlerModule` (a module exporting `fetch`); the
+   * inline `fetch` above is then used only on the Bun fallback.
+   * WebSocket handlers are unsupported in this mode (socket events
+   * cannot route to the opening worker). Default 0 = main thread.
+   */
+  handlerWorkers?: number;
+  handlerModule?: string;
 }
 
 export interface NativeWebSocket {
@@ -135,7 +144,7 @@ function logError(tag: string, err: unknown): void {
   }
 }
 
-class NativeServerImpl implements NativeServer {
+export class NativeServerImpl implements NativeServer {
   readonly native = true;
   readonly fallbackReason = null;
   readonly url: URL;
@@ -177,12 +186,18 @@ class NativeServerImpl implements NativeServer {
     readonly port: number,
     readonly hostname: string,
     opts: NativeServeOptions,
+    startLoop = true,
   ) {
     this.lib = lib;
     this.handle = handle;
     this.opts = opts;
     this.url = new URL(`${opts.tls ? "https" : "http"}://${hostname}:${port}/`);
-    void this.loop();
+    if (startLoop) void this.loop();
+  }
+
+  private handlerWorkerThreads: Worker[] = [];
+  attachHandlerWorkers(workers: Worker[]): void {
+    this.handlerWorkerThreads = workers;
   }
 
   requestIP(req: Request) {
@@ -221,6 +236,8 @@ class NativeServerImpl implements NativeServer {
   async stop(force = false): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    for (const w of this.handlerWorkerThreads) w.terminate();
+    this.handlerWorkerThreads = [];
     this.lib.yatta_server_stop(this.handle, force ? 1 : 0);
     for (const ws of this.sockets.values()) ws.markClosed();
     this.sockets.clear();
@@ -252,6 +269,7 @@ class NativeServerImpl implements NativeServer {
     return sent;
   }
 
+  private lastGcMs = 0;
   private prof = process.env.YATTA_NATIVE_PROFILE
     ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0 }
     : null;
@@ -270,6 +288,16 @@ class NativeServerImpl implements NativeServer {
         continue;
       }
       if (n <= 4) {
+        // Idle: return JS heap pages after load bursts so RSS
+        // tracks live work, not the historical peak. At most
+        // once per 5s and only when the heap actually grew.
+        const nowMs = Date.now();
+        if (nowMs - this.lastGcMs > 5000) {
+          this.lastGcMs = nowMs;
+          if (process.memoryUsage().heapUsed > 32 * 1024 * 1024) {
+            (globalThis as any).Bun?.gc?.(true);
+          }
+        }
         await new Promise((r) => setImmediate(r));
         continue;
       }
@@ -871,6 +899,31 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
   }
   if (opts.fastRoutes && typeof lib.yatta_server_set_fast_routes === "function") {
     installFastRoutes(lib, handle, opts.fastRoutes);
+  }
+  const handlerWorkers = opts.handlerWorkers ?? 0;
+  if (handlerWorkers > 0) {
+    if (!opts.handlerModule) {
+      throw new Error("handlerWorkers requires handlerModule (module exporting fetch)");
+    }
+    if (opts.websocket) {
+      throw new Error("handlerWorkers does not support websocket handlers yet");
+    }
+    const impl = new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts, false);
+    const threads: Worker[] = [];
+    for (let i = 0; i < handlerWorkers; i++) {
+      const worker = new Worker(new URL("./handler-worker.ts", import.meta.url), {
+        type: "module",
+      } as any);
+      worker.postMessage({
+        handle: handle.toString(),
+        modulePath: opts.handlerModule,
+        port: outPort[0]!,
+        hostname,
+      });
+      threads.push(worker);
+    }
+    impl.attachHandlerWorkers(threads);
+    return impl;
   }
   return new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts);
 }
