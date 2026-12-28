@@ -630,6 +630,14 @@ describe("native server", () => {
           "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello",
         );
         expect(plusCl).toContain("400");
+        const badTe = await rawReq(
+          "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\nConnection: close\r\n\r\nhello",
+        );
+        expect(badTe).toContain("400");
+        const colonLess = await rawReq(
+          "GET / HTTP/1.1\r\nBadHeader\r\nConnection: close\r\n\r\n",
+        );
+        expect(colonLess).toContain("400");
         const hugeChunk = await rawReq(
           "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffffffffff\r\n",
         );
@@ -647,6 +655,32 @@ describe("native server", () => {
       const mid = await fetch(`http://127.0.0.1:${server.port}/files/a/info`);
       expect(await mid.json()).toEqual({ ok: true, path: "/files/a/info" });
       expect(handlerHits).toBe(1); // only mid-wildcard fell through to JS
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("response cache never serves personalized responses to others", async () => {
+    let hits = 0;
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: { "GET /cached-me": { cache: { ttlMs: 60_000 } } },
+      fetch(req: Request) {
+        hits++;
+        return Response.json({ hit: hits, auth: req.headers.get("authorization") });
+      },
+    } as any);
+    try {
+      const a = await fetch(`http://127.0.0.1:${server.port}/cached-me`, {
+        headers: { authorization: "Bearer alice" },
+      });
+      expect((await a.json()).auth).toBe("Bearer alice");
+      const b = await fetch(`http://127.0.0.1:${server.port}/cached-me`);
+      expect((await b.json()).auth).toBeNull();
+      const c = await fetch(`http://127.0.0.1:${server.port}/cached-me`);
+      expect((await c.json()).hit).toBe(2); // public response cached
+      expect(hits).toBe(2);
     } finally {
       await server.stop(true);
     }

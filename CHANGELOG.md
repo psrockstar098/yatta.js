@@ -7,6 +7,18 @@ All notable changes to Yatta JS are documented here. The format follows
 ## [1.1.0]
 
 ### Fixed — native audit hardening (2026-12-28)
+- Second verifier pass: response cache never serves/stores
+  personalized responses (Authorization/Cookie bypass unless
+  varied on; `Cache-Control: private/no-store/no-cache` and
+  Set-Cookie never stored), TLS handshake flights over 16KiB
+  split into legal records, queued loop output capped at
+  4MiB per connection, 64KiB head cap enforced even when the
+  terminator is present, WebSocket client frames must be
+  masked with RSV=0, control-frame and fragmentation rules
+  enforced, Transfer-Encoding exact-token only, colon-less /
+  space-before-colon headers and extra request-line tokens
+  rejected, cache-stats sweep caps scanned entries, template
+  render caps before append, histogram rejects non-finite.
 - Full audit of `native/zig/yatta_native.zig` verified claim by
   claim; real bugs fixed, wrong claims rejected with evidence.
   Concurrency/lifetime: request items and WebSocket conns are

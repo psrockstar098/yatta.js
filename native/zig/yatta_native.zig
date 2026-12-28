@@ -567,7 +567,10 @@ pub export fn yatta_cache_stats(out: ?[*]u8, out_cap: usize) i64 {
     var it = cache_map.iterator();
     var dead: [256][]const u8 = undefined;
     var dead_len: usize = 0;
+    var scanned: usize = 0;
     while (it.next()) |e| {
+        scanned += 1;
+        if (scanned > 4096) break; // cap scanned, not just dead
         if (now_ms >= e.value_ptr.expires_at_ms) {
             dead[dead_len] = e.key_ptr.*;
             dead_len += 1;
@@ -811,7 +814,7 @@ pub export fn yatta_breaker_record(
         breaker.failures = 0;
     } else {
         breaker.failures +|= 1;
-        if (breaker.failures >= threshold)
+        if (threshold > 0 and breaker.failures >= threshold)
             breaker.opened_at_ms = now_ms;
     }
     return @intCast(@min(breaker.failures, std.math.maxInt(i32)));
@@ -946,6 +949,7 @@ pub export fn yatta_metric_get(name: ?[*]const u8, name_len: usize) i64 {
 
 pub export fn yatta_histogram_observe(name: ?[*]const u8, name_len: usize, value: f64) i32 {
     const n = slice(name, name_len) orelse return -1;
+    if (!std.math.isFinite(value)) return -1;
     const h = histogramCell(n, value) orelse return -2;
     // Per-histogram lock only: observing one histogram no longer
     // blocks every counter and histogram in the process.
@@ -1550,8 +1554,13 @@ fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, h
             target[0..q]
         else
             &.{};
-        if (json_escape) appendJsonEscaped(out, value) else out.appendSlice(galloc, value) catch {};
-        if (out.items.len > 1024 * 1024) break; // hard cap
+        // Cap before append: a 10MiB {{body}} must not land first.
+        const capped = value[0..@min(value.len, 1024 * 1024)];
+        if (json_escape) appendJsonEscaped(out, capped) else out.appendSlice(galloc, capped) catch {};
+        if (out.items.len > 1024 * 1024) {
+            out.shrinkRetainingCapacity(1024 * 1024);
+            break;
+        }
         i = close + 2;
     }
 }
@@ -1603,6 +1612,17 @@ fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: 
 /// Cache hit -> full response in conn.render_buf. Miss -> key
 /// left in conn.key_buf for the JS-lane item to store under.
 fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, keep_alive: bool, conn: *Conn) bool {
+    // Personalized requests never read or populate the shared
+    // response cache unless the route explicitly varies on the
+    // credential header (then it is part of the key).
+    const vary_auth = containsIgnoreCase(route.vary, "authorization");
+    const vary_cookie = containsIgnoreCase(route.vary, "cookie");
+    if ((!vary_auth and headValue(head, "authorization").len > 0) or
+        (!vary_cookie and headValue(head, "cookie").len > 0))
+    {
+        conn.key_buf.clearRetainingCapacity(); // empty key = no store
+        return false;
+    }
     if (route.vary.len == 0 and method.len + 1 + target.len <= 2048) {
         var kbuf: [2048]u8 = undefined;
         @memcpy(kbuf[0..method.len], method);
@@ -1619,11 +1639,16 @@ fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []co
 }
 
 fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8, body: []const u8) void {
-    if (status != 200 or route.cache_ttl_ms == 0) return;
+    if (status != 200 or route.cache_ttl_ms == 0 or key.len == 0) return;
     {
         var lit = std.mem.splitSequence(u8, head, "\r\n");
         while (lit.next()) |line| {
             if (std.ascii.startsWithIgnoreCase(line, "set-cookie:")) return;
+            if (std.ascii.startsWithIgnoreCase(line, "cache-control:") and
+                (containsIgnoreCase(line, "private") or
+                    containsIgnoreCase(line, "no-store") or
+                    containsIgnoreCase(line, "no-cache")))
+                return;
         }
     }
     const build = struct {
@@ -2417,6 +2442,7 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     if (method.len == 0 or method.len > 32 or target.len == 0) return error.BadRequest;
     if (version.len != 8 or !std.mem.startsWith(u8, version, "HTTP/1.") or
         version[7] < '0' or version[7] > '9') return error.BadRequest;
+    if (sp3 != rest2.len) return error.BadRequest; // extra tokens
     const minor: u8 = version[7] - '0';
     var keep_alive = minor >= 1;
     var content_length: ?usize = null;
@@ -2430,8 +2456,12 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         const hline = head[pos..eol];
         pos = if (eol < head.len) eol + 2 else head.len;
         if (hline.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, hline, ':') orelse continue;
-        const name = std.mem.trim(u8, hline[0..colon], " \t");
+        const colon = std.mem.indexOfScalar(u8, hline, ':') orelse
+            return error.BadRequest;
+        if (colon == 0 or hline[0] == ' ' or hline[0] == '\t' or
+            hline[colon - 1] == ' ' or hline[colon - 1] == '\t')
+            return error.BadRequest;
+        const name = hline[0..colon];
         const value = std.mem.trim(u8, hline[colon + 1 ..], " \t");
         // Length dispatch first: most headers (host, user-agent,
         // accept...) match nothing and skip every comparison.
@@ -2458,7 +2488,22 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
             },
             17 => {
                 if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                    chunked = containsIgnoreCase(value, "chunked");
+                    // Exact token match: "xchunked" is not chunked,
+                    // and unsupported codings are rejected, not
+                    // silently treated as identity framing.
+                    var tit = std.mem.splitScalar(u8, value, ',');
+                    var saw_any = false;
+                    while (tit.next()) |tok| {
+                        const t = std.mem.trim(u8, tok, " \t");
+                        if (t.len == 0) continue;
+                        saw_any = true;
+                        if (std.ascii.eqlIgnoreCase(t, "chunked")) {
+                            chunked = true;
+                        } else if (!std.ascii.eqlIgnoreCase(t, "identity")) {
+                            return error.BadRequest;
+                        }
+                    }
+                    if (!saw_any) return error.BadRequest;
                 } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
                     has_ws_key = true;
                 }
@@ -2497,6 +2542,7 @@ fn readHead(conn: *Conn) !?HeadResult {
     if (conn.rstart < conn.rend) {
         if (std.mem.indexOfPos(u8, conn.rbuf, conn.rstart, "\r\n\r\n")) |end| {
             if (end + 4 <= conn.rend) {
+                if (end - conn.rstart > 65536) return error.HeadTooLarge;
                 const head = conn.rbuf[conn.rstart..end];
                 conn.rstart = end + 4;
                 return try parseHead(head, false);
@@ -2508,6 +2554,7 @@ fn readHead(conn: *Conn) !?HeadResult {
         if (!try conn.fill()) return null; // clean EOF
         if (std.mem.indexOfPos(u8, conn.rbuf, conn.rstart, "\r\n\r\n")) |end| {
             if (end + 4 <= conn.rend) {
+                if (end - conn.rstart > 65536) return error.HeadTooLarge;
                 const head = conn.rbuf[conn.rstart..end];
                 conn.rstart = end + 4;
                 return try parseHead(head, false);
@@ -2521,6 +2568,7 @@ fn readHead(conn: *Conn) !?HeadResult {
     var scan_from: usize = 0;
     while (true) {
         if (std.mem.indexOfPos(u8, acc.items, scan_from, "\r\n\r\n")) |end| {
+            if (end > 65536) return error.HeadTooLarge;
             const head_len = end + 4;
             const leftover = acc.items[head_len..];
             if (leftover.len > conn.rbuf.len) {
@@ -3145,6 +3193,7 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
     var frag: std.ArrayList(u8) = .empty;
     defer frag.deinit(galloc);
     var frag_opcode: u8 = 0;
+    var frag_active = false;
     var close_code: u16 = 1005; // no status received
     while (!server.stopping.load(.acquire)) {
         var h: [2]u8 = undefined;
@@ -3152,6 +3201,8 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
         const fin = (h[0] & 0x80) != 0;
         const opcode = h[0] & 0x0f;
         const masked = (h[1] & 0x80) != 0;
+        if (h[0] & 0x70 != 0) break; // RSV must be 0 (no extensions)
+        if (!masked) break; // RFC 6455: client frames MUST be masked
         var len: u64 = h[1] & 0x7f;
         if (len == 126) {
             var ext: [2]u8 = undefined;
@@ -3163,6 +3214,9 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
             len = std.mem.readInt(u64, &ext, .big);
         }
         if (len > 16 * 1024 * 1024) break;
+        if (opcode >= 8 and (!fin or len > 125)) break; // control rules
+        if (opcode == 0 and !frag_active) break;
+        if ((opcode == 1 or opcode == 2) and frag_active) break;
         var mask: [4]u8 = .{ 0, 0, 0, 0 };
         if (masked) conn.readExact(&mask) catch break;
         const payload = galloc.alloc(u8, @intCast(len)) catch break;
@@ -3176,15 +3230,25 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
         switch (opcode) {
             0, 1, 2 => {
                 if (opcode != 0) frag_opcode = opcode;
+                if (frag.items.len + payload.len > 16 * 1024 * 1024) {
+                    galloc.free(payload);
+                    break;
+                }
                 frag.appendSlice(galloc, payload) catch {};
                 galloc.free(payload);
-                if (frag.items.len > 16 * 1024 * 1024) break;
                 if (fin) {
+                    frag_active = false;
                     server.enqueueEvent(.ws_msg, id, frag_opcode, frag.items);
                     frag.clearRetainingCapacity();
+                } else {
+                    frag_active = true;
                 }
             },
             8 => {
+                if (payload.len == 1) {
+                    galloc.free(payload);
+                    break;
+                }
                 if (payload.len >= 2) {
                     close_code = std.mem.readInt(u16, payload[0..2], .big);
                 } else {
@@ -3480,6 +3544,12 @@ fn loopHandoff(loop: *Loop, conn: *Conn) void {
 fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool {
     if (conn.out_off < conn.out.items.len) {
         // Already backed up: append in order, flush on EPOLLOUT.
+        // Cap queued output: a slow reader pipelining requests
+        // must not grow conn.out without bound.
+        if (conn.out.items.len - conn.out_off + head.len + body.len > 4 * 1024 * 1024) {
+            conn.dead = true;
+            return false;
+        }
         conn.out.appendSlice(galloc, head) catch return false;
         conn.out.appendSlice(galloc, body) catch return false;
         loopEpollMod(loop, conn);
@@ -3827,6 +3897,10 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             return;
         };
         conn.head_scan_from = 0;
+        if (head_end > 65536) {
+            loopSimple(loop, conn, 431, "headers too large");
+            return;
+        }
         // Head-parse cache hit: identical head bytes on this
         // connection (the keep-alive fleet shape) reuse the parsed
         // offsets/flags; memcmp replaces the header scan.
@@ -6287,7 +6361,18 @@ const TlsConn = struct {
         return n;
     }
     fn encryptRecord(self: *TlsConn, conn: *Conn, content_type: u8, data: []const u8) !void {
-        // data <= 16384. Stack buffers only: was two heap allocs +
+        // Split oversized flights (large cert chains) into legal
+        // records instead of overflowing the stack buffer.
+        if (data.len > 16384) {
+            var off: usize = 0;
+            while (off < data.len) {
+                const n = @min(data.len - off, 16384);
+                try self.encryptRecord(conn, content_type, data[off .. off + n]);
+                off += n;
+            }
+            return;
+        }
+        // Stack buffers only: was two heap allocs +
         // copies (inner list + out) per TLS record.
         var inner_buf: [16385]u8 = undefined;
         @memcpy(inner_buf[0..data.len], data);
