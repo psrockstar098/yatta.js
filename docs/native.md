@@ -609,6 +609,24 @@ throughput on the big bench, still losing CPU and RSS; the
   retained state, read before any idle period). 1-2x in all
   is NOT claimed; loop continues.
 
+- **RSS idle-release + server-only FFI wave (2026-12-28).**
+  Idle release frees burst-sized JS state before the idle GC
+  (caches, last-seen copies, poll/response buffers shrink
+  first), loop trim destroys cached items past 8 and frees
+  burst-sized list capacities, held-connection buffers drop
+  after 500ms idle, and the server dlopens only its 13 FFI
+  symbols (full 46-symbol pack loads lazily on first non-server
+  native API use). ReleaseSmall (text 1.20MB→0.65MB) and
+  minor-GC cadence sweeps measured and rejected: RSS no gain,
+  CPU worse/noise. Big bench alternating rounds, 0 errors:
+  dynamic ~30.6k rps c=1000, 27.8-30.8k c=2000, echo
+  27.6-29.5k, CPU 5.23/5.45s, RSS 48.4/48.9MB; Bun.serve
+  31.1-31.8k, 30.3-30.7k, echo 28.1-29.1k, CPU 5.29/5.43s,
+  RSS 41.8/41.9MB. Smaps: gap is anon +~6MB (JSC arena) and
+  file +~3.5MB (native lib + FFI/JIT pages) after load; idle
+  release returns anon, bench RSS reads after serve churn.
+  1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

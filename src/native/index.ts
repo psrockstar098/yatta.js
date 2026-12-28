@@ -136,24 +136,51 @@ interface ZigLib {
   yatta_server_set_fast_routes(handle: bigint, data: Uint8Array, len: bigint): bigint;
 }
 
-/** Internal: raw Zig symbols for src/native/server.ts. */
+/** Internal: raw Zig symbols (full native pack). */
 export function zigSymbols(): ZigLib | null {
-  return loadZig();
+  return loadZig(false);
+}
+
+export type ZigServerLib = Pick<
+  ZigLib,
+  | "yatta_abi_version" | "yatta_server_start" | "yatta_server_stop"
+  | "yatta_server_poll" | "yatta_server_poll_wait"
+  | "yatta_server_poll_wait_ptrs" | "yatta_server_respond"
+  | "yatta_server_chunk" | "yatta_server_ws_send"
+  | "yatta_server_ws_close" | "yatta_server_stats"
+  | "yatta_server_trim" | "yatta_server_set_fast_routes"
+>;
+
+/**
+ * Internal: server-only Zig symbols. A server process should not
+ * pay FFI closure/JIT pages for the cache/jobs/crypto pack it
+ * never calls (RSS); the full pack dlopens lazily if another
+ * native API is used later in the same process.
+ */
+export function zigServerSymbols(): ZigServerLib | null {
+  return loadZig(true);
 }
 
 let zigLib: ZigLib | null = null;
+let zigServerLib: ZigServerLib | null = null;
 let zigReason = "not attempted";
 let zigPath: string | null = null;
 let attempted = false;
+let attemptedServer = false;
 
 function mode(): NativeMode {
   const raw = (process.env.YATTA_NATIVE ?? "auto").toLowerCase();
   return raw === "off" || raw === "required" ? raw : "auto";
 }
 
-function loadZig(): ZigLib | null {
-  if (attempted) return zigLib;
-  attempted = true;
+function loadZig(serverOnly: true): ZigServerLib | null;
+function loadZig(serverOnly: false): ZigLib | null;
+function loadZig(serverOnly: boolean): ZigLib | ZigServerLib | null {
+  if (!serverOnly && attempted) return zigLib;
+  if (serverOnly && zigLib) return zigLib;
+  if (serverOnly && attemptedServer) return zigServerLib;
+  if (serverOnly) attemptedServer = true;
+  else attempted = true;
   if (mode() === "off") {
     zigReason = "YATTA_NATIVE=off";
     return null;
@@ -168,7 +195,27 @@ function loadZig(): ZigLib | null {
   try {
     // Dynamic require so non-Bun / no-FFI environments still import Yatta.
     const { dlopen, FFIType } = require("bun:ffi");
-    const { symbols } = dlopen(path, {
+    const serverDefs = {
+    yatta_server_start: {
+      args: [FFIType.ptr, FFIType.u64, FFIType.u16, FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
+      returns: FFIType.i64,
+    },
+    yatta_server_stop: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
+    yatta_server_poll: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    yatta_server_poll_wait: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
+    yatta_server_poll_wait_ptrs: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
+    yatta_server_respond: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    yatta_server_chunk: { args: [FFIType.i64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+    yatta_server_ws_send: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+    yatta_server_ws_close: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+    yatta_server_stats: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    yatta_server_trim: { args: [FFIType.i64], returns: FFIType.i32 },
+    yatta_server_set_fast_routes: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    };
+    const { symbols } = dlopen(path, serverOnly ? {
+      yatta_abi_version: { args: [], returns: FFIType.u32 },
+      ...serverDefs,
+    } : {
       yatta_abi_version: { args: [], returns: FFIType.u32 },
       yatta_noop: { args: [FFIType.i64], returns: FFIType.i64 },
       yatta_sha256: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
@@ -215,27 +262,18 @@ function loadZig(): ZigLib | null {
       yatta_metric_inc_many: { args: [FFIType.ptr, FFIType.u64, FFIType.i64], returns: FFIType.i64 },
       yatta_job_push_many: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_event_emit_many: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
-      yatta_server_start: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.u16, FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr],
-        returns: FFIType.i64,
-      },
-      yatta_server_stop: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
-      yatta_server_poll: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
-      yatta_server_poll_wait: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
-      yatta_server_poll_wait_ptrs: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
-      yatta_server_respond: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
-      yatta_server_chunk: { args: [FFIType.i64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i32 },
-      yatta_server_ws_send: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-      yatta_server_ws_close: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-      yatta_server_stats: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
-      yatta_server_trim: { args: [FFIType.i64], returns: FFIType.i32 },
-      yatta_server_set_fast_routes: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+      ...serverDefs,
     });
     const abi = symbols.yatta_abi_version();
     if (abi !== EXPECTED_ABI) {
       zigReason = `ABI mismatch: binary v${abi}, expected v${EXPECTED_ABI}`;
       if (mode() === "required") throw new Error(`yatta native required: ${zigReason}`);
       return null;
+    }
+    if (serverOnly) {
+      zigServerLib = symbols as ZigServerLib;
+      zigReason = "loaded";
+      return zigServerLib;
     }
     zigLib = symbols as ZigLib;
     zigReason = "loaded";
@@ -249,7 +287,7 @@ function loadZig(): ZigLib | null {
 
 /** What loaded, what did not, and why. Safe to call anytime. */
 export function nativeStatus(): NativeStatus {
-  const lib = loadZig();
+  const lib = loadZig(false);
   const drakPath = join(prebuiltDir(), drakFileName());
   const drakOk = existsSync(drakPath);
   return {
@@ -271,7 +309,7 @@ export function nativeStatus(): NativeStatus {
 
 /** True when the Zig engine is live. */
 export function nativeAvailable(): boolean {
-  return loadZig() !== null;
+  return loadZig(false) !== null;
 }
 
 const encoder = new TextEncoder();
@@ -292,7 +330,7 @@ export function sha256(data: Uint8Array | string): Uint8Array {
 
 /** Batch SHA-256: one native FFI call for many inputs. */
 export function sha256Many(items: (Uint8Array | string)[]): Uint8Array[] {
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib && items.length > 1) {
     const parts = items.map(bytes);
     const total = parts.reduce((n, part) => n + part.length, 0);
@@ -325,7 +363,7 @@ export function hmacSha256(key: Uint8Array | string, msg: Uint8Array | string): 
  */
 export function jsonCount(data: Uint8Array | string): number {
   const input = bytes(data);
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) return Number(lib.yatta_json_count(input, BigInt(input.length)));
   try {
     const parsed = JSON.parse(decoder.decode(input));
@@ -361,7 +399,7 @@ export function vectorScores(
   if (dim <= 0 || query.length < dim) throw new Error("vectorScores: bad dim/query");
   const count = Math.floor(vectors.length / dim);
   const out = new Float32Array(count);
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) {
     const rc = lib.yatta_vector_scores(query, vectors, BigInt(dim), BigInt(count), out);
     if (rc === 0) return out;
@@ -382,7 +420,7 @@ export function vectorScores(
 /** FNV-1a 64 checksum as bigint. Cache keys / dedupe / integrity tags. */
 export function checksum(data: Uint8Array | string): bigint {
   const input = bytes(data);
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) return lib.yatta_checksum(input, BigInt(input.length));
   let hash = 14695981039346656037n;
   for (const byte of input) {
@@ -430,7 +468,7 @@ export async function beatPipeline(
   commands: string[],
 ): Promise<string[]> {
   const payload = encoder.encode(commands.map((c) => c.replace(/\n/g, " ") + "\n").join(""));
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) {
     const hostBytes = encoder.encode(host);
     const out = new Uint8Array(1024 * 1024);
@@ -497,7 +535,7 @@ export interface HttpsResult {
  * `caPem` adds a private CA (internal services, tests).
  */
 export async function httpsGet(url: string, options?: { caPem?: string }): Promise<HttpsResult> {
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) {
     const urlBytes = encoder.encode(url);
     const caBytes = options?.caPem ? encoder.encode(options.caPem) : new Uint8Array(0);
@@ -579,7 +617,7 @@ export function routeMatch(
   routes: string[],
   path: string,
 ): { index: number; params: Record<string, string> } | null {
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) {
     let routesBytes = routeBytesCache.get(routes);
     if (!routesBytes) {
@@ -639,7 +677,7 @@ const jsHistograms = new Map<string, { count: number; sum: number; min: number; 
 
 export const nativeCache = {
   set(key: string, value: string, ttlMs = 0): void {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const k = enc(key), v = enc(value);
       lib.yatta_cache_set(k, BigInt(k.length), v, BigInt(v.length), BigInt(ttlMs), nowMs());
@@ -648,7 +686,7 @@ export const nativeCache = {
     jsCache.set(key, { value, expires: ttlMs <= 0 ? Infinity : Date.now() + ttlMs });
   },
   get(key: string): string | null {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const [k, kLen] = encPair(key);
       let out: Uint8Array = out64k;
@@ -667,7 +705,7 @@ export const nativeCache = {
     return entry.value;
   },
   del(key: string): boolean {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const k = enc(key);
       return lib.yatta_cache_del(k, BigInt(k.length)) === 1;
@@ -675,7 +713,7 @@ export const nativeCache = {
     return jsCache.delete(key);
   },
   stats(): { hits: number; misses: number; size: number } {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const out = new Uint8Array(128);
       const len = lib.yatta_cache_stats(out, BigInt(out.length));
@@ -688,7 +726,7 @@ export const nativeCache = {
 
 export const nativeJobs = {
   push(runAtMs: number, payload: string): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const p = enc(payload);
       return Number(lib.yatta_job_push(BigInt(runAtMs), p, BigInt(p.length)));
@@ -698,7 +736,7 @@ export const nativeJobs = {
     return id;
   },
   popDue(now = Date.now()): { id: number; payload: string } | null {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const idOut = new BigUint64Array(1);
       let out: Uint8Array = out64k;
@@ -718,14 +756,14 @@ export const nativeJobs = {
     return { id: job!.id, payload: job!.payload };
   },
   count(): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     return lib ? Number(lib.yatta_job_count()) : jsJobs.length;
   },
 };
 
 export const nativeEvents = {
   emit(topic: string, payload: string): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const t = enc(topic), p = enc(payload);
       return Number(lib.yatta_event_emit(t, BigInt(t.length), p, BigInt(p.length)));
@@ -736,7 +774,7 @@ export const nativeEvents = {
     return seq;
   },
   poll(sinceSeq = 0): { seq: number; topic: string; payload: string }[] {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const out = out256k;
       const len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
@@ -758,7 +796,7 @@ export const nativeEvents = {
 export const reliability = {
   /** Token bucket. True = allowed. */
   rateAllow(key: string, capacity: number, refillPerSec: number): boolean {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const [k, kLen] = encPair(key);
       return lib.yatta_rate_allow(k, kLen, capacity, refillPerSec, nowMs()) === 1;
@@ -772,7 +810,7 @@ export const reliability = {
     return false;
   },
   breakerAllow(name: string, threshold = 5, cooldownMs = 30_000): boolean {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const n = enc(name);
       return lib.yatta_breaker_allow(n, BigInt(n.length), threshold, BigInt(cooldownMs), nowMs()) === 1;
@@ -782,7 +820,7 @@ export const reliability = {
     return Date.now() - breaker.openedAt >= cooldownMs;
   },
   breakerRecord(name: string, success: boolean, threshold = 5): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const n = enc(name);
       return lib.yatta_breaker_record(n, BigInt(n.length), success ? 1 : 0, threshold, nowMs());
@@ -797,7 +835,7 @@ export const reliability = {
     return breaker.failures;
   },
   backoffMs(attempt: number, baseMs = 100, capMs = 30_000, seed = 1n): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) return Number(lib.yatta_backoff_ms(attempt, BigInt(baseMs), BigInt(capMs), seed));
     let delay = baseMs;
     for (let i = 0; i < attempt && delay < capMs; i++) delay *= 2;
@@ -807,7 +845,7 @@ export const reliability = {
 
 export const observability = {
   inc(name: string, delta = 1): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const [n, nLen] = encPair(name);
       return Number(lib.yatta_metric_inc(n, nLen, big(delta)));
@@ -817,7 +855,7 @@ export const observability = {
     return value;
   },
   get(name: string): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const n = enc(name);
       return Number(lib.yatta_metric_get(n, BigInt(n.length)));
@@ -825,7 +863,7 @@ export const observability = {
     return jsCounters.get(name) ?? 0;
   },
   observe(name: string, value: number): void {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const [n, nLen] = encPair(name);
       lib.yatta_histogram_observe(n, nLen, value);
@@ -836,7 +874,7 @@ export const observability = {
     jsHistograms.set(name, h);
   },
   histogram(name: string): { count: number; sum: number; min: number; max: number; avg: number } | null {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const n = enc(name);
       const out = new Uint8Array(256);
@@ -854,7 +892,7 @@ export const observability = {
 export function httpParse(head: string): {
   method: string; path: string; headerCount: number; contentLength: number;
 } | null {
-  const lib = loadZig();
+  const lib = loadZig(false);
   if (lib) {
     const h = enc(head);
     const out = out4k;
@@ -929,7 +967,7 @@ export const beatLane = {
 
 export const nativeBatch = {
   cacheGetMany(keys: string[]): (string | null)[] {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const k = enc(keys.join("\n"));
       let out: Uint8Array = out256k;
@@ -946,7 +984,7 @@ export const nativeBatch = {
     return keys.map((key) => nativeCache.get(key));
   },
   cacheSetMany(pairs: [string, string][], ttlMs = 0): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const p = enc(pairs.map(([k, v]) => `${k}\t${v}`).join("\n"));
       return Number(lib.yatta_cache_set_many(p, BigInt(p.length), BigInt(ttlMs), nowMs()));
@@ -955,7 +993,7 @@ export const nativeBatch = {
     return pairs.length;
   },
   metricIncMany(names: string[], delta = 1): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const n = enc(names.join("\n"));
       return Number(lib.yatta_metric_inc_many(n, BigInt(n.length), BigInt(delta)));
@@ -964,7 +1002,7 @@ export const nativeBatch = {
     return names.length;
   },
   jobPushMany(runAtMs: number, payloads: string[]): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const p = enc(payloads.join("\n"));
       return Number(lib.yatta_job_push_many(BigInt(runAtMs), p, BigInt(p.length)));
@@ -973,7 +1011,7 @@ export const nativeBatch = {
     return payloads.length;
   },
   eventEmitMany(events: [string, string][]): number {
-    const lib = loadZig();
+    const lib = loadZig(false);
     if (lib) {
       const l = enc(events.map(([t, p]) => `${t}\t${p}`).join("\n"));
       return Number(lib.yatta_event_emit_many(l, BigInt(l.length)));

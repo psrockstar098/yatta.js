@@ -10,7 +10,7 @@
  * WebSocket handlers are not supported in this mode: socket events
  * cannot be routed to the worker that opened them.
  */
-import { zigSymbols } from "./index";
+import { zigServerSymbols } from "./index";
 import { NativeServerImpl } from "./server";
 
 declare const self: Worker;
@@ -27,7 +27,7 @@ self.onmessage = async (event: MessageEvent) => {
   if (typeof fetch !== "function") {
     throw new Error(`handler module ${modulePath} must export fetch`);
   }
-  const lib = zigSymbols();
+  const lib = zigServerSymbols();
   if (!lib) throw new Error("Zig native library unavailable in handler worker");
   // Constructor starts the poll/dispatch loop for this worker.
   new NativeServerImpl(lib, BigInt(handle), port, hostname, { fetch, pointerDispatch: false });

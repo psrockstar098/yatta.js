@@ -3114,6 +3114,38 @@ const Loop = struct {
         server.item_pool_mutex.unlock();
         self.release_local.clearRetainingCapacity();
     }
+    /// Burst over (loop thread, idle iteration): destroy cached
+    /// items past a warm minimum and free list capacities sized
+    /// by the burst (conns list alone holds 3000 pointers after
+    /// an idle-connection flood). Everything regrows on demand.
+    fn trimIdle(self: *Loop) void {
+        while (self.item_cache_len > 8) {
+            self.item_cache_len -= 1;
+            const item = self.item_cache[self.item_cache_len].?;
+            self.item_cache[self.item_cache_len] = null;
+            // Cached items own their slot; return it exactly once.
+            if (item.slot_owned) {
+                item.slot_owned = false;
+                if (self.server.slotPtr(item.slot)) |cell| {
+                    if (cell.load(.acquire) == @intFromPtr(item)) cell.store(0, .release);
+                }
+                self.server.item_pool_mutex.lock();
+                self.server.slot_free.append(galloc, item.slot) catch {};
+                self.server.item_pool_mutex.unlock();
+            }
+            item.destroy();
+        }
+        if (self.conns.capacity > 256 and self.conns.items.len < self.conns.capacity / 4)
+            self.conns.shrinkAndFree(galloc, self.conns.items.len);
+        if (self.pending_local.items.len == 0) self.pending_local.clearAndFree(galloc);
+        if (self.release_local.items.len == 0) self.release_local.clearAndFree(galloc);
+        if (self.fresh_local.items.len == 0) self.fresh_local.clearAndFree(galloc);
+        if (self.done_local.items.len == 0) self.done_local.clearAndFree(galloc);
+        self.mutex.lock();
+        if (self.fresh.items.len == 0) self.fresh.clearAndFree(galloc);
+        if (self.done.items.len == 0) self.done.clearAndFree(galloc);
+        self.mutex.unlock();
+    }
     fn queueDoneQuiet(self: *Loop, conn: *Conn) void {
         if (conn.done_queued.swap(true, .acq_rel)) return;
         conn.retain();
@@ -3987,7 +4019,7 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
         const now = std.Io.Clock.real.now(server.io).toMilliseconds();
         server.coarse_ms.store(now, .monotonic);
         if ((now - loop.earliest_ms > @as(i64, @intCast(server.idle_ms))) or
-            (now - loop.earliest_ms > 2000 and now - loop.last_scan_ms > 1000))
+            (now - loop.earliest_ms > 500 and now - loop.last_scan_ms > 250))
         {
             loop.last_scan_ms = now;
             loop.earliest_ms = std.math.maxInt(i64);
@@ -4004,11 +4036,13 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                 {
                     loopDestroy(loop, conn); // swap-removes at i
                 } else {
-                    // Idle >2s: drop retained per-conn buffers so
-                    // thousands of held sockets track live state,
-                    // not their historical peak (realloc on reuse).
+                    // Idle >500ms: drop retained per-conn buffers
+                    // so thousands of held sockets track live
+                    // state, not their historical peak (realloc
+                    // on reuse; a held socket's next request pays
+                    // one small alloc, not a resident buffer).
                     if (conn.waiting == null and conn.stream_item == null and
-                        now - conn.last_active_ms > 2000)
+                        now - conn.last_active_ms > 500)
                     {
                         if (conn.out.capacity > 0 and conn.out_off >= conn.out.items.len) {
                             conn.out.clearAndFree(galloc);
@@ -4038,8 +4072,9 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
         // Idle iterations only: trimming mid-load walks the heap
         // and munmaps pages the next burst re-faults, which lands
         // directly in p99. Idle epoll timeouts still trim ~1/s.
-        if (epoll_n <= 0 and now - loop.last_trim_ms > 1000) {
+        if (epoll_n <= 0 and now - loop.last_trim_ms > 250) {
             loop.last_trim_ms = now;
+            loop.trimIdle();
             _ = malloc_trim(0);
         }
     }
@@ -5366,15 +5401,29 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
 /// Pool items above the minimum are destroyed outside the lock.
 pub export fn yatta_server_trim(handle: i64) i32 {
     const server = getServer(handle) orelse return -1;
-    var excess: [96]*Item = undefined;
+    var excess: [120]*Item = undefined;
     var n_excess: usize = 0;
     server.item_pool_mutex.lock();
-    while (server.item_pool.items.len > 32 and n_excess < excess.len) {
+    while (server.item_pool.items.len > 8 and n_excess < excess.len) {
         excess[n_excess] = server.item_pool.pop().?;
         n_excess += 1;
     }
+    if (server.slot_free.capacity > 256)
+        server.slot_free.shrinkAndFree(galloc, server.slot_free.items.len);
+    if (server.item_pool.capacity > 256)
+        server.item_pool.shrinkAndFree(galloc, server.item_pool.items.len);
     server.item_pool_mutex.unlock();
     for (excess[0..n_excess]) |item| item.destroy();
+    // Burst-sized queue capacities return too (empty at idle;
+    // a non-empty queue is live work and keeps its storage).
+    server.pending_mutex.lock();
+    if (server.pending.items.len == 0) server.pending.clearAndFree(galloc);
+    if (server.pending_spare.items.len == 0) server.pending_spare.clearAndFree(galloc);
+    if (server.ptr_ws.items.len == 0) server.ptr_ws.clearAndFree(galloc);
+    server.pending_mutex.unlock();
+    server.idle_mutex.lock();
+    if (server.idle_queue.items.len == 0) server.idle_queue.clearAndFree(galloc);
+    server.idle_mutex.unlock();
     if (builtin.os.tag == .linux) _ = malloc_trim(0);
     return @intCast(n_excess);
 }

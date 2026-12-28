@@ -6,6 +6,25 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: RSS idle release + server-only FFI
+- Idle release now frees burst-sized JS state before the idle
+  GC (parse/head/response caches, last-seen copies, 256KiB poll
+  and grown response buffers shrink first), Zig loop trim
+  destroys cached items past 8 and frees burst-sized list
+  capacities, held-connection buffers drop after 500ms idle
+  (was 2s), and the server dlopens only its 13 FFI symbols
+  instead of the full 46-symbol native pack (full pack loads
+  lazily if another native API is used). ReleaseSmall and
+  minor-GC cadence sweeps were measured and rejected (RSS no
+  gain, CPU worse / noise). Big bench, alternating rounds,
+  0 errors, VM noisy: dynamic ~30.6k rps c=1000, 27.8-30.8k
+  c=2000, echo 27.6-29.5k, CPU 5.23/5.45s, RSS 48.4/48.9MB;
+  Bun.serve 31.1-31.8k, 30.3-30.7k, echo 28.1-29.1k, CPU
+  5.29/5.43s, RSS 41.8/41.9MB. RSS gap ~7MB remains (JSC
+  arena/code-cache + native lib pages vs Bun native objects,
+  read after serve churn, before idle release). 1-2x in all
+  NOT reached; loop continues.
+
 ### Improved — native dynamic lane: RSS trim
 - Idle GC fires after 120ms of quiet (was 1s,
   `YATTA_NATIVE_IDLE_GC_MS` overrides) and calls new

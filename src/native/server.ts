@@ -19,7 +19,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { zigSymbols } from "./index";
+import { zigServerSymbols } from "./index";
 
 export interface FastRouteResponse {
   status?: number;
@@ -296,7 +296,7 @@ export class NativeServerImpl implements NativeServer {
   readonly native = true;
   readonly fallbackReason = null;
   readonly url: URL;
-  private lib: NonNullable<ReturnType<typeof zigSymbols>>;
+  private lib: NonNullable<ReturnType<typeof zigServerSymbols>>;
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
@@ -378,7 +378,7 @@ export class NativeServerImpl implements NativeServer {
   }
 
   constructor(
-    lib: NonNullable<ReturnType<typeof zigSymbols>>,
+    lib: NonNullable<ReturnType<typeof zigServerSymbols>>,
     handle: bigint,
     readonly port: number,
     readonly hostname: string,
@@ -519,18 +519,39 @@ export class NativeServerImpl implements NativeServer {
           // heapTotal stay under the old thresholds while JSC
           // arena/code-cache anon pages (the RSS gap vs Bun,
           // whose runtime GCs on idle itself) never return.
+          // Release burst-sized JS state BEFORE the GC, or the
+          // collector cannot return its pages: parse/head caches
+          // (up to 512+256+128 entries), last-seen byte copies,
+          // and the 256KiB poll / grown response buffers. All
+          // rebuild lazily on the next request; keep-alive fleets
+          // re-warm in one batch.
+          this.headCache.clear();
+          this.respHeadCache.clear();
+          this.singleHeadCache.clear();
+          this.rawHeadCache.clear();
+          this.lastHeadBytes = null;
+          this.lastHeadParsed = null;
+          this.lastTargetBytes = null;
+          this.lastPeerBytes = null;
+          this.lastRespHead = "";
+          this.lastRespHeadBytes = null;
+          this.lastSingleCt = null;
+          this.lastSingleHead = "";
+          this.lastRaw = null;
+          this.lastRawCandidate = "";
+          if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
+          if (this.respCount > 0) this.flushResponses();
+          if (this.respBuf.length > 32768) {
+            this.respBuf = new Uint8Array(32768);
+            this.respView = new DataView(this.respBuf.buffer); this.resp32 = new Uint32Array(this.respBuf.buffer);
+            this.respLen = 4;
+          }
           if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(process.memoryUsage()));
           (globalThis as any).Bun?.gc?.(true);
           // Native side too: shrink item pool + malloc_trim so
           // freed conn/item pages return to the OS with the heap.
           try { (this.lib as any).yatta_server_trim?.(this.handle); } catch {}
           if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc-after]", JSON.stringify(process.memoryUsage()));
-          if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
-          if (this.respBuf.length > 32768 && this.respCount === 0) {
-            this.respBuf = new Uint8Array(32768);
-            this.respView = new DataView(this.respBuf.buffer); this.resp32 = new Uint32Array(this.respBuf.buffer);
-            this.respLen = 4;
-          }
         }
         await new Promise((r) => setImmediate(r));
         continue;
@@ -1349,7 +1370,7 @@ function fastRouteParts(r: FastRouteResponse): { status: number; head: string; b
 }
 
 function installFastRoutes(
-  lib: NonNullable<ReturnType<typeof zigSymbols>>,
+  lib: NonNullable<ReturnType<typeof zigServerSymbols>>,
   handle: bigint,
   routes: Record<string, FastRouteResponse>,
 ): void {
@@ -1552,7 +1573,7 @@ function wrapBunServer(server: any, reason: string): NativeServer {
 export function nativeServe(opts: NativeServeOptions): NativeServer {
   const mode = opts.native ?? (process.env.YATTA_NATIVE === "off" ? "off" : "auto");
   if (mode === "off") return bunFallback(opts, "native server off");
-  const lib = zigSymbols();
+  const lib = zigServerSymbols();
   if (!lib || typeof lib.yatta_server_start !== "function") {
     if (mode === "required") throw new Error("yatta native server required but Zig library unavailable");
     return bunFallback(opts, "Zig native library unavailable");
