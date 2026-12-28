@@ -137,13 +137,13 @@ Full method and results: [BENCHMARKS.md](BENCHMARKS.md).
 <!-- BENCHMARKS:START -->
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
-| Yatta     |     120,505 |     1.00x |     7% | 0.92ms | 1.30ms | 1.60ms |
-| Raw Bun   |     142,145 |     1.18x |     5% | 0.79ms | 0.89ms | 1.44ms |
-| Hono      |     126,797 |     1.05x |     7% | 0.89ms | 1.06ms | 1.52ms |
-| Elysia    |     137,317 |     1.14x |     4% | 0.80ms | 1.10ms | 1.46ms |
-| Express   |      67,569 |     0.56x |     3% | 1.51ms | 2.47ms | 3.71ms |
-| Fastify   |      87,800 |     0.73x |    10% | 1.21ms | 2.03ms | 2.54ms |
-| Koa       |      70,974 |     0.59x |     5% | 1.45ms | 2.34ms | 3.13ms |
+| Yatta     |      72,632 |     1.00x |     5% | 1.53ms | 1.93ms | 2.38ms |
+| Raw Bun   |      70,566 |     0.97x |    14% | 1.34ms | 3.06ms | 3.18ms |
+| Hono      |      75,570 |     1.04x |     5% | 1.43ms | 2.01ms | 2.74ms |
+| Elysia    |      73,443 |     1.01x |     4% | 1.35ms | 2.33ms | 3.24ms |
+| Express   |      39,388 |     0.54x |    13% | 2.59ms | 4.15ms | 5.22ms |
+| Fastify   |      53,983 |     0.74x |    13% | 1.95ms | 3.09ms | 3.68ms |
+| Koa       |      43,306 |     0.60x |    21% | 2.33ms | 3.89ms | 4.87ms |
 <!-- BENCHMARKS:END -->
 
 DB benchmark (2026-12-11, shared VM under load — compare ordering, not
