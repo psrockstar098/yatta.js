@@ -6,6 +6,26 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native epoll event-loop server (Linux plain HTTP)
+- Plain HTTP moved from worker-per-connection to epoll loops:
+  accept/read/parse/fast-route write inline, dynamic requests
+  batch to JS with 300µs/64-item accumulation, one eventfd wake
+  per response batch, streaming pumped from the loop,
+  WS-upgrade/chunked/TLS hand off to lazily-spawned workers.
+- Retained item copy buffers (zero steady-state malloc), libc
+  allocator + malloc_trim, idle JS GC, TCP_QUICKACK/BUSY_POLL,
+  contiguous fast-route responses, JS dispatch without
+  async-function layers, text-body encodeInto fast path.
+- `handlerWorkers`/`handlerModule`: parallel JS handler threads
+  sharing the Zig queue (no WebSocket handlers in that mode).
+- App `/healthz` is now a Zig fast route.
+- Fast routes gained `echo: true` (reflect request body in Zig).
+- Big bench median-of-3: fast lane 40.4k/36.3k rps c=1000/2000
+  vs Bun.serve 37.1k/35.7k, echo 38.3k vs 38.4k, CPU 4.43s vs
+  4.81s, RSS 37.9MB vs 39.3MB, idle 3,000 served 0.15s vs
+  0.11s; dynamic JS lane 32.6k/31.7k, echo 29.2k, CPU 6.59s,
+  RSS 57.8MB — Bun still wins the dynamic lane and idle serve.
+
 ### Improved — native AI-Studio checklist wave (locks, sharing, churn, queues)
 - Lock contention: fast routes are RCU (atomic table pointer, no
   lock per hit); inflight map sharded 16 ways; ws/streams locks

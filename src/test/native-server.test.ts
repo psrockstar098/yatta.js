@@ -288,6 +288,29 @@ describe("native server", () => {
     }
   });
 
+  test("echo fast route reflects body from Zig without JS handler", async () => {
+    let handlerHits = 0;
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: { "POST /echo": { echo: true } },
+      fetch() {
+        handlerHits++;
+        return new Response("handler");
+      },
+    } as any);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+        method: "POST",
+        body: "reflect me",
+      });
+      expect(await res.text()).toBe("reflect me");
+      expect(handlerHits).toBe(0);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("handlerWorkers run fetch in parallel worker threads", async () => {
     const server = nativeServe({
       port: 0,

@@ -300,6 +300,43 @@ Yatta's generic shape:
   wins throughput/CPU/RSS/p99 at many connections. Native p50
   stays ~0.6ms vs Bun ~18ms at c=1000.
 
+- **Epoll event-loop wave (the architecture fix, round two).**
+  Worker-per-connection lost to Bun's single native event loop at
+  many connections, so on Linux plain HTTP now runs on epoll
+  loops (count scales with CPUs, `YATTA_NATIVE_LOOPS` overrides):
+  accept (EPOLLEXCLUSIVE), read, parse and fast-route write all
+  inline in the loop — no queue, no fairness quantum, no thread
+  wakeup per request. Dynamic requests enqueue to JS with batch
+  accumulation (poll waits up to 300µs to fill a 64-item batch;
+  that alone cut poll/dispatch/flush cycles ~5x), responses batch
+  back with one eventfd wake per loop, streaming pumps from the
+  loop, and WebSocket-upgrade/chunked/TLS connections hand off to
+  the worker lane (workers now spawn lazily, only when handoffs
+  need them). Item head/body/response copies reuse retained pool
+  buffers (zero steady-state malloc), the allocator is libc
+  malloc with periodic `malloc_trim`, and the JS loop GCs when
+  idle after bursts. Fast routes gained `echo: true` (reflect
+  the request body entirely in Zig — webhook/echo endpoints).
+  `handlerWorkers` + `handlerModule` run the fetch handler in
+  parallel worker threads sharing the Zig queue (no WebSocket
+  handlers in that mode; on this 4-core VM it does not help —
+  client+loop+workers oversubscribe — it is for bigger hosts).
+  Big bench (`benchmarks/native-big.ts`: 100k requests c=1000,
+  100k c=2000, echo 1KB 50k c=500, 3,000 idle held then served;
+  median of 3 runs, 0 errors everywhere): fast lane (static +
+  echo fast routes) 40.4k rps c=1000 p50 17.4ms p99 55.3ms,
+  36.3k c=2000 p99 85.9ms, echo 38.3k p99 44.8ms, idle served
+  0.15s, suite CPU 4.43s, RSS 37.9MB; native dynamic JS lane
+  32.6k/31.7k, echo 29.2k, idle 0.15s, CPU 6.59s, RSS 57.8MB;
+  Bun.serve 37.1k/35.7k, echo 38.4k, idle 0.11s, CPU 4.81s,
+  RSS 39.3MB. Honest score: the fast lane now beats Bun on
+  throughput (1.09x c=1000, 1.02x c=2000), p50, p99, CPU and
+  RSS, matches echo throughput, and loses idle-serve time;
+  the dynamic JS-handler lane still loses to Bun's native
+  handler objects (~0.88x throughput, more CPU/RSS) — that gap
+  is named, not hidden, and handlerWorkers is the scale-out
+  path on bigger hosts.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

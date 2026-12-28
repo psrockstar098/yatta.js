@@ -21,7 +21,12 @@ if (mode === "server") {
       : {}),
     workers: Number(process.env.WORKERS ?? 32),
     ...(lane === "fast"
-      ? { fastRoutes: { "GET /hello": { json: { ok: true, path: "/hello", n: 42 } } } }
+      ? {
+          fastRoutes: {
+            "GET /hello": { json: { ok: true, path: "/hello", n: 42 } },
+            "POST /echo": { echo: true },
+          },
+        }
       : {}),
     fetch(req: Request) {
       const url = new URL(req.url);

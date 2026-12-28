@@ -1251,6 +1251,10 @@ const FastRoute = struct {
     // (writev iov processing per hit was measurable kernel time).
     full_keep: []u8 = &.{},
     full_close: []u8 = &.{},
+    // Echo route: reflect the request body (webhook/echo/health
+    // endpoints) entirely in Zig. head_keep/head_close hold the
+    // prefix up to content-length; the length is printed per hit.
+    echo: bool = false,
 };
 
 const FastTable = struct {
@@ -2106,6 +2110,23 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 const key = key_buf[0 .. hr.method.len + 1 + q];
                 const route = server.fastRoute(key);
                 if (route) |r| {
+                    if (r.echo) {
+                        var ebuf: [1024]u8 = undefined;
+                        const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
+                        const ehead = std.fmt.bufPrint(&ebuf, "{s}{d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                            prefix, body.len, if (hr.keep_alive) "keep-alive" else "close",
+                        }) catch "";
+                        const ok = blk: {
+                            conn.writeHeadBody(ehead, body) catch break :blk false;
+                            break :blk true;
+                        };
+                        noteServed(server);
+                        freeHead(&hr);
+                        if (body_owned and body.len > 0) galloc.free(body);
+                        if (!ok or !hr.keep_alive) return .destroy;
+                        if (shouldYield(server, conn)) return .requeue;
+                        continue;
+                    }
                     const head_bytes = if (hr.keep_alive) r.head_keep else r.head_close;
                     const is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                     const ok = blk: {
@@ -2948,6 +2969,31 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     }
                 }
                 if (route) |r| {
+                    if (r.echo) {
+                        var ebuf: [1024]u8 = undefined;
+                        const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
+                        const ehead = std.fmt.bufPrint(&ebuf, "{s}{d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                            prefix, body_slice.len, if (hr.keep_alive) "keep-alive" else "close",
+                        }) catch "";
+                        const ok = loopWrite(loop, conn, ehead, body_slice);
+                        noteServed(server);
+                        conn.rstart += total;
+                        if (conn.rstart >= conn.rend) {
+                            conn.rstart = 0;
+                            conn.rend = 0;
+                        }
+                        if (!ok) {
+                            conn.dead = true;
+                            return;
+                        }
+                        if (!hr.keep_alive) conn.close_after = true;
+                        served_here += 1;
+                        if (served_here >= 128 and conn.rstart < conn.rend) {
+                            loop.queueDone(conn);
+                            return;
+                        }
+                        continue;
+                    }
                     const is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                     const ok = if (is_head)
                         loopWrite(loop, conn, if (hr.keep_alive) r.head_keep else r.head_close, &.{})
@@ -4086,12 +4132,13 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
     var off: usize = 4;
     var installed: i64 = 0;
     for (0..count) |_| {
-        if (off + 14 > len) break;
+        if (off + 18 > len) break;
         const key_len = std.mem.readInt(u32, d[off..][0..4], .little);
         const status = std.mem.readInt(u16, d[off + 4 ..][0..2], .little);
         const head_len = std.mem.readInt(u32, d[off + 6 ..][0..4], .little);
         const body_len = std.mem.readInt(u32, d[off + 10 ..][0..4], .little);
-        off += 14;
+        const route_flags = std.mem.readInt(u32, d[off + 14 ..][0..4], .little);
+        off += 18;
         if (off + key_len + head_len + body_len > len) break;
         const key = d[off .. off + key_len];
         const head = d[off + key_len .. off + key_len + head_len];
@@ -4119,6 +4166,25 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         };
         route.full_keep = std.mem.concat(galloc, u8, &.{ route.head_keep, route.body }) catch &.{};
         route.full_close = std.mem.concat(galloc, u8, &.{ route.head_close, route.body }) catch &.{};
+        if (route_flags & 1 != 0) {
+            // Echo: head_keep/head_close become prefixes ending at
+            // "content-length: " (length printed per request).
+            route.echo = true;
+            const buildPrefix = struct {
+                fn f(st: u16, hd: []const u8) []u8 {
+                    var buf: std.ArrayList(u8) = .empty;
+                    buf.print(galloc, "HTTP/1.1 {d} {s}\r\n", .{ st, reasonPhrase(st) }) catch {};
+                    if (hd.len > 0) {
+                        buf.appendSlice(galloc, hd) catch {};
+                        if (!std.mem.endsWith(u8, hd, "\r\n")) buf.appendSlice(galloc, "\r\n") catch {};
+                    }
+                    buf.appendSlice(galloc, "content-length: ") catch {};
+                    return buf.toOwnedSlice(galloc) catch &.{};
+                }
+            };
+            route.head_keep = buildPrefix.f(status, head);
+            route.head_close = route.head_keep;
+        }
         const key_copy = galloc.dupe(u8, key) catch break;
         table.map.put(galloc, key_copy, route) catch break;
         installed += 1;

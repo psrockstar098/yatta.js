@@ -26,6 +26,9 @@ export interface FastRouteResponse {
   headers?: Record<string, string>;
   body?: string | Uint8Array;
   json?: unknown;
+  /** Reflect the request body back entirely in Zig (echo/webhook
+   *  endpoints): zero JS per hit, like a static fast route. */
+  echo?: boolean;
 }
 
 export interface NativeServeOptions {
@@ -783,9 +786,10 @@ function installFastRoutes(
 ): void {
   const entries = Object.entries(routes).map(([key, r]) => ({
     key: encoder.encode(key),
+    echo: r.echo === true,
     ...fastRouteParts(r),
   }));
-  const total = entries.reduce((n, e) => n + 14 + e.key.length + encoder.encode(e.head).length + e.body.length, 4);
+  const total = entries.reduce((n, e) => n + 18 + e.key.length + encoder.encode(e.head).length + e.body.length, 4);
   const buf = new Uint8Array(total);
   const view = new DataView(buf.buffer);
   view.setUint32(0, entries.length, true);
@@ -796,7 +800,8 @@ function installFastRoutes(
     view.setUint16(off + 4, e.status, true);
     view.setUint32(off + 6, head.length, true);
     view.setUint32(off + 10, e.body.length, true);
-    off += 14;
+    view.setUint32(off + 14, (e as any).echo ? 1 : 0, true);
+    off += 18;
     buf.set(e.key, off); off += e.key.length;
     buf.set(head, off); off += head.length;
     buf.set(e.body, off); off += e.body.length;
@@ -815,6 +820,11 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
     tls: opts.tls,
     fetch: (req: Request, srv: any) => {
       const fast = opts.fastRoutes?.[`${req.method} ${new URL(req.url).pathname}`];
+      if (fast?.echo) {
+        return req.arrayBuffer().then(
+          (ab) => new Response(ab, { status: fast.status ?? 200, headers: fast.headers }),
+        ) as any;
+      }
       if (fast) {
         const { status, head, body } = fastRouteParts(fast);
         const headers: Record<string, string> = {};
