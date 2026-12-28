@@ -107,12 +107,12 @@ export interface NativeServer {
 }
 
 const encoder = new TextEncoder();
-function internMethod(a: Uint8Array): string {
-  if (a.length === 3 && a[0] === 71 && a[1] === 69 && a[2] === 84) return "GET";
-  if (a.length === 4 && a[0] === 80 && a[1] === 79 && a[2] === 83 && a[3] === 84) return "POST";
-  if (a.length === 3 && a[0] === 80 && a[1] === 85 && a[2] === 84) return "PUT";
-  if (a.length === 4 && a[0] === 72 && a[1] === 69 && a[2] === 65 && a[3] === 68) return "HEAD";
-  return decoder.decode(a);
+function internMethod(buf: Uint8Array, off: number, len: number): string {
+  if (len === 3 && buf[off] === 71 && buf[off + 1] === 69 && buf[off + 2] === 84) return "GET";
+  if (len === 4 && buf[off] === 80 && buf[off + 1] === 79 && buf[off + 2] === 83 && buf[off + 3] === 84) return "POST";
+  if (len === 3 && buf[off] === 80 && buf[off + 1] === 85 && buf[off + 2] === 84) return "PUT";
+  if (len === 4 && buf[off] === 72 && buf[off + 1] === 69 && buf[off + 2] === 65 && buf[off + 3] === 68) return "HEAD";
+  return decoder.decode(buf.subarray(off, off + len));
 }
 const decoder = new TextDecoder();
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -121,6 +121,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const EMPTY_BODY = new Uint8Array(0);
 
 interface PendingUpgrade {
   id: bigint;
@@ -155,7 +156,7 @@ export class NativeServerImpl implements NativeServer {
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
-  private pollBuf = new Uint8Array(512 * 1024);
+  private pollBuf = new Uint8Array(256 * 1024);
   private peers = new WeakMap<Request, string>();
   private upgrades = new WeakMap<Request, PendingUpgrade>();
   private sockets = new Map<bigint, NativeWebSocketImpl>();
@@ -171,17 +172,40 @@ export class NativeServerImpl implements NativeServer {
   private flushScheduled = false;
   // Repeated request heads (keep-alive clients) parse once. Key is the
   // raw head; credential-bearing heads are never cached.
-  private headCache = new Map<string, { headers: Record<string, string>; host: string; wsKey: string }>();
+  private headCache = new Map<string, { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string }>();
   // Last-seen raw bytes -> decoded/parsed: keep-alive clients repeat
   // the identical head/target/peer every request; byte-compare is
   // cheaper than three TextDecoder calls + a Map hash of the head.
   private lastHeadBytes: Uint8Array | null = null;
-  private lastHeadParsed: { headers: Record<string, string>; host: string; wsKey: string } | null = null;
+  private lastHeadParsed: { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } | null = null;
+  private lastUrlScheme = "";
+  private lastUrlHost = "";
+  private lastUrlTarget = "";
+  private lastUrl = "";
   private lastTargetBytes: Uint8Array | null = null;
   private lastTarget = "";
   private lastPeerBytes: Uint8Array | null = null;
   private lastPeer = "";
   private respHeadCache = new Map<string, Uint8Array>();
+  private lastRespHead = "";
+  private lastRespHeadBytes: Uint8Array | null = null;
+  private respHeadBytes(head: string): Uint8Array {
+    if (head === this.lastRespHead && this.lastRespHeadBytes) return this.lastRespHeadBytes;
+    let bytes = this.respHeadCache.get(head);
+    if (!bytes) {
+      bytes = encoder.encode(head);
+      if (head.length < 1024) {
+        if (this.respHeadCache.size >= 256) {
+          const oldest = this.respHeadCache.keys().next().value;
+          if (oldest !== undefined) this.respHeadCache.delete(oldest);
+        }
+        this.respHeadCache.set(head, bytes);
+      }
+    }
+    this.lastRespHead = head;
+    this.lastRespHeadBytes = bytes;
+    return bytes;
+  }
 
   constructor(
     lib: NonNullable<ReturnType<typeof zigSymbols>>,
@@ -204,7 +228,7 @@ export class NativeServerImpl implements NativeServer {
   }
 
   requestIP(req: Request) {
-    const address = this.peers.get(req);
+    const address = (req as any).__yattaPeer as string | undefined;
     if (!address) return null;
     return { address, port: 0, family: address.includes(":") ? "IPv6" : "IPv4" };
   }
@@ -274,7 +298,7 @@ export class NativeServerImpl implements NativeServer {
 
   private lastGcMs = 0;
   private prof = process.env.YATTA_NATIVE_PROFILE
-    ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0 }
+    ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0, reqMs: 0, handlerMs: 0, finishMs: 0, textWallMs: 0 }
     : null;
 
   private async loop(): Promise<void> {
@@ -323,28 +347,45 @@ export class NativeServerImpl implements NativeServer {
     const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const count = view.getUint32(0, true);
     let off = 4;
+    // Batch-local dedupe mirrors the Zig poll serializer: flags
+    // bit2/3/4 mean head/target/peer identical to the previous
+    // HTTP item in this batch (bytes omitted).
+    let prevParsed: { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } | null = null;
+    let prevTarget = "";
+    let prevPeer = "";
     for (let i = 0; i < count; i++) {
-      const kind = buf[off];
-      const flags = buf[off + 1];
-      const id = view.getBigUint64(off + 2, true);
+      const kind = buf[off]!;
+      const flags = buf[off + 1]!;
       const aLen = view.getUint32(off + 10, true);
       const bLen = view.getUint32(off + 14, true);
       const cLen = view.getUint32(off + 18, true);
       const headLen = view.getUint32(off + 22, true);
       const bodyLen = view.getUint32(off + 26, true);
-      off += 30;
-      const a = buf.subarray(off, off + aLen); off += aLen;
-      const b = buf.subarray(off, off + bLen); off += bLen;
-      const c = buf.subarray(off, off + cLen); off += cLen;
-      const head = buf.subarray(off, off + headLen); off += headLen;
-      // No copy: HTTP body is consumed synchronously by the Request
-      // constructor during dispatch; WS payloads are copied/decoded
-      // synchronously by the event handler.
-      const body = buf.subarray(off, off + bodyLen); off += bodyLen;
+      const aOff = off + 30;
+      const bOff = aOff + aLen;
+      const cOff = bOff + bLen;
+      const headOff = cOff + cLen;
+      const bodyOff = headOff + headLen;
+      off = bodyOff + bodyLen;
       if (kind === 1) {
-        this.handleHttp(id, flags!, internMethod(a), this.decodeCached(b, "target"), this.decodeCached(c, "peer"), head, body);
+        const id = view.getBigUint64(aOff - 28, true);
+        const target = flags & 8 ? prevTarget : this.decodeCached(buf.subarray(bOff, bOff + bLen), "target");
+        const peer = flags & 16 ? prevPeer : this.decodeCached(buf.subarray(cOff, cOff + cLen), "peer");
+        prevTarget = target;
+        prevPeer = peer;
+        prevParsed = this.handleHttp(
+          id,
+          flags,
+          internMethod(buf, aOff, aLen),
+          target,
+          peer,
+          flags & 4 ? null : buf.subarray(headOff, headOff + headLen),
+          bodyLen > 0 ? buf.subarray(bodyOff, bodyOff + bodyLen) : EMPTY_BODY,
+          flags & 4 ? prevParsed : null,
+        );
       } else {
-        this.handleWsEvent(kind!, flags!, id, body);
+        const id = view.getBigUint64(aOff - 28, true);
+        this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
       }
     }
   }
@@ -391,16 +432,21 @@ export class NativeServerImpl implements NativeServer {
     method: string,
     target: string,
     peer: string,
-    headBytes: Uint8Array,
+    headBytes: Uint8Array | null,
     body: Uint8Array,
-  ): void {
+    preParsed: { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } | null,
+  ): { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } {
+    const profT0 = this.prof ? performance.now() : 0;
     const isTls = (flags & 1) !== 0;
     const isUpgrade = (flags & 2) !== 0;
-    let cached =
-      this.lastHeadBytes !== null && bytesEqual(this.lastHeadBytes, headBytes)
-        ? this.lastHeadParsed ?? undefined
-        : undefined;
-    const rawHead = cached ? "" : decoder.decode(headBytes);
+    let cached = preParsed ?? undefined;
+    if (!cached && headBytes !== null) {
+      cached =
+        this.lastHeadBytes !== null && bytesEqual(this.lastHeadBytes, headBytes)
+          ? this.lastHeadParsed ?? undefined
+          : undefined;
+    }
+    const rawHead = cached || headBytes === null ? "" : decoder.decode(headBytes);
     if (!cached) cached = this.headCache.get(rawHead);
     if (!cached) {
       const headers: Record<string, string> = {};
@@ -417,10 +463,10 @@ export class NativeServerImpl implements NativeServer {
         if (name === "content-length" || name === "transfer-encoding" || name === "connection") continue;
         headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
       }
-      cached = { headers, host, wsKey };
+      cached = { headers, headersInst: new Headers(headers), host, wsKey };
       const sensitive = "authorization" in headers || "cookie" in headers;
       if (!sensitive) {
-        this.lastHeadBytes = headBytes.slice();
+        this.lastHeadBytes = headBytes!.slice();
         this.lastHeadParsed = cached;
       }
       if (!sensitive && rawHead.length < 4096) {
@@ -431,26 +477,39 @@ export class NativeServerImpl implements NativeServer {
         this.headCache.set(rawHead, cached);
       }
     }
-    const { headers, host, wsKey } = cached;
+    const { headersInst, host, wsKey } = cached;
     const scheme = isTls ? "https" : "http";
-    const url = target.startsWith("http://") || target.startsWith("https://")
-      ? target
-      : `${scheme}://${host}${target.startsWith("/") ? target : `/${target}`}`;
+    // Keep-alive clients repeat scheme+host+target: cache the built
+    // URL string (Request still parses it, we skip the template).
+    let url: string;
+    if (scheme === this.lastUrlScheme && host === this.lastUrlHost && target === this.lastUrlTarget) {
+      url = this.lastUrl;
+    } else {
+      url = target.startsWith("http://") || target.startsWith("https://")
+        ? target
+        : `${scheme}://${host}${target.startsWith("/") ? target : `/${target}`}`;
+      this.lastUrlScheme = scheme;
+      this.lastUrlHost = host;
+      this.lastUrlTarget = target;
+      this.lastUrl = url;
+    }
     let req: Request;
     try {
       req = new Request(url, {
         method,
-        headers,
+        headers: headersInst,
         body: method === "GET" || method === "HEAD" || body.length === 0 ? undefined : (body as BodyInit),
       });
     } catch {
       this.queueResponse(id, 400, "content-type: text/plain", encoder.encode("bad request"), 0);
-      return;
+      return cached!;
     }
-    this.peers.set(req, peer);
+    (req as any).__yattaPeer = peer;
     if (isUpgrade) {
       (req as any).__yattaUpgrade = { id, data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
     }
+    if (this.prof) this.prof.reqMs += performance.now() - profT0;
+    const profT1 = this.prof ? performance.now() : 0;
     let maybe: Response | Promise<Response> | undefined;
     try {
       maybe = this.opts.fetch(req, this);
@@ -460,6 +519,8 @@ export class NativeServerImpl implements NativeServer {
         : Response.json({ error: "Internal Server Error" }, { status: 500 });
       if (!this.opts.error) logError("[native-server:error]", err);
     }
+    if (this.prof) this.prof.handlerMs += performance.now() - profT1;
+    const profT2 = this.prof ? performance.now() : 0;
     if (maybe !== undefined && !(maybe instanceof Response)) {
       maybe.then(
         (res) => this.finishHttp(id, isUpgrade, req, peer, res),
@@ -471,9 +532,12 @@ export class NativeServerImpl implements NativeServer {
           this.finishHttp(id, isUpgrade, req, peer, res);
         },
       );
-      return;
+      if (this.prof) this.prof.finishMs += performance.now() - profT2;
+      return cached!;
     }
     this.finishHttp(id, isUpgrade, req, peer, maybe);
+    if (this.prof) this.prof.finishMs += performance.now() - profT2;
+    return cached!;
   }
 
   private finishHttp(
@@ -515,10 +579,25 @@ export class NativeServerImpl implements NativeServer {
   private singleHeadCache = new Map<string, string>();
 
   private sendResponse(id: bigint, res: Response): void {
+    // Fast path: single content-type header (Response.json/text),
+    // the overwhelmingly common shape. headers.count is a Bun
+    // extension; fall through to forEach when unavailable.
+    const hcount = (res.headers as any).count as number | undefined;
+    if (hcount === 1 || hcount === 0) {
+      const ct = hcount === 1 ? res.headers.get("content-type") : null;
+      if (hcount === 0 || ct) {
+        const head = ct ? (this.singleHeadCache.get(ct) ?? `content-type: ${ct}`) : "";
+        if (ct && !this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
+          this.singleHeadCache.set(ct, head);
+        this.sendResponseBody(id, res, head, ct ?? "", 0, false);
+        return;
+      }
+    }
     const headLines: string[] = [];
     let contentType = "";
     let declared = 0;
     let hasSetCookie = false;
+    let streamMark = false;
     let headerCount = 0;
     res.headers.forEach((value, name) => {
       headerCount++;
@@ -526,7 +605,7 @@ export class NativeServerImpl implements NativeServer {
       else if (name === "content-length") declared = Number(value) || 0;
       else if (name === "set-cookie") hasSetCookie = true;
       if (name === "content-length" || name === "transfer-encoding" || name === "connection") return;
-      if (name === "x-yatta-stream") return;
+      if (name === "x-yatta-stream") { streamMark = value === "1"; return; }
       headLines.push(`${name}: ${value}`);
     });
     const setCookies = hasSetCookie
@@ -552,10 +631,21 @@ export class NativeServerImpl implements NativeServer {
     } else {
       head = headLines.join("\r\n");
     }
+    this.sendResponseBody(id, res, head, contentType, declared, streamMark);
+  }
+
+  private sendResponseBody(
+    id: bigint,
+    res: Response,
+    head: string,
+    contentType: string,
+    declared: number,
+    streamMark: boolean,
+  ): void {
     const wantStream =
       res.body !== null &&
       (contentType.includes("text/event-stream") ||
-        res.headers.get("x-yatta-stream") === "1" ||
+        streamMark ||
         declared > 1024 * 1024);
     if (!res.body) {
       this.queueResponse(id, res.status, head, new Uint8Array(0), 0);
@@ -569,7 +659,11 @@ export class NativeServerImpl implements NativeServer {
         contentType.startsWith("application/json")
       ) {
         const status = res.status;
-        void res.text().then((text) => this.queueResponseText(id, status, head, text));
+        const textT0 = this.prof ? performance.now() : 0;
+        void res.text().then((text) => {
+          if (this.prof) this.prof.textWallMs += performance.now() - textT0;
+          this.queueResponseText(id, status, head, text);
+        });
       } else {
         const status = res.status;
         void res.arrayBuffer().then((ab) =>
@@ -612,17 +706,7 @@ export class NativeServerImpl implements NativeServer {
   }
 
   private queueResponse(id: bigint, status: number, head: string, body: Uint8Array, flags: number): void {
-    let headBytes = this.respHeadCache.get(head);
-    if (!headBytes) {
-      headBytes = encoder.encode(head);
-      if (head.length < 1024) {
-        if (this.respHeadCache.size >= 256) {
-          const oldest = this.respHeadCache.keys().next().value;
-          if (oldest !== undefined) this.respHeadCache.delete(oldest);
-        }
-        this.respHeadCache.set(head, headBytes);
-      }
-    }
+    const headBytes = this.respHeadBytes(head);
     const recLen = 20 + headBytes.length + body.length;
     if (this.respLen + recLen > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
@@ -654,12 +738,7 @@ export class NativeServerImpl implements NativeServer {
     // Worst-case UTF-8 is 3 bytes per UTF-16 unit for BMP text
     // (surrogate pairs: 4 bytes per 2 units), so reserve 3x and
     // encode straight into the response buffer: no intermediate.
-    let headBytes = this.respHeadCache.get(head);
-    if (!headBytes) {
-      headBytes = encoder.encode(head);
-      if (head.length < 1024 && this.respHeadCache.size < 256)
-        this.respHeadCache.set(head, headBytes);
-    }
+    const headBytes = this.respHeadBytes(head);
     const maxBody = text.length * 3;
     const recMax = 20 + headBytes.length + maxBody;
     if (this.respLen + recMax > this.respBuf.length) {

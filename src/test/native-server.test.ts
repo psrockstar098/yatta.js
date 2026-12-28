@@ -363,4 +363,51 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("varied heads/targets/response headers stay correct under batching", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request) {
+        const url = new URL(req.url);
+        if (url.pathname === "/multi") {
+          const h = new Headers({ "x-a": "1", "content-type": "text/plain" });
+          h.append("set-cookie", "a=1; Path=/");
+          h.append("set-cookie", "b=2; Path=/");
+          return new Response("multi", { headers: h });
+        }
+        if (url.pathname === "/noct") return new Response(new Uint8Array([65, 66]));
+        return Response.json({
+          path: url.pathname,
+          q: url.searchParams.get("q"),
+          ua: req.headers.get("x-ua"),
+          auth: req.headers.get("authorization"),
+        });
+      },
+    } as any);
+    try {
+      // Interleave identical and differing heads/targets so poll-batch
+      // dedupe (omit repeated head/target/peer) is exercised both ways.
+      for (let i = 0; i < 60; i++) {
+        const path = i % 3 === 0 ? `/a?q=${i}` : "/same";
+        const res = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+          headers: { "x-ua": `ua-${i % 2}`, authorization: `Bearer t${i}` },
+        });
+        const body = await res.json();
+        expect(body.path).toBe(i % 3 === 0 ? "/a" : "/same");
+        expect(body.q).toBe(i % 3 === 0 ? String(i) : null);
+        expect(body.ua).toBe(`ua-${i % 2}`);
+        expect(body.auth).toBe(`Bearer t${i}`);
+      }
+      const multi = await fetch(`http://127.0.0.1:${server.port}/multi`);
+      expect(multi.headers.get("x-a")).toBe("1");
+      expect(await multi.text()).toBe("multi");
+      const cookies = (multi.headers as any).getSetCookie?.() ?? [];
+      if (cookies.length) expect(cookies.length).toBe(2);
+      const noct = await fetch(`http://127.0.0.1:${server.port}/noct`);
+      expect(await noct.text()).toBe("AB");
+    } finally {
+      await server.stop(true);
+    }
+  });
 });

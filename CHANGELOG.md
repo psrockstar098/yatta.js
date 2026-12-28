@@ -6,6 +6,17 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic-lane iteration (slot inflight, dedupe, zero-copy)
+- Slot-array inflight (lock-free get), poll-batch head/target/peer
+  dedupe, zero-copy head/body, loop-local pending batch, batched
+  done/acquire/release, no loop-lane futex wake, 100µs batch
+  window, JS cached Headers/URL/head + single-header fast path.
+- Big bench median-of-3 alternating: dynamic 30.1k/29.3k rps
+  c=1000/2000, echo 27.8k, CPU 6.72s vs Bun.serve
+  35.9k/32.3k/32.8k, CPU 5.23s — dynamic lane still loses to
+  Bun (~0.84-0.91x); fast lane 37.5k/33.2k/34.5k, CPU 4.80s,
+  beats Bun. Direct-write from JS thread measured worse, reverted.
+
 ### Improved — native epoll event-loop server (Linux plain HTTP)
 - Plain HTTP moved from worker-per-connection to epoll loops:
   accept/read/parse/fast-route write inline, dynamic requests

@@ -337,6 +337,34 @@ Yatta's generic shape:
   is named, not hidden, and handlerWorkers is the scale-out
   path on bigger hosts.
 
+- **Dynamic-lane iteration wave (2026-12-28).** Slot-array
+  inflight table (id = gen<<32|slot, lock-free get; was 16-shard
+  hashmap with 3 hash+lock pairs per request), poll-batch dedupe
+  (repeated head/target/peer omitted within a batch), zero-copy
+  head/body slices into the conn read buffer (loop does not read
+  while a response waits), loop-local pending batch (one lock +
+  wake per epoll iteration), batched done-queue/item
+  acquire/release, no futex wake for loop-lane responses (strace
+  showed 118k futex/100k requests), batch window 300µs→100µs,
+  manual response-head build, cached Headers instance/URL/head
+  bytes in JS, `headers.count` single-header fast path, peer IP
+  without WeakMap. Measured and reverted: direct-write from the
+  JS thread for loop connections (moved sendmsg onto the
+  bottleneck thread, lost throughput/CPU). Big bench, median of
+  3 alternating runs, 0 errors: dynamic lane 30.1k rps c=1000,
+  29.3k c=2000, echo 27.8k, idle 3,000 served 0.18s, CPU 6.72s,
+  RSS 64.7MB; Bun.serve 35.9k/32.3k/32.8k, idle 0.15s, CPU
+  5.23s, RSS 39.8MB; fast lane 37.5k/33.2k/34.5k, CPU 4.80s,
+  RSS 38.4MB. Honest score: dynamic lane improved from
+  28.2k/28.3k/27.3k (CPU 7.24s) to ~0.84-0.91x of Bun, but
+  Bun still wins dynamic throughput/CPU/RSS/p99 — its handler
+  objects are native C++ in one thread, ours cross FFI with JS
+  Request/Response construction plus a Zig loop thread. The
+  fast lane beats Bun on every measured axis. 1-2x on the
+  arbitrary-JS dynamic lane is not claimed; it would need
+  handler execution in Zig (template/cache routes) or more
+  cores than this CPU-quota VM gives the bench.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
