@@ -3771,7 +3771,6 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
                         const one_q: c_int = 1;
                         _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int)); // TCP_QUICKACK
                 _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
-                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
                         conn.loop = loop;
                         var cev: std.c.epoll_event = .{ .events = EPOLLIN, .data = .{ .ptr = @intFromPtr(conn) } };
                         if (std.c.epoll_ctl(loop.epfd, 1, conn.stream.socket.handle, &cev) == 0) {
@@ -4074,7 +4073,6 @@ fn acceptorMain(server: *Server) void {
                 if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags | 0o4000);
                 const one_q: c_int = 1;
                 _ = std.c.setsockopt(conn.stream.socket.handle, 6, 12, &one_q, @sizeOf(c_int)); // TCP_QUICKACK
-                _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
                         _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
                 const li = server.loop_rr.fetchAdd(1, .monotonic) % server.loop_count;
                 const loop = server.loops[li].?;

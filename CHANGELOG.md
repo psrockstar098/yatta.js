@@ -6,6 +6,13 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: micro-hop removal
+- Sync dispatch batches no longer pay two microtask hops or a
+  redundant flush microtask (async-pending tracking); duplicate
+  TCP_NODELAY setsockopt on accept removed. Big bench median
+  of 3: dynamic ~0.92-0.96x Bun throughput, still losing
+  CPU/RSS/p99 — named, not claimed as a win.
+
 ### Improved — native dynamic lane: single-thread loop, light Request, raw responses
 - Single-thread mode (default on Linux plain HTTP,
   `singleThread: false` / `YATTA_NATIVE_SINGLE=0` restores loop

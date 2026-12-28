@@ -305,6 +305,8 @@ export class NativeServerImpl implements NativeServer {
   private respLen = 4;
   private respCount = 0;
   private flushScheduled = false;
+  private inDispatch = false;
+  private asyncPending = 0;
   // Repeated request heads (keep-alive clients) parse once. Key is the
   // raw head; credential-bearing heads are never cached.
   private headCache = new Map<string, { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string }>();
@@ -488,13 +490,18 @@ export class NativeServerImpl implements NativeServer {
       // microtask hop. Async completions flush via their own
       // scheduled microtask; the awaits let body reads resolve.
       if (this.respCount > 0) this.flushResponses();
-      await Promise.resolve();
-      await Promise.resolve();
-      if (this.respCount > 0) this.flushResponses();
+      // Microtask hops only when an async handler/body read is in
+      // flight; pure sync batches go straight back to epoll.
+      if (this.asyncPending > 0) {
+        await Promise.resolve();
+        await Promise.resolve();
+        if (this.respCount > 0) this.flushResponses();
+      }
     }
   }
 
   private dispatch(buf: Uint8Array, len: number): void {
+    this.inDispatch = true;
     const view = new DataView(buf.buffer, buf.byteOffset, len);
     const count = view.getUint32(0, true);
     let off = 4;
@@ -546,6 +553,7 @@ export class NativeServerImpl implements NativeServer {
       if (!r.bodyUsed) r._body = r._body.slice();
     }
     this.dispatchBodies.length = 0;
+    this.inDispatch = false;
   }
 
   private decodeCached(bytes: Uint8Array, which: "target" | "peer"): string {
@@ -680,9 +688,11 @@ export class NativeServerImpl implements NativeServer {
     if (this.prof) this.prof.handlerMs += performance.now() - profT1;
     const profT2 = this.prof ? performance.now() : 0;
     if (maybe !== undefined && !(maybe instanceof Response)) {
+      this.asyncPending++;
       maybe.then(
-        (res) => this.finishHttp(id, isUpgrade, req, peer, res, (flags & 32) !== 0),
+        (res) => { this.asyncPending--; this.finishHttp(id, isUpgrade, req, peer, res, (flags & 32) !== 0); },
         (err) => {
+          this.asyncPending--;
           const res = this.opts.error
             ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
             : Response.json({ error: "Internal Server Error" }, { status: 500 });
@@ -909,7 +919,7 @@ export class NativeServerImpl implements NativeServer {
     this.respBuf.set(body, off + 20 + headBytes.length);
     this.respLen += recLen;
     this.respCount += 1;
-    if (!this.flushScheduled) {
+    if (!this.inDispatch && !this.flushScheduled) {
       this.flushScheduled = true;
       queueMicrotask(() => this.flushResponses());
     }
@@ -948,7 +958,7 @@ export class NativeServerImpl implements NativeServer {
       this.respBuf.set(headBytes, off + 20);
       this.respLen = bodyOff + written;
       this.respCount += 1;
-      if (!this.flushScheduled) {
+      if (!this.inDispatch && !this.flushScheduled) {
         this.flushScheduled = true;
         queueMicrotask(() => this.flushResponses());
       }
@@ -979,7 +989,7 @@ export class NativeServerImpl implements NativeServer {
       this.respBuf.set(last.bytes, off2 + 20);
       this.respLen = off2 + 20 + last.bytes.length;
       this.respCount += 1;
-      if (!this.flushScheduled) {
+      if (!this.inDispatch && !this.flushScheduled) {
         this.flushScheduled = true;
         queueMicrotask(() => this.flushResponses());
       }
@@ -1045,7 +1055,7 @@ export class NativeServerImpl implements NativeServer {
       bytes: this.respBuf.slice(off + 20, this.respLen),
     };
     this.respCount += 1;
-    if (!this.flushScheduled) {
+    if (!this.inDispatch && !this.flushScheduled) {
       this.flushScheduled = true;
       queueMicrotask(() => this.flushResponses());
     }

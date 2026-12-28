@@ -406,6 +406,16 @@ Yatta's generic shape:
   ~42MB. Honest score: ~0.93-1.02x throughput (up from
   ~0.84-0.91x), still losing CPU/RSS/p99/idle-serve. 1-2x in
   all on the arbitrary-JS dynamic lane is not claimed.
+- **Dynamic micro-hop wave (2026-12-28).** Sync batches skip
+  the two microtask hops (tracked async-pending count) and the
+  redundant flush microtask during dispatch; duplicate
+  TCP_NODELAY setsockopt removed on accept. Big bench median
+  of 3 alternating, 0 errors: dynamic 35.2k/33.4k rps
+  c=1000/2000, echo 34.0k, idle 0.14s, CPU 5.24s, RSS ~54MB;
+  Bun.serve 38.2k/35.2k/35.4k, idle 0.10-0.14s, CPU 4.99s,
+  RSS ~41MB. Honest score: ~0.92-0.96x throughput, still
+  losing CPU/RSS/p99. 1-2x in all on the arbitrary-JS dynamic
+  lane is not claimed; template/cache/fast lanes win.
 
 ## Roadmap
 
