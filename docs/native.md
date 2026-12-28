@@ -279,6 +279,27 @@ Yatta's generic shape:
   plain-HTTP lane is the next architecture step, not a claim
   made today.
 
+- AI-Studio checklist wave (lock contention, false sharing, heap
+  churn, bounded queues/backpressure, syscall copies, logging/
+  metrics, O(N) scans): RCU fast routes, 16-shard inflight,
+  cache-line-padded mutexes/atomics, batched served counter,
+  atomic metric cells, bounded Item pool, retained pending/idle
+  list capacity, zero-copy buffered body, inline conn buffer,
+  stack TLS records, every queue hard-bounded with `rejected=`
+  overflow counting in stats (stream chunks return -4 and JS
+  pauses), writev chunk/WS/error frames, listen-socket options
+  inherited by accepts, conn ring queue, O(1) idle removal,
+  deadline-gated idle expiry, rate-limited JS error logging.
+  Big bench, two runs, 0 errors: fast 31.5-32.1k rps at c=1000
+  (same-session baseline 29.4k), 30.4-30.6k at c=2000 (27.9k),
+  echo 20.9-23.1k, CPU 7.4-7.7s (8.1s), 3,000 idle served in
+  0.18-0.20s; native JS lane 22.6-23.9k/22.3-23.4k, echo
+  20.1-21.9k, CPU ~10.8s (11.2s); Bun.serve 39.8k/35.6k, echo
+  38.8k, CPU 4.8s. RSS measured higher (~80-90MB vs 69-80MB
+  baseline; pool/spare retention plus VM noise) and Bun still
+  wins throughput/CPU/RSS/p99 at many connections. Native p50
+  stays ~0.6ms vs Bun ~18ms at c=1000.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

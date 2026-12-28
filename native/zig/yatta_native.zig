@@ -299,8 +299,12 @@ fn addPemCerts(bundle: *std.crypto.Certificate.Bundle, alloc: std.mem.Allocator,
 // the shared/multi-process version of cache/jobs/event/metrics.
 // ---------------------------------------------------------------------
 
+/// Cache-line padded: adjacent subsystem mutexes / hot atomics used
+/// to share one 64B line, so every lock/unlock and counter bump
+/// ping-ponged the line between cores (false sharing).
 const SpinMutex = struct {
-    locked: std.atomic.Value(bool) = .init(false),
+    locked: std.atomic.Value(bool) align(64) = .init(false),
+    _pad: [63]u8 = @splat(0),
     fn lock(self: *SpinMutex) void {
         // Bounded spin, then yield: pure spinning starves the holder
         // on few-core boxes and burns CPU under contention.
@@ -319,6 +323,33 @@ const SpinMutex = struct {
         self.locked.store(false, .release);
     }
 };
+comptime {
+    std.debug.assert(@sizeOf(SpinMutex) == 64);
+}
+/// Hot atomic on its own cache line (next_id/served/epochs).
+fn PaddedAtomic(comptime T: type) type {
+    return struct {
+        v: std.atomic.Value(T) align(64),
+        _pad: [64 - @sizeOf(T)]u8 = @splat(0),
+        fn init(x: T) @This() { return .{ .v = .init(x) }; }
+        fn load(self: *@This(), comptime o: std.builtin.AtomicOrder) T { return self.v.load(o); }
+        fn store(self: *@This(), x: T, comptime o: std.builtin.AtomicOrder) void { self.v.store(x, o); }
+        fn fetchAdd(self: *@This(), x: T, comptime o: std.builtin.AtomicOrder) T { return self.v.fetchAdd(x, o); }
+        fn fetchSub(self: *@This(), x: T, comptime o: std.builtin.AtomicOrder) T { return self.v.fetchSub(x, o); }
+    };
+}
+/// Bounded-queue caps (backpressure): every queue in this file has
+/// a hard bound and a defined overflow behavior, never grow-forever.
+const max_cache_entries = 1_000_000;
+const max_jobs = 1_000_000;
+const max_named = 65_536; // buckets/breakers/counters/histograms
+const max_pending_items = 8192;
+const max_conn_queue = 65_536;
+const max_idle_conns = 65_536;
+const max_ws_pending_frames = 1024;
+const max_ws_pending_bytes = 8 * 1024 * 1024;
+const max_chunk_queue = 256;
+const max_chunk_bytes = 16 * 1024 * 1024;
 // One lock per subsystem: cache traffic no longer blocks jobs, events,
 // metrics or reliability. (Was: a single global lock for everything.)
 var cache_mutex: SpinMutex = .{};
@@ -453,6 +484,7 @@ pub export fn yatta_cache_set(
     const v = slice(value, value_len) orelse return -1;
     cache_mutex.lock();
     defer cache_mutex.unlock();
+    if (cache_map.get(k) == null and cache_map.count() >= max_cache_entries) return -3;
     const val_copy = galloc.dupe(u8, v) catch return -2;
     const entry = getOrInsert(CacheEntry, &cache_map, k, .{ .value = val_copy, .expires_at_ms = 0 }) orelse {
         galloc.free(val_copy);
@@ -517,9 +549,12 @@ pub export fn yatta_cache_stats(out: ?[*]u8, out_cap: usize) i64 {
     var dead: [256][]const u8 = undefined;
     var dead_len: usize = 0;
     while (it.next()) |e| {
-        if (now_ms >= e.value_ptr.expires_at_ms and dead_len < dead.len) {
+        if (now_ms >= e.value_ptr.expires_at_ms) {
             dead[dead_len] = e.key_ptr.*;
             dead_len += 1;
+            // Bounded sweep: a stats call must not scan a million
+            // entries under the lock; remaining corpses go next call.
+            if (dead_len == dead.len) break;
         }
     }
     for (dead[0..dead_len]) |key| {
@@ -567,6 +602,7 @@ fn jobSiftDown(idx_in: usize) void {
     }
 }
 fn jobPushLocked(run_at_ms: i64, payload: []const u8) i64 {
+    if (jobs.items.len >= max_jobs) return -3;
     const copy = galloc.dupe(u8, payload) catch return -2;
     const id = next_job_id;
     jobs.append(galloc, .{ .id = id, .run_at_ms = run_at_ms, .payload = copy }) catch {
@@ -662,9 +698,15 @@ pub export fn yatta_event_poll(since_seq: u64, out: ?[*]u8, out_cap: usize) i64 
     defer events_mutex.unlock();
     var written: usize = 0;
     const start = (event_head + max_events - event_len) % max_events;
-    for (0..event_len) |i| {
+    // Seq numbers are dense: jump straight past already-seen events
+    // instead of scanning the whole ring on every poll.
+    var skip: usize = 0;
+    if (event_len > 0) {
+        const oldest = event_ring[start].?.seq;
+        if (since_seq >= oldest) skip = @min(event_len, @as(usize, @intCast(since_seq - oldest + 1)));
+    }
+    for (skip..event_len) |i| {
         const event = event_ring[(start + i) % max_events].?;
-        if (event.seq <= since_seq) continue;
         var line_buf: [8192]u8 = undefined;
         const line = std.fmt.bufPrint(&line_buf, "{d} {s} {s}\n", .{ event.seq, event.topic, event.payload }) catch continue;
         if (written + line.len > out_cap) break;
@@ -689,6 +731,7 @@ pub export fn yatta_rate_allow(
     if (!(capacity >= 0) or !(refill_per_sec >= 0)) return -1; // rejects NaN too
     reliability_mutex.lock();
     defer reliability_mutex.unlock();
+    if (buckets.get(k) == null and buckets.count() >= max_named) return -3;
     const bucket = getOrInsert(Bucket, &buckets, k, .{ .tokens = capacity, .updated_ms = now_ms }) orelse return -2;
     const elapsed_sec = @as(f64, @floatFromInt(@max(now_ms - bucket.updated_ms, 0))) / 1000.0;
     bucket.tokens = @min(capacity, bucket.tokens + elapsed_sec * refill_per_sec);
@@ -729,6 +772,7 @@ pub export fn yatta_breaker_record(
     const n = slice(name, name_len) orelse return -1;
     reliability_mutex.lock();
     defer reliability_mutex.unlock();
+    if (breakers.get(n) == null and breakers.count() >= max_named) return -3;
     const breaker = getOrInsert(Breaker, &breakers, n, .{ .failures = 0, .opened_at_ms = 0 }) orelse return -2;
     if (success != 0) {
         breaker.failures = 0;
@@ -755,31 +799,129 @@ pub export fn yatta_backoff_ms(attempt: u32, base_ms: i64, cap_ms: i64, seed: u6
 }
 
 // --- Observability: counters + histograms ---
-var counters: std.StringHashMapUnmanaged(i64) = .empty;
-const Histogram = struct { count: u64, sum: f64, min: f64, max: f64 };
-var histograms: std.StringHashMapUnmanaged(Histogram) = .empty;
+// Counter cells are individually allocated atomics: after first
+// sight of a name, increments need no lock at all. A thread-local
+// one-entry cache (names repeat constantly in metrics code) skips
+// even the hash lookup. Cells are never freed, so cached pointers
+// stay valid for the life of the process.
+const CounterCell = struct { v: std.atomic.Value(i64) align(64) = .init(0), _pad: [56]u8 = @splat(0) };
+var counters: std.StringHashMapUnmanaged(*CounterCell) = .empty;
+const Histogram = struct {
+    mutex: SpinMutex = .{},
+    count: u64 = 0,
+    sum: f64 = 0,
+    min: f64 = 0,
+    max: f64 = 0,
+};
+var histograms: std.StringHashMapUnmanaged(*Histogram) = .empty;
+
+threadlocal var tls_counter_name: [128]u8 = undefined;
+threadlocal var tls_counter_len: usize = 0;
+threadlocal var tls_counter: ?*CounterCell = null;
+threadlocal var tls_hist_name: [128]u8 = undefined;
+threadlocal var tls_hist_len: usize = 0;
+threadlocal var tls_hist: ?*Histogram = null;
+
+fn counterCell(name: []const u8) ?*CounterCell {
+    if (tls_counter) |c| {
+        if (name.len == tls_counter_len and std.mem.eql(u8, name, tls_counter_name[0..tls_counter_len])) return c;
+    }
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
+    if (counters.get(name)) |c| {
+        cacheTlsCounter(name, c);
+        return c;
+    }
+    if (counters.count() >= max_named) return null;
+    const cell = galloc.create(CounterCell) catch return null;
+    cell.* = .{};
+    const key_copy = galloc.dupe(u8, name) catch {
+        galloc.destroy(cell);
+        return null;
+    };
+    counters.put(galloc, key_copy, cell) catch {
+        galloc.free(key_copy);
+        galloc.destroy(cell);
+        return null;
+    };
+    cacheTlsCounter(name, cell);
+    return cell;
+}
+fn cacheTlsCounter(name: []const u8, c: *CounterCell) void {
+    if (name.len > tls_counter_name.len) {
+        tls_counter = null;
+        tls_counter_len = 0;
+        return;
+    }
+    @memcpy(tls_counter_name[0..name.len], name);
+    tls_counter_len = name.len;
+    tls_counter = c;
+}
+fn histogramCell(name: []const u8, first_value: f64) ?*Histogram {
+    if (tls_hist) |h| {
+        if (name.len == tls_hist_len and std.mem.eql(u8, name, tls_hist_name[0..tls_hist_len])) return h;
+    }
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
+    if (histograms.get(name)) |h| {
+        cacheTlsHist(name, h);
+        return h;
+    }
+    if (histograms.count() >= max_named) return null;
+    const h = galloc.create(Histogram) catch return null;
+    h.* = .{ .min = first_value, .max = first_value };
+    const key_copy = galloc.dupe(u8, name) catch {
+        galloc.destroy(h);
+        return null;
+    };
+    histograms.put(galloc, key_copy, h) catch {
+        galloc.free(key_copy);
+        galloc.destroy(h);
+        return null;
+    };
+    cacheTlsHist(name, h);
+    return h;
+}
+fn cacheTlsHist(name: []const u8, h: *Histogram) void {
+    if (name.len > tls_hist_name.len) {
+        tls_hist = null;
+        tls_hist_len = 0;
+        return;
+    }
+    @memcpy(tls_hist_name[0..name.len], name);
+    tls_hist_len = name.len;
+    tls_hist = h;
+}
 
 pub export fn yatta_metric_inc(name: ?[*]const u8, name_len: usize, delta: i64) i64 {
     const n = slice(name, name_len) orelse return -1;
-    metrics_mutex.lock();
-    defer metrics_mutex.unlock();
-    const counter = getOrInsert(i64, &counters, n, 0) orelse return -2;
-    counter.* += delta;
-    return counter.*;
+    const cell = counterCell(n) orelse return -2;
+    return cell.v.fetchAdd(delta, .monotonic) + delta;
 }
 
 pub export fn yatta_metric_get(name: ?[*]const u8, name_len: usize) i64 {
     const n = slice(name, name_len) orelse return 0;
+    if (tls_counter) |c| {
+        if (n.len == tls_counter_len and std.mem.eql(u8, n, tls_counter_name[0..tls_counter_len]))
+            return c.v.load(.monotonic);
+    }
     metrics_mutex.lock();
     defer metrics_mutex.unlock();
-    return counters.get(n) orelse 0;
+    const cell = counters.get(n) orelse return 0;
+    return cell.v.load(.monotonic);
 }
 
 pub export fn yatta_histogram_observe(name: ?[*]const u8, name_len: usize, value: f64) i32 {
     const n = slice(name, name_len) orelse return -1;
-    metrics_mutex.lock();
-    defer metrics_mutex.unlock();
-    const h = getOrInsert(Histogram, &histograms, n, .{ .count = 0, .sum = 0, .min = value, .max = value }) orelse return -2;
+    const h = histogramCell(n, value) orelse return -2;
+    // Per-histogram lock only: observing one histogram no longer
+    // blocks every counter and histogram in the process.
+    h.mutex.lock();
+    defer h.mutex.unlock();
+    if (h.count == 0) {
+        h.min = value;
+        h.max = value;
+    }
     h.count += 1;
     h.sum += value;
     h.min = @min(h.min, value);
@@ -796,8 +938,13 @@ pub export fn yatta_histogram_snapshot(
 ) i64 {
     const n = slice(name, name_len) orelse return -1;
     metrics_mutex.lock();
-    defer metrics_mutex.unlock();
-    const h = histograms.get(n) orelse return -1;
+    const h = histograms.get(n) orelse {
+        metrics_mutex.unlock();
+        return -1;
+    };
+    metrics_mutex.unlock();
+    h.mutex.lock();
+    defer h.mutex.unlock();
     var buf: [256]u8 = undefined;
     const avg = if (h.count > 0) h.sum / @as(f64, @floatFromInt(h.count)) else 0;
     const text = std.fmt.bufPrint(&buf, "{d} {d:.3} {d:.3} {d:.3} {d:.3}", .{ h.count, h.sum, h.min, h.max, avg }) catch return -2;
@@ -898,6 +1045,7 @@ pub export fn yatta_cache_set_many(
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
         const key = line[0..tab];
         const value = line[tab + 1 ..];
+        if (cache_map.get(key) == null and cache_map.count() >= max_cache_entries) return -3;
         const val_copy = galloc.dupe(u8, value) catch return -2;
         const entry = getOrInsert(CacheEntry, &cache_map, key, .{ .value = val_copy, .expires_at_ms = 0 }) orelse {
             galloc.free(val_copy);
@@ -920,14 +1068,12 @@ pub export fn yatta_metric_inc_many(
     delta: i64,
 ) i64 {
     const ns = slice(names, names_len) orelse return -1;
-    metrics_mutex.lock();
-    defer metrics_mutex.unlock();
     var count: i64 = 0;
     var it = std.mem.splitScalar(u8, ns, '\n');
     while (it.next()) |name| {
         if (name.len == 0) continue;
-        const counter = getOrInsert(i64, &counters, name, 0) orelse return -2;
-        counter.* += delta;
+        const cell = counterCell(name) orelse return -2;
+        _ = cell.v.fetchAdd(delta, .monotonic);
         count += 1;
     }
     return count;
@@ -1013,12 +1159,15 @@ const Item = struct {
     resp_body: []u8 = &.{},
     chunk_mutex: SpinMutex = .{},
     chunks: std.ArrayList([]u8) = .empty,
+    chunk_head: usize = 0, // pop index: orderedRemove(0) was O(n)
+    chunk_bytes: usize = 0,
     chunk_final: bool = false,
     chunk_epoch: std.atomic.Value(u32) = .init(0),
     // a/b slice into head and c is per-connection storage on the HTTP
     // path: not separately owned there.
     abc_owned: bool = true,
     head_owned: bool = true,
+    body_owned: bool = true, // false: body slices the conn rbuf
     // Direct-write lane: respond() writes small plain-HTTP replies
     // itself (nonblocking) instead of waking the worker to copy+write.
     conn_stream: ?std.Io.net.Stream = null,
@@ -1028,17 +1177,27 @@ const Item = struct {
     upgrade_ws: bool = false,
     enqueued_ms: i64 = 0,
 
-    fn deinit(self: *Item) void {
+    /// Free owned slices and reset for the pool. The struct and its
+    /// chunk-list capacity survive: per-request Item alloc/free was
+    /// pure heap churn on the JS lane.
+    fn reset(self: *Item) void {
         if (self.abc_owned) {
             if (self.a.len > 0) galloc.free(self.a);
             if (self.b.len > 0) galloc.free(self.b);
             if (self.c.len > 0) galloc.free(self.c);
         }
         if (self.head_owned and self.head.len > 0) galloc.free(self.head);
-        if (self.body.len > 0) galloc.free(self.body);
+        if (self.body_owned and self.body.len > 0) galloc.free(self.body);
         if (self.resp_head.len > 0) galloc.free(self.resp_head);
         if (self.resp_body.len > 0) galloc.free(self.resp_body);
-        for (self.chunks.items) |ch| galloc.free(ch);
+        for (self.chunks.items[self.chunk_head..]) |ch| galloc.free(ch);
+        const keep_chunks = self.chunks;
+        self.* = .{ .kind = .http, .id = 0 };
+        self.chunks = keep_chunks;
+        self.chunks.clearRetainingCapacity();
+    }
+    fn destroy(self: *Item) void {
+        self.reset();
         self.chunks.deinit(galloc);
         galloc.destroy(self);
     }
@@ -1059,6 +1218,7 @@ const WsConn = struct {
     // wsLoop starts. Without this they raced registration and vanished.
     ready: bool = false,
     pending: std.ArrayList(PendingFrame) = .empty,
+    pending_bytes: usize = 0,
     const PendingFrame = struct { opcode: u8, data: []u8 };
 };
 
@@ -1068,12 +1228,55 @@ const FastRoute = struct {
     body: []u8,
 };
 
+const FastTable = struct {
+    map: std.StringHashMapUnmanaged(*FastRoute) = .empty,
+};
+
+/// One inflight shard: enqueue/respond/remove used to serialize on
+/// a single queue_mutex shared with ws_map and conn_streams.
+const InflightShard = struct {
+    mutex: SpinMutex = .{},
+    map: std.AutoHashMapUnmanaged(u64, *Item) = .empty,
+};
+
+/// Bounded ring queue for connections: push/pop O(1). The old
+/// ArrayList+head-index compacted with an O(n) copyForwards under
+/// the conn lock every 1024 pops.
+const ConnRing = struct {
+    buf: []*Conn = &.{},
+    head: usize = 0,
+    len: usize = 0,
+    fn push(self: *ConnRing, conn: *Conn) bool {
+        if (self.len >= max_conn_queue) return false;
+        if (self.len == self.buf.len) {
+            const new_cap = if (self.buf.len == 0) 1024 else self.buf.len * 2;
+            const nb = galloc.alloc(*Conn, new_cap) catch return false;
+            for (0..self.len) |i| nb[i] = self.buf[(self.head + i) % self.buf.len];
+            if (self.buf.len > 0) galloc.free(self.buf);
+            self.buf = nb;
+            self.head = 0;
+        }
+        self.buf[(self.head + self.len) % self.buf.len] = conn;
+        self.len += 1;
+        return true;
+    }
+    fn pop(self: *ConnRing) ?*Conn {
+        if (self.len == 0) return null;
+        const conn = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len;
+        self.len -= 1;
+        if (self.len == 0) self.head = 0;
+        return conn;
+    }
+};
+
 const Server = struct {
-    // Prebuilt responses served entirely in Zig: no FFI crossing, no
-    // JS Request/Response per hit. Replaced tables are leaked (bounded
-    // by call count) so in-flight workers never race a free.
-    fast_mutex: SpinMutex = .{},
-    fast_routes: std.StringHashMapUnmanaged(*FastRoute) = .empty,
+    // Fast routes: RCU-style atomic table pointer. Readers take no
+    // lock (was: fast_mutex spinlock per fast-route hit); install
+    // swaps the pointer and leaks the old table (bounded by call
+    // count) so in-flight workers never race a free.
+    fast_ptr: std.atomic.Value(usize) align(64) = .init(0),
+    _fast_pad: [56]u8 = @splat(0),
     threaded: std.Io.Threaded,
     io: std.Io,
     listen: std.Io.net.Server,
@@ -1081,48 +1284,116 @@ const Server = struct {
     tls: ?*TlsConfig,
     max_body: usize,
     idle_ms: u32,
-    stopping: std.atomic.Value(bool) = .init(false),
-    next_id: std.atomic.Value(u64) = .init(1),
-    active_conns: std.atomic.Value(u32) = .init(0),
-    served: std.atomic.Value(u64) = .init(0),
-    queue_mutex: SpinMutex = .{}, // inflight / ws_map / conn_streams
+    stopping: PaddedAtomic(bool) = .init(false),
+    next_id: PaddedAtomic(u64) = .init(1),
+    active_conns: PaddedAtomic(u32) = .init(0),
+    served: PaddedAtomic(u64) = .init(0),
+    rejected: PaddedAtomic(u64) = .init(0), // bounded-queue overflow
+    inflight: [16]InflightShard = @splat(.{}),
+    ws_mutex: SpinMutex = .{},
+    ws_map: std.AutoHashMapUnmanaged(u64, *WsConn) = .empty,
+    streams_mutex: SpinMutex = .{},
+    conn_streams: std.AutoHashMapUnmanaged(i64, std.Io.net.Stream) = .empty,
     pending_mutex: SpinMutex = .{},
     pending: std.ArrayList(*Item) = .empty,
-    conn_waiting: std.atomic.Value(u32) = .init(0),
-    pending_epoch: std.atomic.Value(u32) = .init(0),
-    inflight: std.AutoHashMapUnmanaged(u64, *Item) = .empty,
-    ws_map: std.AutoHashMapUnmanaged(u64, *WsConn) = .empty,
-    conn_streams: std.AutoHashMapUnmanaged(i64, std.Io.net.Stream) = .empty,
+    // Spare list swapped with pending on poll so list capacity is
+    // retained instead of freed+regrown every poll (heap churn).
+    pending_spare: std.ArrayList(*Item) = .empty,
+    conn_waiting: PaddedAtomic(u32) = .init(0),
+    pending_epoch: PaddedAtomic(u32) = .init(0),
     // Accept queue: one acceptor thread feeds workers, instead of
     // every worker poll()ing the listen socket (thundering herd).
     conn_mutex: SpinMutex = .{},
-    conn_queue: std.ArrayList(*Conn) = .empty,
+    conn_queue: ConnRing = .{},
     idle_mutex: SpinMutex = .{},
     idle_queue: std.ArrayList(*Conn) = .empty,
+    idle_total: PaddedAtomic(u32) = .init(0),
     epoll_fd: std.atomic.Value(i32) = .init(-1),
     idle_wake_fd: std.atomic.Value(i32) = .init(-1),
-    conn_head: usize = 0,
-    conn_epoch: std.atomic.Value(u32) = .init(0),
+    conn_epoch: PaddedAtomic(u32) = .init(0),
+    // Bounded Item pool (see Item.reset).
+    item_pool_mutex: SpinMutex = .{},
+    item_pool: std.ArrayList(*Item) = .empty,
 
+    fn shard(self: *Server, id: u64) *InflightShard {
+        return &self.inflight[@intCast(id & 15)];
+    }
+    fn inflightPut(self: *Server, item: *Item) void {
+        const sh = self.shard(item.id);
+        sh.mutex.lock();
+        sh.map.put(galloc, item.id, item) catch {};
+        sh.mutex.unlock();
+    }
+    fn inflightGet(self: *Server, id: u64) ?*Item {
+        const sh = self.shard(id);
+        sh.mutex.lock();
+        defer sh.mutex.unlock();
+        return sh.map.get(id);
+    }
+    fn inflightRemove(self: *Server, id: u64) void {
+        const sh = self.shard(id);
+        sh.mutex.lock();
+        _ = sh.map.remove(id);
+        sh.mutex.unlock();
+    }
+    fn acquireItem(self: *Server) ?*Item {
+        self.item_pool_mutex.lock();
+        const pooled = self.item_pool.pop();
+        self.item_pool_mutex.unlock();
+        if (pooled) |item| return item;
+        const item = galloc.create(Item) catch return null;
+        item.* = .{ .kind = .http, .id = 0 };
+        return item;
+    }
+    fn releaseItem(self: *Server, item: *Item) void {
+        item.reset();
+        self.item_pool_mutex.lock();
+        if (self.item_pool.items.len < 2048) {
+            self.item_pool.append(galloc, item) catch {
+                self.item_pool_mutex.unlock();
+                item.destroy();
+                return;
+            };
+            self.item_pool_mutex.unlock();
+            return;
+        }
+        self.item_pool_mutex.unlock();
+        item.destroy();
+    }
+    fn fastRoute(self: *Server, key: []const u8) ?*FastRoute {
+        const raw = self.fast_ptr.load(.acquire);
+        if (raw == 0) return null;
+        const table: *FastTable = @ptrFromInt(raw);
+        return table.map.get(key);
+    }
+    /// Push a connection to workers; false = queue full (caller
+    /// closes it: bounded queue, explicit backpressure).
+    fn pushConn(self: *Server, conn: *Conn) bool {
+        self.conn_mutex.lock();
+        const ok = self.conn_queue.push(conn);
+        self.conn_mutex.unlock();
+        if (!ok) {
+            _ = self.rejected.fetchAdd(1, .monotonic);
+            return false;
+        }
+        _ = self.conn_waiting.fetchAdd(1, .monotonic);
+        _ = self.conn_epoch.fetchAdd(1, .release);
+        self.io.futexWake(u32, &self.conn_epoch.v.raw, 1);
+        return true;
+    }
     fn enqueue(self: *Server, item: *Item) bool {
         item.enqueued_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        if (item.kind == .http) {
-            self.queue_mutex.lock();
-            self.inflight.put(galloc, item.id, item) catch {};
-            self.queue_mutex.unlock();
-        }
+        if (item.kind == .http) self.inflightPut(item);
         self.pending_mutex.lock();
-        if (self.pending.items.len >= 8192) {
+        if (self.pending.items.len >= max_pending_items) {
             self.pending_mutex.unlock();
-            if (item.kind == .http) {
-                self.queue_mutex.lock();
-                _ = self.inflight.remove(item.id);
-                self.queue_mutex.unlock();
-            }
+            if (item.kind == .http) self.inflightRemove(item.id);
+            _ = self.rejected.fetchAdd(1, .monotonic);
             return false;
         }
         self.pending.append(galloc, item) catch {
             self.pending_mutex.unlock();
+            if (item.kind == .http) self.inflightRemove(item.id);
             return false;
         };
         const was_empty = self.pending.items.len == 1;
@@ -1131,15 +1402,37 @@ const Server = struct {
         // Wake only on empty->nonempty: a busy JS thread sees the
         // queue on its next poll, and a waiting one is woken by the
         // first item (epoch change also breaks its futex wait).
-        if (was_empty) self.io.futexWake(u32, &self.pending_epoch.raw, 1);
+        if (was_empty) self.io.futexWake(u32, &self.pending_epoch.v.raw, 1);
         return true;
     }
     fn enqueueEvent(self: *Server, kind: ItemKind, id: u64, flags: u8, body: []const u8) void {
-        const item = galloc.create(Item) catch return;
+        const item = self.acquireItem() orelse return;
+        const keep_chunks = item.chunks;
         item.* = .{ .kind = kind, .id = id, .flags = flags, .body = galloc.dupe(u8, body) catch &.{} };
-        if (!self.enqueue(item)) item.deinit();
+        item.chunks = keep_chunks;
+        if (!self.enqueue(item)) self.releaseItem(item);
     }
 };
+
+// Served counter, batched per worker thread: one contended atomic
+// fetchAdd per request across 32 workers -> one per 64. Stats may
+// lag by <64 per worker; it is an observability counter, not billing.
+threadlocal var tls_served_pending: u64 = 0;
+threadlocal var tls_served_server: ?*Server = null;
+fn noteServed(server: *Server) void {
+    if (tls_served_server != server) {
+        flushServed();
+        tls_served_server = server;
+    }
+    tls_served_pending += 1;
+    if (tls_served_pending >= 64) flushServed();
+}
+fn flushServed() void {
+    if (tls_served_pending > 0) {
+        if (tls_served_server) |server| _ = server.served.fetchAdd(tls_served_pending, .monotonic);
+        tls_served_pending = 0;
+    }
+}
 
 // Atomic slots: a plain [16]?*Server global got its registry loop
 // const-folded away by the optimizer in the shared library (the
@@ -1173,10 +1466,13 @@ const Conn = struct {
     stream: std.Io.net.Stream,
     tls: ?*TlsConn = null,
     rbuf: []u8 = &.{},
+    rbuf_storage: [4096]u8 = undefined,
     rstart: usize = 0,
     rend: usize = 0,
     head_acc: std.ArrayList(u8) = .empty,
-    peer_owned: []u8 = &.{},
+    peer_buf: [48]u8 = undefined,
+    peer_len: usize = 0,
+    idle_index: i64 = -1, // position in io thread idle_list (O(1) remove)
     requests: u32 = 0,
     quantum: u32 = 0,
     registered: bool = false,
@@ -1377,8 +1673,7 @@ fn reasonPhrase(status: u16) []const u8 {
 fn writeSimple(conn: *Conn, status: u16, body: []const u8) void {
     var buf: [512]u8 = undefined;
     const head = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\ncontent-type: text/plain\r\ncontent-length: {d}\r\nconnection: close\r\nserver: yatta-native\r\n\r\n", .{ status, reasonPhrase(status), body.len }) catch return;
-    conn.writeAll(head) catch return;
-    conn.writeAll(body) catch {};
+    conn.writeHeadBody(head, body) catch {};
 }
 
 const HeadResult = struct {
@@ -1505,7 +1800,8 @@ fn readHead(conn: *Conn) !?HeadResult {
     }
 }
 
-fn readBody(conn: *Conn, hr: *const HeadResult, max_body: usize) ![]u8 {
+const BodyResult = struct { bytes: []u8, owned: bool };
+fn readBody(conn: *Conn, hr: *const HeadResult, max_body: usize) !BodyResult {
     if (hr.chunked) {
         var body: std.ArrayList(u8) = .empty;
         errdefer body.deinit(galloc);
@@ -1547,15 +1843,24 @@ fn readBody(conn: *Conn, hr: *const HeadResult, max_body: usize) ![]u8 {
             var crlf: [2]u8 = undefined;
             try conn.readExact(&crlf);
         }
-        return body.toOwnedSlice(galloc);
+        return .{ .bytes = try body.toOwnedSlice(galloc), .owned = true };
     }
     const len = hr.content_length orelse 0;
     if (len > max_body) return error.BodyTooLarge;
-    if (len == 0) return &.{};
+    if (len == 0) return .{ .bytes = &.{}, .owned = true };
+    // Zero-copy: whole body already in the read buffer (the usual
+    // echo/API case). Slice it; the worker owns the connection
+    // until the response is written, and pipelined bytes after the
+    // body stay buffered. Was: alloc + memcpy per request.
+    if (conn.rend - conn.rstart >= len) {
+        const body = conn.rbuf[conn.rstart .. conn.rstart + len];
+        conn.rstart += len;
+        return .{ .bytes = body, .owned = false };
+    }
     const body = try galloc.alloc(u8, len);
     errdefer galloc.free(body);
     try conn.readExact(body);
-    return body;
+    return .{ .bytes = body, .owned = true };
 }
 
 fn waitResponse(server: *Server, item: *Item) bool {
@@ -1570,14 +1875,14 @@ fn waitResponse(server: *Server, item: *Item) bool {
 fn destroyConn(conn: *Conn) void {
     const server = conn.server;
     if (conn.registered) {
-        server.queue_mutex.lock();
+        server.streams_mutex.lock();
         _ = server.conn_streams.remove(conn.fd());
-        server.queue_mutex.unlock();
+        server.streams_mutex.unlock();
         _ = server.active_conns.fetchSub(1, .monotonic);
     }
     conn.close();
-    if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
-    if (conn.peer_owned.len > 0) galloc.free(conn.peer_owned);
+    // rbuf normally slices inline storage; only a grown buffer is heap.
+    if (conn.rbuf.len > 0 and conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
     conn.head_acc.deinit(galloc);
     galloc.destroy(conn);
 }
@@ -1609,12 +1914,11 @@ fn handleConn(server: *Server, conn: *Conn) void {
     if (!conn.registered) {
         _ = server.active_conns.fetchAdd(1, .monotonic);
         setSockOpts(server, conn.stream);
-        server.queue_mutex.lock();
+        server.streams_mutex.lock();
         server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
-        server.queue_mutex.unlock();
-        var peer_buf: [64]u8 = undefined;
-        const peer = peerString(conn.stream, &peer_buf);
-        conn.peer_owned = galloc.dupe(u8, peer) catch &.{};
+        server.streams_mutex.unlock();
+        const peer = peerString(conn.stream, &conn.peer_buf);
+        conn.peer_len = peer.len;
         conn.registered = true;
     }
     if (server.tls) |cfg| {
@@ -1629,17 +1933,7 @@ fn handleConn(server: *Server, conn: *Conn) void {
     switch (processConn(server, conn)) {
         .idle => if (registerIdle(server, conn)) return,
         .requeue => {
-            server.conn_mutex.lock();
-            server.conn_queue.append(galloc, conn) catch {
-                server.conn_mutex.unlock();
-                destroyConn(conn);
-                return;
-            };
-            _ = server.conn_waiting.fetchAdd(1, .monotonic);
-            server.conn_mutex.unlock();
-            _ = server.conn_epoch.fetchAdd(1, .release);
-            server.io.futexWake(u32, &server.conn_epoch.raw, 1);
-            return;
+            if (server.pushConn(conn)) return;
         },
         .destroy => {},
     }
@@ -1678,7 +1972,9 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 return .destroy;
             };
         }
-        if (!hr.head_owned and (hr.chunked or (hr.content_length orelse 0) > 0)) {
+        const body_buffered = !hr.chunked and
+            (hr.content_length orelse 0) <= conn.rend - conn.rstart;
+        if (!hr.head_owned and !body_buffered and (hr.chunked or (hr.content_length orelse 0) > 0)) {
             // Body reads refill rbuf, which the borrowed head slices
             // into. Copy the head and re-slice method/target.
             const owned = galloc.dupe(u8, hr.head) catch {
@@ -1691,12 +1987,14 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             hr.head = owned;
             hr.head_owned = true;
         }
-        const body = readBody(conn, &hr, server.max_body) catch |err| {
+        const body_result = readBody(conn, &hr, server.max_body) catch |err| {
             if (err == error.BodyTooLarge) writeSimple(conn, 413, "payload too large");
             if (err == error.BadRequest) writeSimple(conn, 400, "bad request");
             freeHead(&hr);
             return .destroy;
         };
+        const body = body_result.bytes;
+        const body_owned = body_result.owned;
         // Fast lane: registered route -> prebuilt bytes straight from
         // Zig. This is the architecture fix: the JS-handler lane pays
         // two FFI crossings + Request/Response construction per request,
@@ -1710,9 +2008,7 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 key_buf[hr.method.len] = ' ';
                 @memcpy(key_buf[hr.method.len + 1 .. hr.method.len + 1 + q], hr.target[0..q]);
                 const key = key_buf[0 .. hr.method.len + 1 + q];
-                server.fast_mutex.lock();
-                const route = server.fast_routes.get(key);
-                server.fast_mutex.unlock();
+                const route = server.fastRoute(key);
                 if (route) |r| {
                     const head_bytes = if (hr.keep_alive) r.head_keep else r.head_close;
                     const is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
@@ -1724,9 +2020,9 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                         }
                         break :blk true;
                     };
-                    _ = server.served.fetchAdd(1, .monotonic);
+                    noteServed(server);
                     freeHead(&hr);
-                    if (body.len > 0) galloc.free(body);
+                    if (body_owned and body.len > 0) galloc.free(body);
                     if (!ok or !hr.keep_alive) return .destroy;
                     if (shouldYield(server, conn)) return .requeue;
                     if (comptime builtin.os.tag == .linux) {
@@ -1746,9 +2042,9 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 }
             }
         }
-        const item = galloc.create(Item) catch {
+        const item = server.acquireItem() orelse {
             freeHead(&hr);
-            if (body.len > 0) galloc.free(body);
+            if (body_owned and body.len > 0) galloc.free(body);
             return .destroy;
         };
         const req_id = server.next_id.fetchAdd(1, .monotonic);
@@ -1758,39 +2054,40 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
         if (hr.upgrade_ws) {
             if (galloc.create(WsConn)) |ws| {
                 ws.* = .{ .server = server, .id = req_id, .stream = conn.stream, .tls = conn.tls };
-                server.queue_mutex.lock();
+                server.ws_mutex.lock();
                 server.ws_map.put(galloc, req_id, ws) catch {};
-                server.queue_mutex.unlock();
+                server.ws_mutex.unlock();
                 ws_conn = ws;
             } else |_| {}
         }
+        const keep_chunks = item.chunks;
         item.* = .{
             .kind = .http,
             .id = req_id,
             .flags = (if (server.tls != null) @as(u8, 1) else 0) | (if (hr.upgrade_ws) @as(u8, 2) else 0),
             .a = hr.method,
             .b = hr.target,
-            .c = @constCast(conn.peer_owned),
+            .c = conn.peer_buf[0..conn.peer_len],
             .head = hr.head,
             .body = body,
             .abc_owned = false,
             .head_owned = hr.head_owned,
+            .body_owned = body_owned,
             .conn_stream = conn.stream,
             .conn_tls = conn.tls != null,
             .keep_alive = hr.keep_alive,
             .is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD"),
             .upgrade_ws = hr.upgrade_ws,
         };
+        item.chunks = keep_chunks;
         if (!server.enqueue(item)) {
             writeSimple(conn, 503, "server busy");
-            item.deinit();
+            server.releaseItem(item);
             return .destroy;
         }
         if (!waitResponse(server, item)) {
-            server.queue_mutex.lock();
-            _ = server.inflight.remove(item.id);
-            server.queue_mutex.unlock();
-            item.deinit();
+            server.inflightRemove(item.id);
+            server.releaseItem(item);
             return .destroy;
         }
         const already_written = item.resp_state.load(.acquire) == 3;
@@ -1861,8 +2158,16 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                     var chunk: ?[]u8 = null;
                     var final = false;
                     item.chunk_mutex.lock();
-                    if (item.chunks.items.len > 0) chunk = item.chunks.orderedRemove(0);
-                    final = item.chunk_final and item.chunks.items.len == 0;
+                    if (item.chunk_head < item.chunks.items.len) {
+                        chunk = item.chunks.items[item.chunk_head];
+                        item.chunk_head += 1;
+                        item.chunk_bytes -= chunk.?.len;
+                        if (item.chunk_head == item.chunks.items.len) {
+                            item.chunks.clearRetainingCapacity();
+                            item.chunk_head = 0;
+                        }
+                    }
+                    final = item.chunk_final and item.chunk_head >= item.chunks.items.len;
                     const epoch = item.chunk_epoch.load(.acquire);
                     item.chunk_mutex.unlock();
                     if (chunk) |ch| {
@@ -1883,17 +2188,15 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 };
             }
         }
-        _ = server.served.fetchAdd(1, .monotonic);
+        noteServed(server);
         const item_id = item.id;
-        server.queue_mutex.lock();
-        _ = server.inflight.remove(item_id);
-        server.queue_mutex.unlock();
-        item.deinit();
+        server.inflightRemove(item_id);
+        server.releaseItem(item);
         if (!write_ok) {
             if (ws_conn) |ws| {
-                server.queue_mutex.lock();
+                server.ws_mutex.lock();
                 _ = server.ws_map.remove(item_id);
-                server.queue_mutex.unlock();
+                server.ws_mutex.unlock();
                 ws.closed.store(true, .release);
             }
             return .destroy;
@@ -1904,9 +2207,9 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
         }
         if (ws_conn) |ws| {
             // Upgrade refused by the handler: unregister.
-            server.queue_mutex.lock();
+            server.ws_mutex.lock();
             _ = server.ws_map.remove(item_id);
-            server.queue_mutex.unlock();
+            server.ws_mutex.unlock();
             ws.closed.store(true, .release);
         }
         if (close_after) return .destroy;
@@ -1932,6 +2235,26 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
 fn writeChunk(conn: *Conn, data: []const u8) bool {
     var buf: [32]u8 = undefined;
     const head = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return false;
+    if (conn.tls == null and comptime !is_windows) {
+        // One writev syscall, not three writes.
+        var iov = [3]std.c.iovec_const{
+            .{ .base = head.ptr, .len = head.len },
+            .{ .base = data.ptr, .len = data.len },
+            .{ .base = "\r\n".ptr, .len = 2 },
+        };
+        var idx: usize = 0;
+        while (idx < iov.len) {
+            if (iov[idx].len == 0) { idx += 1; continue; }
+            const n = std.c.writev(conn.stream.socket.handle, @ptrCast(&iov[idx]), @intCast(iov.len - idx));
+            if (n <= 0) return false;
+            var left: usize = @intCast(n);
+            while (left > 0 and idx < iov.len) {
+                if (left >= iov[idx].len) { left -= iov[idx].len; idx += 1; }
+                else { iov[idx].base += left; iov[idx].len -= left; left = 0; }
+            }
+        }
+        return true;
+    }
     conn.writeAll(head) catch return false;
     conn.writeAll(data) catch return false;
     conn.writeAll("\r\n") catch return false;
@@ -1945,11 +2268,20 @@ fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
     defer ws.write_mutex.unlock();
     if (ws.closed.load(.acquire)) return false;
     if (!ws.ready) {
+        // Bounded pre-ready queue: a welcome-frame flood must not
+        // grow memory without limit before the 101 is on the wire.
+        if (ws.pending.items.len >= max_ws_pending_frames or
+            ws.pending_bytes + data.len > max_ws_pending_bytes)
+        {
+            _ = ws.server.rejected.fetchAdd(1, .monotonic);
+            return false;
+        }
         const copy = galloc.dupe(u8, data) catch return false;
         ws.pending.append(galloc, .{ .opcode = opcode, .data = copy }) catch {
             galloc.free(copy);
             return false;
         };
+        ws.pending_bytes += data.len;
         return true;
     }
     return wsWriteFrameLocked(ws, opcode, data);
@@ -1971,8 +2303,8 @@ fn wsWriteFrameLocked(ws: *WsConn, opcode: u8, data: []const u8) bool {
         std.mem.writeInt(u64, head[2..10], data.len, .big);
         hlen = 10;
     }
-    conn.writeAll(head[0..hlen]) catch return false;
-    if (data.len > 0) conn.writeAll(data) catch return false;
+    // Head+payload in one writev (plain lane), not two writes.
+    conn.writeHeadBody(head[0..hlen], data) catch return false;
     return true;
 }
 
@@ -1985,11 +2317,12 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
         galloc.free(frame.data);
     }
     ws.pending.clearRetainingCapacity();
+    ws.pending_bytes = 0;
     ws.write_mutex.unlock();
     defer {
-        server.queue_mutex.lock();
+        server.ws_mutex.lock();
         _ = server.ws_map.remove(id);
-        server.queue_mutex.unlock();
+        server.ws_mutex.unlock();
         ws.closed.store(true, .release);
         // WsConn intentionally leaked: JS may race a send against close;
         // the closed flag makes it a no-op. One small struct per socket.
@@ -2069,10 +2402,18 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
 fn registerIdle(server: *Server, conn: *Conn) bool {
     if (comptime builtin.os.tag != .linux) return false;
     if (server.epoll_fd.load(.acquire) < 0) return false;
+    // Bounded idle set: past the cap the connection closes instead
+    // of growing epoll/RAM without limit (backpressure).
+    if (server.idle_total.load(.monotonic) >= max_idle_conns) {
+        _ = server.rejected.fetchAdd(1, .monotonic);
+        return false;
+    }
+    _ = server.idle_total.fetchAdd(1, .monotonic);
     conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
     server.idle_mutex.lock();
     server.idle_queue.append(galloc, conn) catch {
         server.idle_mutex.unlock();
+        _ = server.idle_total.fetchSub(1, .monotonic);
         return false;
     };
     server.idle_mutex.unlock();
@@ -2099,24 +2440,39 @@ fn ioMain(server: *Server) void {
     _ = std.c.epoll_ctl(epfd, 1, wake, &wake_ev); // EPOLL_CTL_ADD
     var idle_list: std.ArrayList(*Conn) = .empty;
     defer idle_list.deinit(galloc);
+    var fresh: std.ArrayList(*Conn) = .empty;
+    defer fresh.deinit(galloc);
+    var earliest_idle_ms: i64 = std.math.maxInt(i64);
     var events: [256]std.c.epoll_event = undefined;
     while (!server.stopping.load(.acquire)) {
         const n = std.c.epoll_wait(epfd, &events, events.len, 250);
-        // Register newly-idle connections.
+        // Register newly-idle connections. Swap lists so capacity
+        // is retained (was: deinit + regrow every loop iteration).
         server.idle_mutex.lock();
-        var fresh = server.idle_queue;
-        server.idle_queue = .empty;
+        std.mem.swap(std.ArrayList(*Conn), &fresh, &server.idle_queue);
         server.idle_mutex.unlock();
         for (fresh.items) |conn| {
             var ev: std.c.epoll_event = .{ .events = 0x001 | 0x2000, .data = .{ .ptr = @intFromPtr(conn) } };
             if (std.c.epoll_ctl(epfd, 1, conn.stream.socket.handle, &ev) == 0) {
-                idle_list.append(galloc, conn) catch destroyConn(conn);
+                conn.idle_index = @intCast(idle_list.items.len);
+                idle_list.append(galloc, conn) catch {
+                    _ = server.idle_total.fetchSub(1, .monotonic);
+                    destroyConn(conn);
+                    continue;
+                };
+                if (conn.last_active_ms < earliest_idle_ms) earliest_idle_ms = conn.last_active_ms;
             } else {
+                _ = server.idle_total.fetchSub(1, .monotonic);
                 destroyConn(conn);
             }
         }
-        fresh.deinit(galloc);
+        fresh.clearRetainingCapacity();
         if (n > 0) {
+            // Batch: one conn lock + one futex wake for all ready
+            // connections (was: lock+wake per connection), and O(1)
+            // idle removal via the stored index (was: linear scan).
+            var ready: [256]*Conn = undefined;
+            var n_ready: usize = 0;
             for (events[0..@intCast(n)]) |ev| {
                 if (ev.data.ptr == 0) {
                     var buf: [8]u8 = undefined;
@@ -2125,34 +2481,57 @@ fn ioMain(server: *Server) void {
                 }
                 const conn: *Conn = @ptrFromInt(ev.data.ptr);
                 _ = std.c.epoll_ctl(epfd, 2, conn.stream.socket.handle, null); // DEL
-                for (idle_list.items, 0..) |c, i| {
-                    if (c == conn) {
-                        _ = idle_list.swapRemove(i);
-                        break;
+                if (conn.idle_index >= 0) {
+                    const idx: usize = @intCast(conn.idle_index);
+                    const moved = idle_list.items[idle_list.items.len - 1];
+                    _ = idle_list.swapRemove(idx);
+                    moved.idle_index = @intCast(idx);
+                    conn.idle_index = -1;
+                }
+                _ = server.idle_total.fetchSub(1, .monotonic);
+                ready[n_ready] = conn;
+                n_ready += 1;
+            }
+            if (n_ready > 0) {
+                var pushed: u32 = 0;
+                server.conn_mutex.lock();
+                for (ready[0..n_ready]) |conn| {
+                    if (server.conn_queue.push(conn)) {
+                        pushed += 1;
+                    } else {
+                        _ = server.rejected.fetchAdd(1, .monotonic);
+                        destroyConn(conn);
                     }
                 }
-                server.conn_mutex.lock();
-                server.conn_queue.append(galloc, conn) catch {
-                    server.conn_mutex.unlock();
-                    destroyConn(conn);
-                    continue;
-                };
-                _ = server.conn_waiting.fetchAdd(1, .monotonic);
                 server.conn_mutex.unlock();
-                _ = server.conn_epoch.fetchAdd(1, .release);
-                server.io.futexWake(u32, &server.conn_epoch.raw, 1);
+                if (pushed > 0) {
+                    _ = server.conn_waiting.fetchAdd(pushed, .monotonic);
+                    _ = server.conn_epoch.fetchAdd(1, .release);
+                    server.io.futexWake(u32, &server.conn_epoch.v.raw, pushed);
+                }
             }
         }
-        // Idle expiry.
+        // Idle expiry, gated on the earliest deadline: no O(n) scan
+        // of thousands of idle sockets every 250ms when none can
+        // possibly have expired yet.
         const now = std.Io.Clock.real.now(server.io).toMilliseconds();
-        var i: usize = 0;
-        while (i < idle_list.items.len) {
-            const conn = idle_list.items[i];
-            if (now - conn.last_active_ms > @as(i64, @intCast(server.idle_ms))) {
-                _ = std.c.epoll_ctl(epfd, 2, conn.stream.socket.handle, null);
-                _ = idle_list.swapRemove(i);
-                destroyConn(conn);
-            } else i += 1;
+        if (now - earliest_idle_ms > @as(i64, @intCast(server.idle_ms))) {
+            earliest_idle_ms = std.math.maxInt(i64);
+            var i: usize = 0;
+            while (i < idle_list.items.len) {
+                const conn = idle_list.items[i];
+                if (now - conn.last_active_ms > @as(i64, @intCast(server.idle_ms))) {
+                    _ = std.c.epoll_ctl(epfd, 2, conn.stream.socket.handle, null);
+                    const moved = idle_list.items[idle_list.items.len - 1];
+                    _ = idle_list.swapRemove(i);
+                    moved.idle_index = @intCast(i);
+                    _ = server.idle_total.fetchSub(1, .monotonic);
+                    destroyConn(conn);
+                } else {
+                    if (conn.last_active_ms < earliest_idle_ms) earliest_idle_ms = conn.last_active_ms;
+                    i += 1;
+                }
+            }
         }
     }
     for (idle_list.items) |conn| destroyConn(conn);
@@ -2185,23 +2564,16 @@ fn acceptorMain(server: *Server) void {
             // Listen socket is nonblocking on Linux: accept until
             // EAGAIN instead of a poll(0) syscall per connection.
             const stream = server.listen.accept(server.io) catch break;
-            if (comptime builtin.os.tag == .linux) {
-                const one: c_int = 1;
-                _ = std.c.setsockopt(stream.socket.handle, 6, 1, &one, @sizeOf(c_int));
-                // Clamp socket buffers (Zig #14 idea): hundreds of
-                // thousands of keep-alive sockets must fit RAM;
-                // default autotuned buffers bloat kernel memory
-                // per connection. 16 KiB each way is plenty for
-                // request/response traffic here.
-                const bufsz: c_int = 16384;
-                _ = std.c.setsockopt(stream.socket.handle, 1, 8, &bufsz, @sizeOf(c_int)); // SO_RCVBUF
-                _ = std.c.setsockopt(stream.socket.handle, 1, 7, &bufsz, @sizeOf(c_int)); // SO_SNDBUF
-            }
+            // TCP_NODELAY + clamped buffers are set once on the
+            // listen socket and inherited by accepted sockets
+            // (verified on Linux): 3 setsockopt syscalls per
+            // connection saved.
             const conn = galloc.create(Conn) catch {
                 stream.close(server.io);
                 continue;
             };
-            conn.* = .{ .server = server, .stream = stream, .rbuf = galloc.alloc(u8, 4096) catch &.{} };
+            conn.* = .{ .server = server, .stream = stream };
+            conn.rbuf = &conn.rbuf_storage;
             batch[n_batch] = conn;
             n_batch += 1;
             // Non-Linux listen sockets stay blocking: one accept
@@ -2216,57 +2588,40 @@ fn acceptorMain(server: *Server) void {
         server.conn_mutex.lock();
         var accepted: usize = 0;
         for (batch[0..n_batch]) |conn| {
-            const queued = server.conn_queue.items.len - server.conn_head;
-            if (queued >= 65536) {
+            if (!server.conn_queue.push(conn)) {
+                _ = server.rejected.fetchAdd(1, .monotonic);
                 conn.stream.close(server.io);
-                if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
                 galloc.destroy(conn);
                 continue;
             }
-            server.conn_queue.append(galloc, conn) catch {
-                conn.stream.close(server.io);
-                if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
-                galloc.destroy(conn);
-                continue;
-            };
             accepted += 1;
         }
-        _ = server.conn_waiting.fetchAdd(@intCast(accepted), .monotonic);
         server.conn_mutex.unlock();
         if (accepted > 0) {
+            _ = server.conn_waiting.fetchAdd(@intCast(accepted), .monotonic);
             _ = server.conn_epoch.fetchAdd(1, .release);
-            server.io.futexWake(u32, &server.conn_epoch.raw, @intCast(accepted));
+            server.io.futexWake(u32, &server.conn_epoch.v.raw, @intCast(accepted));
         }
     }
     // Wake every worker so they can see stopping and exit.
     _ = server.conn_epoch.fetchAdd(1, .release);
-    server.io.futexWake(u32, &server.conn_epoch.raw, std.math.maxInt(u32));
+    server.io.futexWake(u32, &server.conn_epoch.v.raw, std.math.maxInt(u32));
 }
 
 fn workerMain(server: *Server) void {
     while (!server.stopping.load(.acquire)) {
         server.conn_mutex.lock();
-        if (server.conn_head < server.conn_queue.items.len) {
-            const stream = server.conn_queue.items[server.conn_head];
-            server.conn_head += 1;
+        if (server.conn_queue.pop()) |conn| {
             _ = server.conn_waiting.fetchSub(1, .monotonic);
-            if (server.conn_head == server.conn_queue.items.len) {
-                server.conn_queue.clearRetainingCapacity();
-                server.conn_head = 0;
-            } else if (server.conn_head > 1024) {
-                const rest = server.conn_queue.items.len - server.conn_head;
-                std.mem.copyForwards(*Conn, server.conn_queue.items[0..rest], server.conn_queue.items[server.conn_head..]);
-                server.conn_queue.shrinkRetainingCapacity(rest);
-                server.conn_head = 0;
-            }
             server.conn_mutex.unlock();
-            handleConn(server, stream);
+            handleConn(server, conn);
+            flushServed();
             continue;
         }
         const epoch = server.conn_epoch.load(.acquire);
         server.conn_mutex.unlock();
         if (server.stopping.load(.acquire)) break;
-        server.io.futexWaitUncancelable(u32, &server.conn_epoch.raw, epoch);
+        server.io.futexWaitUncancelable(u32, &server.conn_epoch.v.raw, epoch);
     }
 }
 
@@ -2315,32 +2670,45 @@ pub export fn yatta_server_start(
         // set both; constants: TCP_DEFER_ACCEPT=9, TCP_NODELAY=1).
         const one: c_int = 1;
         _ = std.c.setsockopt(server.listen.socket.handle, 6, 9, &one, @sizeOf(c_int));
+        // Inherited by accepted sockets: no Nagle delay, clamped
+        // buffers so hundreds of thousands of keep-alive sockets
+        // fit RAM (16 KiB each way; kernel doubles the value).
+        _ = std.c.setsockopt(server.listen.socket.handle, 6, 1, &one, @sizeOf(c_int)); // TCP_NODELAY
+        const bufsz: c_int = 16384;
+        _ = std.c.setsockopt(server.listen.socket.handle, 1, 8, &bufsz, @sizeOf(c_int)); // SO_RCVBUF
+        _ = std.c.setsockopt(server.listen.socket.handle, 1, 7, &bufsz, @sizeOf(c_int)); // SO_SNDBUF
         const flags = std.c.fcntl(server.listen.socket.handle, 3, @as(c_int, 0)); // F_GETFL
         if (flags >= 0) _ = std.c.fcntl(server.listen.socket.handle, 4, flags | 0o4000); // F_SETFL|O_NONBLOCK
     }
     server.tls = tls_cfg;
     server.max_body = if (max_body == 0) 10 * 1024 * 1024 else max_body;
     server.idle_ms = if (idle_ms == 0) 255000 else idle_ms;
+    server.fast_ptr = .init(0);
     server.stopping = .init(false);
     server.next_id = .init(1);
     server.active_conns = .init(0);
     server.served = .init(0);
-    server.queue_mutex = .{};
+    server.rejected = .init(0);
+    server.inflight = @splat(.{});
+    server.ws_mutex = .{};
+    server.ws_map = .empty;
+    server.streams_mutex = .{};
+    server.conn_streams = .empty;
     server.pending_mutex = .{};
+    server.pending = .empty;
+    server.pending_spare = .empty;
     server.conn_waiting = .init(0);
     server.pending_epoch = .init(0);
-    server.pending = .empty;
-    server.inflight = .empty;
-    server.ws_map = .empty;
-    server.conn_streams = .empty;
     server.conn_mutex = .{};
-    server.conn_queue = .empty;
-    server.conn_head = 0;
-    server.conn_epoch = .init(0);
+    server.conn_queue = .{};
     server.idle_mutex = .{};
     server.idle_queue = .empty;
+    server.idle_total = .init(0);
     server.epoll_fd = .init(-1);
     server.idle_wake_fd = .init(-1);
+    server.conn_epoch = .init(0);
+    server.item_pool_mutex = .{};
+    server.item_pool = .empty;
     var handle: i64 = -5;
     {
         registry_mutex.lock();
@@ -2380,7 +2748,7 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
     }
     server.stopping.store(true, .release);
     _ = server.conn_epoch.fetchAdd(1, .release);
-    server.io.futexWake(u32, &server.conn_epoch.raw, std.math.maxInt(u32));
+    server.io.futexWake(u32, &server.conn_epoch.v.raw, std.math.maxInt(u32));
     if (comptime builtin.os.tag == .linux) {
         const wfd = server.idle_wake_fd.load(.acquire);
         if (wfd >= 0) {
@@ -2390,17 +2758,21 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
     }
     server.listen.socket.close(server.io);
     if (force != 0) {
-        server.queue_mutex.lock();
-        var it = server.inflight.valueIterator();
-        while (it.next()) |item| {
-            item.*.resp_state.store(2, .release);
-            server.io.futexWake(u32, &item.*.resp_state.raw, 1);
+        for (&server.inflight) |*sh| {
+            sh.mutex.lock();
+            var it = sh.map.valueIterator();
+            while (it.next()) |item| {
+                item.*.resp_state.store(2, .release);
+                server.io.futexWake(u32, &item.*.resp_state.raw, 1);
+            }
+            sh.mutex.unlock();
         }
+        server.streams_mutex.lock();
         var fit = server.conn_streams.valueIterator();
         while (fit.next()) |st| {
             st.shutdown(server.io, .both) catch {};
         }
-        server.queue_mutex.unlock();
+        server.streams_mutex.unlock();
     }
     return 0;
 }
@@ -2418,7 +2790,9 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
     // orderedRemove(0) loop was O(n^2) under the spinlock.
     server.pending_mutex.lock();
     var items = server.pending;
-    server.pending = .empty;
+    server.pending = server.pending_spare;
+    server.pending.clearRetainingCapacity();
+    server.pending_spare = .empty;
     server.pending_mutex.unlock();
     // Bounded pass (top-$12 idea, own implementation): answer at
     // most 128 per poll so one pass cannot monopolize the JS thread
@@ -2446,7 +2820,14 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
                 if (now_ms - items.items[i].enqueued_ms <= 8000)
                     reordered.appendAssumeCapacity(items.items[i]);
             }
-            items.deinit(galloc);
+            // Keep the old list as the spare (capacity retained).
+            server.pending_mutex.lock();
+            if (server.pending_spare.capacity == 0) {
+                server.pending_spare = items;
+            } else {
+                items.deinit(galloc);
+            }
+            server.pending_mutex.unlock();
             items = reordered;
         }
     }
@@ -2474,19 +2855,44 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
         }
         written += need;
         count += 1;
-        if (item.kind != .http) item.deinit();
+        if (item.kind != .http) server.releaseItem(item);
         // http items stay alive in inflight until the worker writes.
     }
-    const leftover = items.items[consumed..];
-    if (leftover.len > 0) {
-        // Older items go back in front of anything enqueued meanwhile.
+    const leftover_len = items.items.len - consumed;
+    const first_leftover = if (leftover_len > 0) items.items[consumed] else null;
+    if (leftover_len > 0) {
+        // Older items go back in front of anything enqueued
+        // meanwhile, merged outside the lock. Was: insertSlice(0)
+        // O(n) memmove under the pending spinlock.
+        std.mem.copyForwards(*Item, items.items[0..leftover_len], items.items[consumed..]);
+        items.shrinkRetainingCapacity(leftover_len);
+        while (true) {
+            server.pending_mutex.lock();
+            if (server.pending.items.len == 0) {
+                server.pending_spare = server.pending;
+                server.pending = items;
+                server.pending_mutex.unlock();
+                break;
+            }
+            var newer = server.pending;
+            server.pending = server.pending_spare;
+            server.pending.clearRetainingCapacity();
+            server.pending_spare = .empty;
+            server.pending_mutex.unlock();
+            items.appendSlice(galloc, newer.items) catch {};
+            newer.clearRetainingCapacity();
+            server.pending_mutex.lock();
+            if (server.pending_spare.capacity == 0) server.pending_spare = newer else newer.deinit(galloc);
+            server.pending_mutex.unlock();
+        }
+    } else {
+        items.clearRetainingCapacity();
         server.pending_mutex.lock();
-        server.pending.insertSlice(galloc, 0, leftover) catch {};
+        if (server.pending_spare.capacity == 0) server.pending_spare = items else items.deinit(galloc);
         server.pending_mutex.unlock();
     }
-    items.deinit(galloc);
-    if (count == 0 and leftover.len > 0) {
-        return -@as(i64, @intCast(4 + leftover[0].serializedLen()));
+    if (count == 0 and first_leftover != null) {
+        return -@as(i64, @intCast(4 + first_leftover.?.serializedLen()));
     }
     std.mem.writeInt(u32, o[0..4], count, .little);
     return @intCast(written);
@@ -2501,7 +2907,7 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
     const empty = server.pending.items.len == 0;
     server.pending_mutex.unlock();
     if (empty and timeout_ms > 0 and !server.stopping.load(.acquire)) {
-        server.io.futexWaitTimeout(u32, &server.pending_epoch.raw, epoch, .{
+        server.io.futexWaitTimeout(u32, &server.pending_epoch.v.raw, epoch, .{
             .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake },
         }) catch {};
     }
@@ -2595,7 +3001,7 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
     var off: usize = 4;
     var accepted: i64 = 0;
     var done: u32 = 0;
-    // One queue-lock acquisition per chunk of lookups, not per reply.
+    // Inflight lookups hit one of 16 shards, not one global lock.
     while (done < count) {
         const Entry = struct { id: u64, status: u16, flags: u8, head: []const u8, body: []const u8, item: ?*Item = null };
         var entries: [128]Entry = undefined;
@@ -2620,9 +3026,7 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
             off += head_len + body_len;
         }
         if (n_entries == 0) break;
-        server.queue_mutex.lock();
-        for (entries[0..n_entries]) |*e| e.item = server.inflight.get(e.id);
-        server.queue_mutex.unlock();
+        for (entries[0..n_entries]) |*e| e.item = server.inflightGet(e.id);
         for (entries[0..n_entries]) |*e| {
             const it = e.item orelse continue;
             if (it.resp_state.load(.acquire) != 0) continue;
@@ -2646,15 +3050,21 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
     return accepted;
 }
 
-/// Append one streaming chunk (final!=0 ends the body).
+/// Append one streaming chunk (final!=0 ends the body). Returns
+/// -4 when the bounded chunk queue is full: JS must wait and retry
+/// (backpressure) instead of buffering a stream without limit.
 pub export fn yatta_server_chunk(handle: i64, id: u64, data: ?[*]const u8, len: usize, final: u32) i32 {
     const server = getServer(handle) orelse return -1;
-    server.queue_mutex.lock();
-    const item = server.inflight.get(id);
-    server.queue_mutex.unlock();
-    const it = item orelse return -2;
+    const it = server.inflightGet(id) orelse return -2;
     it.chunk_mutex.lock();
     if (len > 0) {
+        if (it.chunks.items.len - it.chunk_head >= max_chunk_queue or
+            it.chunk_bytes + len > max_chunk_bytes)
+        {
+            it.chunk_mutex.unlock();
+            _ = server.rejected.fetchAdd(1, .monotonic);
+            return -4;
+        }
         const copy = galloc.dupe(u8, (data orelse return -1)[0..len]) catch {
             it.chunk_mutex.unlock();
             return -3;
@@ -2664,6 +3074,7 @@ pub export fn yatta_server_chunk(handle: i64, id: u64, data: ?[*]const u8, len: 
             it.chunk_mutex.unlock();
             return -3;
         };
+        it.chunk_bytes += len;
     }
     if (final != 0) it.chunk_final = true;
     _ = it.chunk_epoch.fetchAdd(1, .release);
@@ -2674,9 +3085,9 @@ pub export fn yatta_server_chunk(handle: i64, id: u64, data: ?[*]const u8, len: 
 
 pub export fn yatta_server_ws_send(handle: i64, id: u64, opcode: u32, data: ?[*]const u8, len: usize) i32 {
     const server = getServer(handle) orelse return -1;
-    server.queue_mutex.lock();
+    server.ws_mutex.lock();
     const ws = server.ws_map.get(id);
-    server.queue_mutex.unlock();
+    server.ws_mutex.unlock();
     const w = ws orelse return -2;
     const payload: []const u8 = if (len == 0) &.{} else (data orelse return -1)[0..len];
     return if (wsSendFrame(w, @intCast(opcode), payload)) 0 else -3;
@@ -2684,9 +3095,9 @@ pub export fn yatta_server_ws_send(handle: i64, id: u64, opcode: u32, data: ?[*]
 
 pub export fn yatta_server_ws_close(handle: i64, id: u64, code: u32, reason: ?[*]const u8, reason_len: usize) i32 {
     const server = getServer(handle) orelse return -1;
-    server.queue_mutex.lock();
+    server.ws_mutex.lock();
     const ws = server.ws_map.get(id);
-    server.queue_mutex.unlock();
+    server.ws_mutex.unlock();
     const w = ws orelse return -2;
     var buf: [128]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], @intCast(code), .big);
@@ -2708,7 +3119,8 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
     const d = (data orelse return -1)[0..len];
     if (len < 4) return -1;
     const count = std.mem.readInt(u32, d[0..4], .little);
-    var table: std.StringHashMapUnmanaged(*FastRoute) = .empty;
+    const table = galloc.create(FastTable) catch return -2;
+    table.* = .{};
     var off: usize = 4;
     var installed: i64 = 0;
     for (0..count) |_| {
@@ -2744,12 +3156,11 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
             .body = galloc.dupe(u8, body) catch &.{},
         };
         const key_copy = galloc.dupe(u8, key) catch break;
-        table.put(galloc, key_copy, route) catch break;
+        table.map.put(galloc, key_copy, route) catch break;
         installed += 1;
     }
-    server.fast_mutex.lock();
-    server.fast_routes = table; // old table leaked on purpose (see Server)
-    server.fast_mutex.unlock();
+    // Atomic swap; old table leaked on purpose (see Server.fast_ptr).
+    server.fast_ptr.store(@intFromPtr(table), .release);
     return installed;
 }
 
@@ -2759,10 +3170,10 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
     server.pending_mutex.lock();
     const pending = server.pending.items.len;
     server.pending_mutex.unlock();
-    server.queue_mutex.lock();
+    server.ws_mutex.lock();
     const ws_count = server.ws_map.count();
-    server.queue_mutex.unlock();
-    const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d} io_uring={d}", .{
+    server.ws_mutex.unlock();
+    const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d} io_uring={d} rejected={d} idle={d}", .{
         server.port,
         server.active_conns.load(.monotonic),
         server.served.load(.monotonic),
@@ -2770,6 +3181,8 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
         ws_count,
         @intFromBool(server.tls != null),
         @intFromBool(ioUringAvailable()),
+        server.rejected.load(.monotonic),
+        server.idle_total.load(.monotonic),
     }) catch return -2;
     return @intCast(text.len);
 }
@@ -2983,15 +3396,16 @@ const TlsConn = struct {
         return n;
     }
     fn encryptRecord(self: *TlsConn, conn: *Conn, content_type: u8, data: []const u8) !void {
-        // data <= 16384
-        var inner: std.ArrayList(u8) = .empty;
-        defer inner.deinit(galloc);
-        try inner.appendSlice(galloc, data);
-        try inner.append(galloc, content_type);
-        const total = inner.items.len + 16;
+        // data <= 16384. Stack buffers only: was two heap allocs +
+        // copies (inner list + out) per TLS record.
+        var inner_buf: [16385]u8 = undefined;
+        @memcpy(inner_buf[0..data.len], data);
+        inner_buf[data.len] = content_type;
+        const inner = inner_buf[0 .. data.len + 1];
+        const total = inner.len + 16;
         var header: [5]u8 = .{ 23, 3, 3, @intCast(total >> 8), @intCast(total & 0xff) };
-        const out = try galloc.alloc(u8, 5 + total);
-        defer galloc.free(out);
+        var out_buf: [5 + 16385 + 16]u8 = undefined;
+        const out = out_buf[0 .. 5 + total];
         @memcpy(out[0..5], &header);
         const n = nonce(self.write_keys.iv, self.write_keys.seq);
         self.write_keys.seq += 1;
@@ -2999,29 +3413,28 @@ const TlsConn = struct {
             .aes128gcm => {
                 var tag: [16]u8 = undefined;
                 std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(
-                    out[5 .. 5 + inner.items.len],
+                    out[5 .. 5 + inner.len],
                     &tag,
-                    inner.items,
+                    inner,
                     &header,
                     n,
                     self.write_keys.key[0..16].*,
                 );
-                @memcpy(out[5 + inner.items.len ..], &tag);
+                @memcpy(out[5 + inner.len ..], &tag);
             },
             .chacha20 => {
                 var tag: [16]u8 = undefined;
                 std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(
-                    out[5 .. 5 + inner.items.len],
+                    out[5 .. 5 + inner.len],
                     &tag,
-                    inner.items,
+                    inner,
                     &header,
                     n,
                     self.write_keys.key,
                 );
-                @memcpy(out[5 + inner.items.len ..], &tag);
+                @memcpy(out[5 + inner.len ..], &tag);
             },
         }
-        header = header; // silence
         try conn.rawWriteAll(out);
     }
     fn writePlain(self: *TlsConn, conn: *Conn, data: []const u8) !void {
@@ -3042,8 +3455,10 @@ const TlsConn = struct {
         try readRawExact(conn, &header);
         const len = std.mem.readInt(u16, header[3..5], .big);
         if (len > 16645) return error.RecordTooLarge;
-        const payload = try galloc.alloc(u8, len);
-        defer galloc.free(payload);
+        // Stack record buffer + in-place decrypt: was two heap
+        // allocs per record.
+        var payload_buf: [16645]u8 = undefined;
+        const payload = payload_buf[0..len];
         try readRawExact(conn, payload);
         if (header[0] == 20) return 20; // change_cipher_spec, ignore
         if (header[0] == 21) return error.Alert;
@@ -3051,8 +3466,7 @@ const TlsConn = struct {
         if (len < 17) return error.BadRecord;
         const cipher_text = payload[0 .. len - 16];
         const tag = payload[len - 16 ..][0..16].*;
-        const plain = try galloc.alloc(u8, cipher_text.len);
-        defer galloc.free(plain);
+        const plain = cipher_text; // decrypt in place
         const n = nonce(self.read_keys.iv, self.read_keys.seq);
         switch (self.cipher) {
             .aes128gcm => std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(

@@ -278,6 +278,34 @@ describe("native server", () => {
       const dyn = await fetch(`http://127.0.0.1:${server.port}/dynamic`);
       expect(await dyn.json()).toEqual({ ok: true, path: "/dynamic" });
       expect(handlerHits).toBe(1);
+      if (server.native) {
+        // Bounded-queue observability: overflow counter + idle count.
+        expect(server.stats()).toContain("rejected=");
+        expect(server.stats()).toContain("idle=");
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("pipelined POST body then GET (zero-copy body keeps leftover)", async () => {
+    const server = makeServer();
+    try {
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write(
+            "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" +
+              "GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+          );
+        });
+        let data = "";
+        sock.on("data", (chunk) => (data += chunk.toString()));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("pipelined body timeout")), 5000);
+      });
+      expect(raw).toContain('"echo":"hello"');
+      expect(raw).toContain('"/after"');
     } finally {
       await server.stop(true);
     }

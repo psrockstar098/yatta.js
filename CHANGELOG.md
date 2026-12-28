@@ -6,6 +6,45 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native AI-Studio checklist wave (locks, sharing, churn, queues)
+- Lock contention: fast routes are RCU (atomic table pointer, no
+  lock per hit); inflight map sharded 16 ways; ws/streams locks
+  split from inflight; metric counters are atomic cells with a
+  thread-local name cache (no lock after first sight), histograms
+  lock per-histogram only.
+- False sharing: spin mutexes and hot atomics (next_id, served,
+  epochs, conn_waiting) padded to their own 64B cache lines;
+  served counter batched per worker (flush every 64).
+- Heap churn: bounded Item pool, pending/idle list capacity
+  retained across polls, zero-copy buffered request body (echo
+  no longer alloc+memcpy), inline conn read buffer + peer string
+  (one alloc per connection), TLS records stack-buffered with
+  in-place decrypt (was 2 heap allocs per record each way).
+- Bounded queues + backpressure everywhere: pending 8192, conn
+  ring 65536, idle 65536, WS pre-ready 1024 frames/8MiB, stream
+  chunks 256/16MiB (chunk FFI returns -4, JS pauses and retries),
+  cache/jobs 1M, named buckets/breakers/counters/histograms
+  65536. Overflow counted in stats as `rejected=` (+ `idle=`).
+- Syscall/copy: chunked + WS frames + simple errors one writev;
+  TCP_NODELAY/socket-buffer clamp set once on the listen socket
+  and inherited (3 setsockopt saved per accept); idle-ready
+  batching (one lock + one futex wake per epoll batch).
+- O(N) scans removed: conn ring queue (was O(n) compaction under
+  lock), O(1) idle removal via stored index, idle-expiry gated
+  on earliest deadline, chunk pop via head index, event poll
+  jumps by sequence, bounded cache-stats sweep, poll leftover
+  merged outside the lock.
+- Logging/metrics: JS error logging rate-limited (1/s + suppressed
+  count); head/response caches evict oldest instead of clear-all.
+- Big bench (100k c=1000/2000, echo 50k c=500, 3,000 idle, 0
+  errors, two runs): fast 31.5-32.1k rps c=1000 (baseline 29.4k),
+  30.4-30.6k c=2000 (27.9k), CPU 7.4-7.7s (8.1s); native JS lane
+  22.6-23.9k c=1000 (23.3k), CPU ~10.8s (11.2s); echo mixed
+  20.1-23.1k. RSS measured higher this wave (~80-90MB vs
+  69-80MB baseline, pool/spare retention + VM noise). Bun.serve
+  still wins many-connection throughput/CPU/RSS/p99 — full
+  numbers in docs/native.md.
+
 ### Improved — native fairness + zero-copy wave (big tests only)
 - Worker fairness: bounded 4-response quantum per pick, then the
   connection yields to the back of the accept queue (pipelined

@@ -113,6 +113,23 @@ interface PendingUpgrade {
   peer: string;
 }
 
+// Error logging is rate-limited: first error per second logs in
+// full, the rest are counted and summarized. A failing handler
+// under load must not turn into a console-write flood.
+let lastErrLogMs = 0;
+let suppressedErrs = 0;
+function logError(tag: string, err: unknown): void {
+  const now = Date.now();
+  if (now - lastErrLogMs >= 1000) {
+    if (suppressedErrs > 0) console.error(`[native-server] ${suppressedErrs} more errors suppressed`);
+    suppressedErrs = 0;
+    lastErrLogMs = now;
+    console.error(tag, err);
+  } else {
+    suppressedErrs++;
+  }
+}
+
 class NativeServerImpl implements NativeServer {
   readonly native = true;
   readonly fallbackReason = null;
@@ -131,6 +148,7 @@ class NativeServerImpl implements NativeServer {
   // and no copy on flush. Flushed synchronously over FFI, then
   // reset; async completions append between flushes.
   private respBuf = new Uint8Array(64 * 1024);
+  private respView = new DataView(this.respBuf.buffer);
   private respLen = 4;
   private respCount = 0;
   private flushScheduled = false;
@@ -292,7 +310,7 @@ class NativeServerImpl implements NativeServer {
         handlers?.pong?.(ws, Buffer.from(body));
       }
     } catch (err) {
-      console.error("[native-server:websocket]", err);
+      logError("[native-server:websocket]", err);
     }
   }
 
@@ -326,7 +344,10 @@ class NativeServerImpl implements NativeServer {
       cached = { headers, host, wsKey };
       const sensitive = "authorization" in headers || "cookie" in headers;
       if (!sensitive && rawHead.length < 4096) {
-        if (this.headCache.size >= 512) this.headCache.clear();
+        if (this.headCache.size >= 512) {
+          const oldest = this.headCache.keys().next().value;
+          if (oldest !== undefined) this.headCache.delete(oldest);
+        }
         this.headCache.set(rawHead, cached);
       }
     }
@@ -360,7 +381,7 @@ class NativeServerImpl implements NativeServer {
       res = this.opts.error
         ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
         : Response.json({ error: "Internal Server Error" }, { status: 500 });
-      if (!this.opts.error) console.error("[native-server:error]", err);
+      if (!this.opts.error) logError("[native-server:error]", err);
     }
     const upgrade = this.upgrades.get(req);
     if (upgrade) {
@@ -379,7 +400,7 @@ class NativeServerImpl implements NativeServer {
         try {
           this.opts.websocket?.open?.(ws);
         } catch (err) {
-          console.error("[native-server:websocket]", err);
+          logError("[native-server:websocket]", err);
         }
       });
       return;
@@ -437,14 +458,23 @@ class NativeServerImpl implements NativeServer {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.length > 0) {
-          this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0);
+          // -4: bounded chunk queue full. Backpressure: pause
+          // reading the stream until the worker drains, instead
+          // of buffering without limit in native memory.
+          while (
+            this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0) === -4
+          ) {
+            await new Promise((r) => setTimeout(r, 1));
+          }
         }
       }
     } catch {
       // Client gone or stream errored: end the body either way.
     } finally {
       const empty = new Uint8Array(0);
-      this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1);
+      while (this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1) === -4) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
     }
   }
 
@@ -453,7 +483,10 @@ class NativeServerImpl implements NativeServer {
     if (!headBytes) {
       headBytes = encoder.encode(head);
       if (head.length < 1024) {
-        if (this.respHeadCache.size >= 256) this.respHeadCache.clear();
+        if (this.respHeadCache.size >= 256) {
+          const oldest = this.respHeadCache.keys().next().value;
+          if (oldest !== undefined) this.respHeadCache.delete(oldest);
+        }
         this.respHeadCache.set(head, headBytes);
       }
     }
@@ -464,10 +497,11 @@ class NativeServerImpl implements NativeServer {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
+        this.respView = new DataView(grown.buffer);
       }
     }
     const off = this.respLen;
-    const view = new DataView(this.respBuf.buffer, this.respBuf.byteOffset, this.respBuf.byteLength);
+    const view = this.respView;
     view.setBigUint64(off, id, true);
     view.setUint16(off + 8, status, true);
     this.respBuf[off + 10] = flags;
@@ -486,7 +520,7 @@ class NativeServerImpl implements NativeServer {
   private flushResponses(): void {
     this.flushScheduled = false;
     if (this.respCount === 0) return;
-    new DataView(this.respBuf.buffer, this.respBuf.byteOffset, 4).setUint32(0, this.respCount, true);
+    this.respView.setUint32(0, this.respCount, true);
     this.lib.yatta_server_respond(this.handle, this.respBuf.subarray(0, this.respLen), BigInt(this.respLen));
     this.respLen = 4;
     this.respCount = 0;
