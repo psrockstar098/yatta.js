@@ -3391,7 +3391,7 @@ fn flushLoopPending(loop: *Loop) void {
     server.pending.appendSlice(galloc, loop.pending_local.items[0..take]) catch {};
     const qlen = server.pending.items.len;
     server.pending_mutex.unlock();
-    if (take > 0) {
+    if (take > 0 and !server.single_thread) {
         _ = server.pending_epoch.fetchAdd(1, .release);
         server.io.futexWake(u32, &server.pending_epoch.v.raw, 1);
     }
