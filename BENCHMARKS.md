@@ -1,6 +1,6 @@
 # Yatta Benchmarks
 
-> Last run: `2026-12-28T19:07:35Z` · commit [`555a874`](https://github.com/psrockstar098/yatta.js/commit/555a874e346e2dbdb997c8c18ee385150f44c8b4) · `ubuntu-latest`, Bun 1.5.0
+> Last run: `2026-12-28T19:16:59Z` · commit [`b7839ce`](https://github.com/psrockstar098/yatta.js/commit/b7839ceb461d651d296ed4b8b05d4d269e01de0f) · `ubuntu-latest`, Bun 1.5.0
 >
 > Benchmarks run on every push to `main` and weekly via GitHub Actions.
 > Numbers come from shared CI runners, so treat them as relative — the trend matters more than any single value.
@@ -8,15 +8,15 @@
 ## Headline metrics
 
 ```
-  • 25,000 Tasks Completed in  : 56.8 ms
-  • End-to-End Runtime Task Cost    : 0.0243 ms/op
-  • Peak RSS Memory        : 130.7 MB
-  • RSS Heap Memory             : 69.13 MB
-  • Raw Worker IPC Round-Trip      : 0.0154 ms/op
-  • Scheduler + Graph Overhead     : 0.0089 ms/op
-  • Settled Cooldown RSS   : 59.4 MB (Clean GC release)
-  • V8/JSC Heap Used             : 13.35 MB
-  • Worker Fleet Event Loop Lag : 10.10 ms (Zero event-loop freezing ⚡)
+  • 25,000 Tasks Completed in  : 65.3 ms
+  • End-to-End Runtime Task Cost    : 0.0230 ms/op
+  • Peak RSS Memory        : 167.1 MB
+  • RSS Heap Memory             : 69.95 MB
+  • Raw Worker IPC Round-Trip      : 0.0179 ms/op
+  • Scheduler + Graph Overhead     : 0.0051 ms/op
+  • Settled Cooldown RSS   : 58.6 MB (Clean GC release)
+  • V8/JSC Heap Used             : 13.62 MB
+  • Worker Fleet Event Loop Lag : 10.14 ms (Zero event-loop freezing ⚡)
 ```
 
 ## Framework comparison
@@ -31,13 +31,13 @@ frameworks are within each other's spread, the data does not separate them.
 
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
-| Yatta     |      75,878 |     1.00x |     2% | 1.40ms | 2.11ms | 2.52ms |
-| Raw Bun   |      62,608 |     0.83x |    18% | 1.71ms | 2.99ms | 3.92ms |
-| Hono      |      79,516 |     1.05x |    34% | 1.38ms | 1.88ms | 2.37ms |
-| Elysia    |      74,287 |     0.98x |    16% | 1.31ms | 2.69ms | 3.10ms |
-| Express   |      44,842 |     0.59x |     6% | 2.34ms | 3.48ms | 4.66ms |
-| Fastify   |      60,334 |     0.80x |    10% | 1.74ms | 2.69ms | 3.31ms |
-| Koa       |      48,889 |     0.64x |     8% | 2.13ms | 3.21ms | 4.05ms |
+| Yatta     |      77,268 |     1.00x |     4% | 1.41ms | 1.95ms | 2.32ms |
+| Raw Bun   |      64,093 |     0.83x |    11% | 1.43ms | 3.05ms | 3.21ms |
+| Hono      |      78,544 |     1.02x |     6% | 1.39ms | 1.96ms | 2.25ms |
+| Elysia    |      74,097 |     0.96x |    27% | 1.29ms | 2.95ms | 3.11ms |
+| Express   |      45,853 |     0.59x |    19% | 2.22ms | 3.70ms | 4.65ms |
+| Fastify   |      60,095 |     0.78x |     9% | 1.75ms | 2.71ms | 3.20ms |
+| Koa       |      49,342 |     0.64x |     8% | 2.07ms | 3.49ms | 4.34ms |
 
 ## Throughput ladder (worker runtime)
 
@@ -45,12 +45,12 @@ Fast-ping tasks through the worker fleet, 10 → 10,000 concurrent:
 
 | Concurrency | Total Time |  Throughput (ops/s)  |  p50 (ms)  |  p95 (ms)  |  p99 (ms)  |  Max (ms)  |
 |------------:|-----------:|---------------------:|-----------:|-----------:|-----------:|-----------:|
-|          10 |     0.6 ms |               17,114 |       0.26 |       0.27 |       0.27 |       0.27 |
-|         100 |     0.7 ms |              137,095 |       0.22 |       0.36 |       0.39 |       0.39 |
-|         500 |     1.3 ms |              379,097 |       0.61 |       1.04 |       1.09 |       1.10 |
-|        1000 |     2.3 ms |              438,372 |       1.19 |       1.87 |       1.96 |       1.99 |
-|        5000 |    13.9 ms |              360,149 |       7.51 |       9.67 |       9.70 |       9.71 |
-|       10000 |    25.6 ms |              390,707 |      13.98 |      18.30 |      18.71 |      18.92 |
+|          10 |     0.7 ms |               14,246 |       0.31 |       0.31 |       0.31 |       0.31 |
+|         100 |     0.6 ms |              174,097 |       0.17 |       0.35 |       0.38 |       0.38 |
+|         500 |     1.4 ms |              356,113 |       0.67 |       1.06 |       1.12 |       1.14 |
+|        1000 |     2.2 ms |              460,337 |       1.13 |       1.74 |       1.77 |       1.78 |
+|        5000 |    17.2 ms |              290,008 |      10.19 |      13.18 |      13.32 |      13.34 |
+|       10000 |    28.9 ms |              345,815 |      15.13 |      22.17 |      22.54 |      22.83 |
 
 ## Real-world workloads
 
@@ -58,23 +58,23 @@ JSON payload transformation and micro-compute tasks:
 
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |    7.0 ms |            142,926 |     3.13 |     3.91 |     4.07 |       4.10 |     4.10 |
-|        5000 |   17.2 ms |            291,087 |     8.65 |    11.39 |    11.49 |      11.51 |    11.51 |
-|       10000 |   28.7 ms |            348,488 |    13.25 |    21.49 |    21.93 |      22.00 |    22.00 |
-|       25000 |   61.7 ms |            405,111 |    28.87 |    45.20 |    47.48 |      47.63 |    47.64 |
-|       50000 |  111.2 ms |            449,709 |    50.82 |    82.01 |    87.80 |      88.04 |    88.05 |
+|        1000 |    6.8 ms |            147,340 |     2.37 |     3.51 |     4.58 |       4.68 |     4.68 |
+|        5000 |   18.9 ms |            265,147 |     8.04 |    11.96 |    12.24 |      12.25 |    12.25 |
+|       10000 |   29.6 ms |            337,562 |    12.41 |    20.06 |    21.13 |      21.13 |    21.13 |
+|       25000 |   61.5 ms |            406,263 |    30.68 |    45.84 |    48.23 |      48.24 |    48.25 |
+|       50000 |  113.6 ms |            439,996 |    56.00 |    81.12 |    87.42 |      87.66 |    87.66 |
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |    6.0 ms |            166,928 |     2.69 |     3.36 |     3.86 |       3.93 |     3.93 |
-|        5000 |   14.8 ms |            338,670 |     8.03 |    11.18 |    11.63 |      11.65 |    11.65 |
-|       10000 |   35.7 ms |            280,009 |    18.44 |    29.10 |    29.77 |      29.80 |    29.80 |
-|       25000 |   93.3 ms |            267,861 |    52.91 |    76.64 |    81.00 |      81.08 |    81.08 |
-|       50000 |  182.5 ms |            273,953 |    91.13 |   150.71 |   159.86 |     160.01 |   160.02 |
+|        1000 |    5.0 ms |            201,130 |     2.32 |     3.29 |     3.74 |       3.78 |     3.78 |
+|        5000 |   22.5 ms |            221,781 |    12.75 |    17.36 |    17.64 |      17.64 |    17.64 |
+|       10000 |   42.1 ms |            237,726 |    22.38 |    32.62 |    33.16 |      33.20 |    33.20 |
+|       25000 |  101.5 ms |            246,284 |    51.15 |    80.77 |    86.35 |      86.44 |    86.45 |
+|       50000 |  170.7 ms |            292,861 |    91.35 |   139.48 |   148.64 |     148.66 |   148.67 |
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |   16.2 ms |             61,619 |     8.77 |    14.22 |    15.45 |      15.59 |    15.59 |
-|        5000 |   68.5 ms |             73,016 |    35.28 |    58.93 |    64.41 |      65.20 |    65.28 |
-|       10000 |  128.9 ms |             77,555 |    59.74 |   108.89 |   124.53 |     126.18 |   126.36 |
+|        1000 |   15.7 ms |             63,501 |     8.19 |    13.48 |    14.78 |      14.99 |    14.99 |
+|        5000 |   69.1 ms |             72,391 |    36.46 |    60.81 |    66.87 |      67.57 |    67.65 |
+|       10000 |  136.7 ms |             73,137 |    72.12 |   118.51 |   132.13 |     133.36 |   133.55 |
 
 ## Full logs
 
@@ -92,26 +92,26 @@ JSON payload transformation and micro-compute tasks:
   • I/O-Bound Workers : 2 (smol: false)
   • Total OS Threads  : 4
 [1] Layer Overhead Decomposition (Micro-benchmarking 2,000 calls each):
-  • Raw Worker IPC Round-Trip      : 0.0154 ms/op
-  • End-to-End Runtime Task Cost    : 0.0243 ms/op
-  • Scheduler + Graph Overhead     : 0.0089 ms/op
+  • Raw Worker IPC Round-Trip      : 0.0179 ms/op
+  • End-to-End Runtime Task Cost    : 0.0230 ms/op
+  • Scheduler + Graph Overhead     : 0.0051 ms/op
 
 [2] Concurrency Ladder Stress Test (Zero-delay fastPing throughput):
 | Concurrency | Total Time |  Throughput (ops/s)  |  p50 (ms)  |  p95 (ms)  |  p99 (ms)  |  Max (ms)  |
 |------------:|-----------:|---------------------:|-----------:|-----------:|-----------:|-----------:|
-|          10 |     0.6 ms |               17,114 |       0.26 |       0.27 |       0.27 |       0.27 |
-|         100 |     0.7 ms |              137,095 |       0.22 |       0.36 |       0.39 |       0.39 |
-|         500 |     1.3 ms |              379,097 |       0.61 |       1.04 |       1.09 |       1.10 |
-|        1000 |     2.3 ms |              438,372 |       1.19 |       1.87 |       1.96 |       1.99 |
-|        5000 |    13.9 ms |              360,149 |       7.51 |       9.67 |       9.70 |       9.71 |
-|       10000 |    25.6 ms |              390,707 |      13.98 |      18.30 |      18.71 |      18.92 |
+|          10 |     0.7 ms |               14,246 |       0.31 |       0.31 |       0.31 |       0.31 |
+|         100 |     0.6 ms |              174,097 |       0.17 |       0.35 |       0.38 |       0.38 |
+|         500 |     1.4 ms |              356,113 |       0.67 |       1.06 |       1.12 |       1.14 |
+|        1000 |     2.2 ms |              460,337 |       1.13 |       1.74 |       1.77 |       1.78 |
+|        5000 |    17.2 ms |              290,008 |      10.19 |      13.18 |      13.32 |      13.34 |
+|       10000 |    28.9 ms |              345,815 |      15.13 |      22.17 |      22.54 |      22.83 |
 
 [3] Event Loop Latency Under Heavy Compute Load...
-  • Worker Fleet Event Loop Lag : 10.10 ms (Zero event-loop freezing ⚡)
+  • Worker Fleet Event Loop Lag : 10.14 ms (Zero event-loop freezing ⚡)
 
 [4] Memory Footprint Post 10,000-Request Burst:
-  • RSS Heap Memory             : 69.13 MB
-  • V8/JSC Heap Used             : 13.35 MB
+  • RSS Heap Memory             : 69.95 MB
+  • V8/JSC Heap Used             : 13.62 MB
 
 =======================================================
    ✅ BENCHMARK COMPLETE
@@ -136,32 +136,32 @@ JSON payload transformation and micro-compute tasks:
   • CPU-Bound Workers : 1
   • I/O-Bound Workers : 1 (smol: false)
   • Total OS Threads  : 2
-| 1 CPU + 1 IO  |       2 |   39.8 ms |            251,559 |    22.13 |    29.31 |    30.16 |    30.29 |
+| 1 CPU + 1 IO  |       2 |   48.0 ms |            208,276 |    21.84 |    34.68 |    37.88 |    37.95 |
 [Yatta Runtime] Fleet active on 4 CPU cores:
   • CPU-Bound Workers : 1
   • I/O-Bound Workers : 2 (smol: false)
   • Total OS Threads  : 3
-| 1 CPU + 2 IO  |       3 |   28.0 ms |            356,978 |    13.84 |    20.32 |    21.08 |    21.11 |
+| 1 CPU + 2 IO  |       3 |   44.2 ms |            226,101 |    25.26 |    37.06 |    37.32 |    37.35 |
 [Yatta Runtime] Fleet active on 4 CPU cores:
   • CPU-Bound Workers : 2
   • I/O-Bound Workers : 1 (smol: false)
   • Total OS Threads  : 3
-| 2 CPU + 1 IO  |       3 |   25.3 ms |            395,339 |    11.47 |    18.69 |    19.81 |    19.83 |
+| 2 CPU + 1 IO  |       3 |   31.4 ms |            318,568 |    17.65 |    23.95 |    24.43 |    24.66 |
 [Yatta Runtime] Fleet active on 4 CPU cores:
   • CPU-Bound Workers : 2
   • I/O-Bound Workers : 2 (smol: false)
   • Total OS Threads  : 4
-| 2 CPU + 2 IO  |       4 |   22.6 ms |            441,546 |     9.65 |    16.99 |    17.11 |    17.13 |
+| 2 CPU + 2 IO  |       4 |   23.5 ms |            425,683 |    11.02 |    18.31 |    18.34 |    18.37 |
 
 [2] High-Stress Deep Tail Test (25,000 Tasks):
 [Yatta Runtime] Fleet active on 4 CPU cores:
   • CPU-Bound Workers : 2
   • I/O-Bound Workers : 2 (smol: false)
   • Total OS Threads  : 4
-  • 25,000 Tasks Completed in  : 56.8 ms
-  • Peak Throughput Rate       : 440,064 ops/sec
-  • Latency Distribution       : p50: 28.08ms | p90: 43.61ms | p99: 44.80ms | p99.9: 45.05ms | Max: 45.08ms
-  • Memory (RSS)               : Baseline: 92.2 MB | Peak: 105.2 MB | Cooldown: 72.9 MB
+  • 25,000 Tasks Completed in  : 65.3 ms
+  • Peak Throughput Rate       : 382,692 ops/sec
+  • Latency Distribution       : p50: 32.92ms | p90: 51.70ms | p99: 52.97ms | p99.9: 53.02ms | Max: 53.02ms
+  • Memory (RSS)               : Baseline: 97.6 MB | Peak: 110.1 MB | Cooldown: 83.8 MB
 
 =======================================================
    ✅ TUNING BENCHMARK COMPLETE
@@ -186,31 +186,31 @@ JSON payload transformation and micro-compute tasks:
 📊 [WORKLOAD 1] Zero-Delay FastPing (IPC & Scheduler Baseline):
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |    7.0 ms |            142,926 |     3.13 |     3.91 |     4.07 |       4.10 |     4.10 |
-|        5000 |   17.2 ms |            291,087 |     8.65 |    11.39 |    11.49 |      11.51 |    11.51 |
-|       10000 |   28.7 ms |            348,488 |    13.25 |    21.49 |    21.93 |      22.00 |    22.00 |
-|       25000 |   61.7 ms |            405,111 |    28.87 |    45.20 |    47.48 |      47.63 |    47.64 |
-|       50000 |  111.2 ms |            449,709 |    50.82 |    82.01 |    87.80 |      88.04 |    88.05 |
+|        1000 |    6.8 ms |            147,340 |     2.37 |     3.51 |     4.58 |       4.68 |     4.68 |
+|        5000 |   18.9 ms |            265,147 |     8.04 |    11.96 |    12.24 |      12.25 |    12.25 |
+|       10000 |   29.6 ms |            337,562 |    12.41 |    20.06 |    21.13 |      21.13 |    21.13 |
+|       25000 |   61.5 ms |            406,263 |    30.68 |    45.84 |    48.23 |      48.24 |    48.25 |
+|       50000 |  113.6 ms |            439,996 |    56.00 |    81.12 |    87.42 |      87.66 |    87.66 |
 
 📦 [WORKLOAD 2] Real-World 2KB JSON Payload Transformation:
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |    6.0 ms |            166,928 |     2.69 |     3.36 |     3.86 |       3.93 |     3.93 |
-|        5000 |   14.8 ms |            338,670 |     8.03 |    11.18 |    11.63 |      11.65 |    11.65 |
-|       10000 |   35.7 ms |            280,009 |    18.44 |    29.10 |    29.77 |      29.80 |    29.80 |
-|       25000 |   93.3 ms |            267,861 |    52.91 |    76.64 |    81.00 |      81.08 |    81.08 |
-|       50000 |  182.5 ms |            273,953 |    91.13 |   150.71 |   159.86 |     160.01 |   160.02 |
+|        1000 |    5.0 ms |            201,130 |     2.32 |     3.29 |     3.74 |       3.78 |     3.78 |
+|        5000 |   22.5 ms |            221,781 |    12.75 |    17.36 |    17.64 |      17.64 |    17.64 |
+|       10000 |   42.1 ms |            237,726 |    22.38 |    32.62 |    33.16 |      33.20 |    33.20 |
+|       25000 |  101.5 ms |            246,284 |    51.15 |    80.77 |    86.35 |      86.44 |    86.45 |
+|       50000 |  170.7 ms |            292,861 |    91.35 |   139.48 |   148.64 |     148.66 |   148.67 |
 
 ⚡ [WORKLOAD 3] Micro-Compute Tasks (CPU Pool Scheduling):
 | Concurrency | Duration  | Throughput (ops/s) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |
 |------------:|----------:|-------------------:|---------:|---------:|---------:|-----------:|---------:|
-|        1000 |   16.2 ms |             61,619 |     8.77 |    14.22 |    15.45 |      15.59 |    15.59 |
-|        5000 |   68.5 ms |             73,016 |    35.28 |    58.93 |    64.41 |      65.20 |    65.28 |
-|       10000 |  128.9 ms |             77,555 |    59.74 |   108.89 |   124.53 |     126.18 |   126.36 |
+|        1000 |   15.7 ms |             63,501 |     8.19 |    13.48 |    14.78 |      14.99 |    14.99 |
+|        5000 |   69.1 ms |             72,391 |    36.46 |    60.81 |    66.87 |      67.57 |    67.65 |
+|       10000 |  136.7 ms |             73,137 |    72.12 |   118.51 |   132.13 |     133.36 |   133.55 |
 
 📈 Memory Footprint (Post 50,000-Task Burst):
-  • Peak RSS Memory        : 130.7 MB
-  • Settled Cooldown RSS   : 59.4 MB (Clean GC release)
+  • Peak RSS Memory        : 167.1 MB
+  • Settled Cooldown RSS   : 58.6 MB (Clean GC release)
 
 =========================================================================
    ✅ COMPREHENSIVE WORKLOAD BENCHMARK COMPLETE
@@ -236,17 +236,18 @@ Bare single-route dispatch only — no auth/db/middleware. Client shares the run
 
 | Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
-| Yatta     |      75,878 |     1.00x |     2% | 1.40ms | 2.11ms | 2.52ms |
-| Raw Bun   |      62,608 |     0.83x |    18% | 1.71ms | 2.99ms | 3.92ms |
-| Hono      |      79,516 |     1.05x |    34% | 1.38ms | 1.88ms | 2.37ms |
-| Elysia    |      74,287 |     0.98x |    16% | 1.31ms | 2.69ms | 3.10ms |
-| Express   |      44,842 |     0.59x |     6% | 2.34ms | 3.48ms | 4.66ms |
-| Fastify   |      60,334 |     0.80x |    10% | 1.74ms | 2.69ms | 3.31ms |
-| Koa       |      48,889 |     0.64x |     8% | 2.13ms | 3.21ms | 4.05ms |
+| Yatta     |      77,268 |     1.00x |     4% | 1.41ms | 1.95ms | 2.32ms |
+| Raw Bun   |      64,093 |     0.83x |    11% | 1.43ms | 3.05ms | 3.21ms |
+| Hono      |      78,544 |     1.02x |     6% | 1.39ms | 1.96ms | 2.25ms |
+| Elysia    |      74,097 |     0.96x |    27% | 1.29ms | 2.95ms | 3.11ms |
+| Express   |      45,853 |     0.59x |    19% | 2.22ms | 3.70ms | 4.65ms |
+| Fastify   |      60,095 |     0.78x |     9% | 1.75ms | 2.71ms | 3.20ms |
+| Koa       |      49,342 |     0.64x |     8% | 2.07ms | 3.49ms | 4.34ms |
 
-  Yatta vs Raw Bun gap (17%) is inside run-to-run spread (Yatta 2%, Raw 18%) — dispatch overhead not resolved by this benchmark.
+  Yatta dispatch adds about -2.7µs per request over a
+  handler that returns a static Response. That is the whole cost of routing.
 
-  Note: worst spread is 34%, so differences smaller
+  Note: worst spread is 27%, so differences smaller
   than a framework's own spread are not resolved. Read the spread column.
 
   Wrote /tmp/bench/comparison.json
