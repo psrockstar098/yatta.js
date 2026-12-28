@@ -526,4 +526,31 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("async echo distinct and unicode bodies stay exact under flush batching", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request) {
+        return req.text().then((body: string) => new Response(body));
+      },
+    } as any);
+    try {
+      const bodies = Array.from({ length: 64 }, (_, i) =>
+        i === 0 ? "é".repeat(600) : `body-${i}-` + "x".repeat(i * 17),
+      );
+      const results = await Promise.all(
+        bodies.map(async (body) => {
+          const res = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+            method: "POST",
+            body,
+          });
+          return res.text();
+        }),
+      );
+      expect(results).toEqual(bodies);
+    } finally {
+      await server.stop(true);
+    }
+  });
 });

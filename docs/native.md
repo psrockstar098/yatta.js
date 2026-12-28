@@ -576,6 +576,22 @@ throughput on the big bench, still losing CPU and RSS; the
   loses echo/RSS/p99. 1-2x in all is NOT claimed; loop
   continues.
 
+- **Echo flush + RSS idle-GC wave (2026-12-28).** Async
+  completions flush every 32 queued responses synchronously
+  (was: whole microtask drain, response buffer ballooning to
+  batch size), async finish shares the sync inline raw lane,
+  raw prebuild places body at exact head offset (no memmove
+  compaction; unicode digit-boundary shift only), identical-
+  response cache slices only on repeat sighting, and one
+  ungated full GC per idle period returns JSC arena anon
+  pages (smaps ~10MB). Big bench 2 alternating rounds,
+  0 errors: dynamic 33.5k/35.1k rps c=1000, 33.5k/33.5k
+  c=2000, echo 33.7k/33.7k, CPU 5.20/5.08s, RSS
+  49.4/48.4MB; Bun.serve 36.3k/36.2k, 31.9k/33.7k, echo
+  32.4k/33.5k, CPU 5.44/5.25s, RSS 42.3/42.5MB. Native
+  wins echo/c=2000/CPU, loses c=1000/echo p99/RSS.
+  1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

@@ -6,6 +6,30 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: echo flush + RSS idle GC
+- Async handler completions (echo shape) now flush every
+  `YATTA_NATIVE_FLUSH_EVERY` (32) queued responses synchronously
+  instead of waiting for the whole microtask drain — bounds
+  response-buffer growth and tail latency, connections recycle
+  sooner. Async finish uses the same inline raw lane as sync
+  handlers. Raw response prebuild places the body at the exact
+  head offset (ASCII digit-count guess; non-ASCII digit-boundary
+  crossing shifts by the digit difference) — the 1KB memmove
+  compaction is gone. The identical-response cache only slices
+  after a repeat sighting, so varied bodies never pay the copy.
+  Idle GC: one ungated full GC per idle period (the old heap
+  thresholds never fired while JSC arena/code-cache anon pages
+  held RSS; smaps showed ~10MB returned on idle).
+  Big bench, 2 alternating rounds, 0 errors, VM noisy:
+  dynamic 33.5k/35.1k rps c=1000, 33.5k/33.5k c=2000, echo
+  33.7k/33.7k, p99 echo 57.2/52.5ms, idle 3,000 served
+  0.16/0.13s, CPU 5.20/5.08s, RSS 49.4/48.4MB; Bun.serve
+  36.3k/36.2k, 31.9k/33.7k, echo 32.4k/33.5k, p99 echo
+  44.7/47.0ms, idle 0.14/0.11s, CPU 5.44/5.25s, RSS
+  42.3/42.5MB. Honest score: native wins echo throughput,
+  c=2000 and CPU; loses c=1000, echo p99 and RSS (gap
+  ~8.6MB -> ~6-7MB). 1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: mid-batch flush 32
 - Mid-batch response flush default 16→32 sync responses
   (`YATTA_NATIVE_FLUSH_EVERY` still overrides; swept

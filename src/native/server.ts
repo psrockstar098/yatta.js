@@ -482,6 +482,7 @@ export class NativeServerImpl implements NativeServer {
   }
 
   private lastGcMs = 0;
+  private idleGcDone = true;
   private dispatchBatches = 0;
   private prof = process.env.YATTA_NATIVE_PROFILE
     ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0, reqMs: 0, handlerMs: 0, finishMs: 0, textWallMs: 0 }
@@ -508,14 +509,16 @@ export class NativeServerImpl implements NativeServer {
         // tracks live work, not the historical peak. At most
         // once per 5s and only when the heap actually grew.
         const nowMs = Date.now();
-        if (nowMs - this.lastGcMs > 1000) {
+        if (!this.idleGcDone && nowMs - this.lastGcMs > 1000) {
           this.lastGcMs = nowMs;
-          const mem = process.memoryUsage();
-          if (mem.heapUsed > 2 * 1024 * 1024 || mem.heapTotal > 3 * 1024 * 1024) {
-            if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(mem));
-            (globalThis as any).Bun?.gc?.(true);
-            if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc-after]", JSON.stringify(process.memoryUsage()));
-          }
+          this.idleGcDone = true;
+          // One full GC per idle period, ungated: heapUsed/
+          // heapTotal stay under the old thresholds while JSC
+          // arena/code-cache anon pages (the RSS gap vs Bun,
+          // whose runtime GCs on idle itself) never return.
+          if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(process.memoryUsage()));
+          (globalThis as any).Bun?.gc?.(true);
+          if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc-after]", JSON.stringify(process.memoryUsage()));
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respBuf.length > 32768 && this.respCount === 0) {
             this.respBuf = new Uint8Array(32768);
@@ -526,6 +529,8 @@ export class NativeServerImpl implements NativeServer {
         await new Promise((r) => setImmediate(r));
         continue;
       }
+      this.idleGcDone = false;
+      this.lastGcMs = Date.now();
       const dt0 = this.prof ? performance.now() : 0;
       if (this.pointerDispatch) this.dispatchPointers(n);
       else this.dispatch(this.pollBuf, n);
@@ -825,51 +830,51 @@ export class NativeServerImpl implements NativeServer {
       return cached!;
     }
     if (!isUpgrade && maybe) {
-      // Inline finish for the common shape (raw lane, 0-1 headers,
-      // text/json body already resolved): skips sendResponse +
-      // sendResponseBody layers, res.body getter and content-type
-      // classification per request. Anything else falls through
-      // to the full path untouched (peek promise still queues
-      // here, matching sendResponseBody's non-stream handling).
-      const hcount = (maybe.headers as any).count as number | undefined;
-      let inlined = false;
-      if (this.rawOk && (hcount === 0 || hcount === 1)) {
-        const ct = hcount === 1 ? maybe.headers.get("content-type") : null;
-        if (
-          (hcount === 0 || ct) &&
-          !(ct && ct.includes("text/event-stream")) &&
-          (!ct || ct.startsWith("text/") || ct.startsWith("application/json"))
-        ) {
-          let head = "";
-          if (ct) {
-            if (ct === this.lastSingleCt) head = this.lastSingleHead;
-            else {
-              head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
-              if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
-                this.singleHeadCache.set(ct, head);
-              this.lastSingleCt = ct;
-              this.lastSingleHead = head;
-            }
-          }
-          const status = maybe.status;
-          const keepAlive = (flags & 32) !== 0;
-          const peeked = (globalThis as any).Bun?.peek?.(maybe.text());
-          if (typeof peeked === "string") {
-            this.queueResponseText(id, status, head, peeked, keepAlive);
-          } else if (peeked && typeof peeked.then === "function") {
-            void (peeked as Promise<string>).then((text) =>
-              this.queueResponseText(id, status, head, text, keepAlive),
-            );
-          } else {
-            this.queueResponseText(id, status, head, "", keepAlive);
-          }
-          inlined = true;
-        }
-      }
-      if (!inlined) this.sendResponse(id, maybe, (flags & 32) !== 0);
+      if (!this.inlineFinish(id, maybe, (flags & 32) !== 0))
+        this.sendResponse(id, maybe, (flags & 32) !== 0);
     } else this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
+  }
+
+  // Inline finish for the common shape (raw lane, 0-1 headers,
+  // text/json body already resolved): skips sendResponse +
+  // sendResponseBody layers, res.body getter and content-type
+  // classification per request. Anything else returns false and
+  // the full path runs untouched. Async completions (echo) use
+  // the same lane as sync handlers.
+  private inlineFinish(id: number, res: Response, keepAlive: boolean): boolean {
+    if (!this.rawOk) return false;
+    const hcount = (res.headers as any).count as number | undefined;
+    if (hcount !== 0 && hcount !== 1) return false;
+    const ct = hcount === 1 ? res.headers.get("content-type") : null;
+    if (hcount === 1 && !ct) return false;
+    if (ct && (ct.includes("text/event-stream") ||
+        !(ct.startsWith("text/") || ct.startsWith("application/json"))))
+      return false;
+    let head = "";
+    if (ct) {
+      if (ct === this.lastSingleCt) head = this.lastSingleHead;
+      else {
+        head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
+        if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
+          this.singleHeadCache.set(ct, head);
+        this.lastSingleCt = ct;
+        this.lastSingleHead = head;
+      }
+    }
+    const status = res.status;
+    const peeked = (globalThis as any).Bun?.peek?.(res.text());
+    if (typeof peeked === "string") {
+      this.queueResponseText(id, status, head, peeked, keepAlive);
+    } else if (peeked && typeof peeked.then === "function") {
+      void (peeked as Promise<string>).then((text) =>
+        this.queueResponseText(id, status, head, text, keepAlive),
+      );
+    } else {
+      this.queueResponseText(id, status, head, "", keepAlive);
+    }
+    return true;
   }
 
   private finishHttp(
@@ -906,7 +911,7 @@ export class NativeServerImpl implements NativeServer {
       this.queueResponse(id, 404, "content-type: text/plain", encoder.encode("not found"), 0);
       return;
     }
-    this.sendResponse(id, res, keepAlive);
+    if (!this.inlineFinish(id, res, keepAlive)) this.sendResponse(id, res, keepAlive);
   }
 
   private singleHeadCache = new Map<string, string>();
@@ -1092,14 +1097,14 @@ export class NativeServerImpl implements NativeServer {
     this.respBuf.set(body, off + 20 + headBytes.length);
     this.respLen = (off + recLen + 3) & ~3;
     this.respCount += 1;
-    if (!this.inDispatch && !this.flushScheduled) {
-      this.flushScheduled = true;
-      queueMicrotask(() => this.flushResponses());
-    }
+    this.afterQueue();
   }
 
   private rawHeadCache = new Map<string, { pre: string; post: string }>();
   private lastRaw: { status: number; head: string; text: string; keepAlive: boolean; bytes: Uint8Array } | null = null;
+  // Candidate text seen once: only a repeat pays the slice copy
+  // that populates lastRaw (varied bodies never slice).
+  private lastRawCandidate = "";
   // Raw prebuilt responses bypass Zig head-building; TLS needs
   // the split head/body for encryption and cache routes store
   // head/body separately, so those lanes keep the classic path.
@@ -1127,10 +1132,7 @@ export class NativeServerImpl implements NativeServer {
       this.respBuf.set(headBytes, off + 20);
       this.respLen = (bodyOff + written + 3) & ~3;
       this.respCount += 1;
-      if (!this.inDispatch && !this.flushScheduled) {
-        this.flushScheduled = true;
-        queueMicrotask(() => this.flushResponses());
-      }
+      this.afterQueue();
       return;
     }
     // Repeated identical response (health/JSON fleets): copy the
@@ -1154,33 +1156,16 @@ export class NativeServerImpl implements NativeServer {
       this.respBuf.set(last.bytes, off2 + 20);
       this.respLen = (off2 + 20 + last.bytes.length + 3) & ~3;
       this.respCount += 1;
-      if (!this.inDispatch && !this.flushScheduled) {
-        this.flushScheduled = true;
-        queueMicrotask(() => this.flushResponses());
-      }
+      this.afterQueue();
       return;
     }
     // Prebuild the full HTTP response (head+body contiguous) so
-    // Zig does one write with no head build / writev. Reserve
-    // head room, encode body after it, then fill the head in.
-    const maxBody = text.length * 3;
-    const headRoom = 320 + head.length;
-    const recMax = 20 + headRoom + maxBody;
-    if (this.respLen + recMax > this.respBuf.length) {
-      if (this.respCount > 0) this.flushResponses();
-      if (4 + recMax > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
-        grown.set(this.respBuf.subarray(0, this.respLen));
-        this.respBuf = grown;
-        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
-      }
-    }
-    const off = this.respLen;
-    const bodyOff = off + 20 + headRoom;
-    const { written } = encoder.encodeInto(
-      text,
-      this.respBuf.subarray(bodyOff, bodyOff + maxBody),
-    );
+    // Zig does one write with no head build / writev. The head
+    // length is known up to the digit count of the encoded body
+    // length; ASCII text encodes 1:1, so guessing written =
+    // text.length places the body exactly and the head fills in
+    // with no memmove. Non-ASCII crossing a digit boundary
+    // shifts the body by the digit difference only.
     const cacheKey = `${status}\0${keepAlive ? 1 : 0}\0${head}`;
     let parts = this.rawHeadCache.get(cacheKey);
     if (!parts) {
@@ -1196,29 +1181,63 @@ export class NativeServerImpl implements NativeServer {
       };
       if (this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
     }
+    const digits = (v: number) => v < 10 ? 1 : v < 100 ? 2 : v < 1000 ? 3 : v < 10000 ? 4 : v < 100000 ? 5 : v < 1000000 ? 6 : 7;
+    const guessHeadLen = parts.pre.length + digits(text.length) + parts.post.length;
+    const maxBody = text.length * 3;
+    const recMax = 20 + guessHeadLen + 8 + maxBody;
+    if (this.respLen + recMax > this.respBuf.length) {
+      if (this.respCount > 0) this.flushResponses();
+      if (4 + recMax > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
+        grown.set(this.respBuf.subarray(0, this.respLen));
+        this.respBuf = grown;
+        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+      }
+    }
+    const off = this.respLen;
+    let bodyOff = off + 20 + guessHeadLen;
+    const { written } = encoder.encodeInto(
+      text,
+      this.respBuf.subarray(bodyOff, bodyOff + maxBody),
+    );
     const headText = parts.pre + written + parts.post;
     const headLen = headText.length; // ASCII head: bytes == chars
-    const headStart = bodyOff - headLen;
-    encoder.encodeInto(headText, this.respBuf.subarray(headStart, bodyOff));
-    const view = this.respView;
+    if (headLen !== guessHeadLen) {
+      const newBodyOff = off + 20 + headLen;
+      this.respBuf.copyWithin(newBodyOff, bodyOff, bodyOff + written);
+      bodyOff = newBodyOff;
+    }
+    encoder.encodeInto(headText, this.respBuf.subarray(off + 20, bodyOff));
     const r32 = this.resp32; const w = off >> 2;
     r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
-    // Body record starts at headStart: shift record fields by
-    // pointing body_len over head+body and moving the 20-byte
-    // record header to just before headStart.
-    const recOff = headStart - 20;
-    this.respBuf.copyWithin(recOff, off, off + 20);
-    view.setUint32(recOff + 16, headLen + written, true);
-    // Compact the reserved head room gap: records stay contiguous.
-    this.respBuf.copyWithin(off, recOff, bodyOff + written);
-    this.respLen = (off + 20 + headLen + written + 3) & ~3;
-    this.lastRaw = {
-      status, head, text, keepAlive,
-      bytes: this.respBuf.slice(off + 20, off + 20 + headLen + written),
-    };
+    r32[w + 4] = headLen + written;
+    this.respLen = (bodyOff + written + 3) & ~3;
+    if (text === this.lastRawCandidate) {
+      this.lastRaw = {
+        status, head, text, keepAlive,
+        bytes: this.respBuf.slice(off + 20, bodyOff + written),
+      };
+    } else {
+      this.lastRawCandidate = text;
+    }
     this.respCount += 1;
-    if (!this.inDispatch && !this.flushScheduled) {
+    this.afterQueue();
+  }
+
+  // Queue-side flush discipline: inside dispatch the batch loop
+  // flushes (mid-batch every flushEvery); outside dispatch (async
+  // handler completions, e.g. echo) flush synchronously once
+  // flushEvery responses accumulate instead of waiting for the
+  // whole microtask drain — bounds respBuf growth and tail
+  // latency, clients recycle connections sooner.
+  private afterQueue(): void {
+    if (this.inDispatch) return;
+    if (this.flushEvery > 0 && this.respCount >= this.flushEvery) {
+      this.flushResponses();
+      return;
+    }
+    if (!this.flushScheduled) {
       this.flushScheduled = true;
       queueMicrotask(() => this.flushResponses());
     }
