@@ -553,4 +553,43 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("binary and streamed-text single-header bodies stay exact (bytes lane)", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request) {
+        const p = new URL(req.url).pathname;
+        if (p === "/bin")
+          return new Response(new Uint8Array([0, 255, 1, 2, 254]), {
+            headers: { "content-type": "application/octet-stream" },
+          });
+        if (p === "/stream-text")
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(new TextEncoder().encode("streamed"));
+                c.close();
+              },
+            }),
+            { headers: { "content-type": "text/plain" } },
+          );
+        return Response.json({ ok: true });
+      },
+    } as any);
+    try {
+      // Repeat each shape: second hit exercises the repeat cache.
+      for (let i = 0; i < 2; i++) {
+        const bin = await fetch(`http://127.0.0.1:${server.port}/bin`);
+        expect(bin.headers.get("content-type")).toBe("application/octet-stream");
+        expect([...new Uint8Array(await bin.arrayBuffer())]).toEqual([0, 255, 1, 2, 254]);
+        const st = await fetch(`http://127.0.0.1:${server.port}/stream-text`);
+        expect(await st.text()).toBe("streamed");
+        const js = await fetch(`http://127.0.0.1:${server.port}/json`);
+        expect(await js.json()).toEqual({ ok: true });
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
 });

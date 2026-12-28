@@ -540,6 +540,9 @@ export class NativeServerImpl implements NativeServer {
           this.lastSingleCtOk = false;
           this.lastRaw = null;
           this.lastRawCandidate = "";
+          this.lastRawHead = null;
+          this.lastRawBytes = null;
+          this.lastRawBytesCandidate = null;
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respCount > 0) this.flushResponses();
           if (this.respBuf.length > 32768) {
@@ -867,13 +870,20 @@ export class NativeServerImpl implements NativeServer {
   }
 
   // Inline finish for the common shape (raw lane, 0-1 headers,
-  // text/json body already resolved): skips sendResponse +
-  // sendResponseBody layers, res.body getter and content-type
-  // classification per request. Anything else returns false and
-  // the full path runs untouched. Async completions (echo) use
-  // the same lane as sync handlers.
+  // body already resolved): skips sendResponse + sendResponseBody
+  // layers and the res.body getter per request. Anything else
+  // returns false and the full path runs untouched. Async
+  // completions (echo) use the same lane as sync handlers.
+  // Body extraction is res.bytes() + Bun.peek: measured ~1.2us/req
+  // cheaper than res.text() + peek + encodeInto (the promise and
+  // the UTF-8 encode both vanish; string/JSON/binary bodies are
+  // already bytes inside Bun). bytes() consumes the body, so the
+  // SSE exclusion is decided before calling it; a streamed
+  // non-SSE body buffers whole here exactly as the old text()
+  // lane did. Declared-length/stream-mark headers make hcount 2+,
+  // so those shapes never reach this lane.
   private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean): boolean {
-    if (!this.rawOk) return false;
+    if (!this.rawOk || typeof (res as any).bytes !== "function") return false;
     const hdrs = res.headers;
     const hcount = (hdrs as any).count as number | undefined;
     if (hcount !== 0 && hcount !== 1) return false;
@@ -882,12 +892,10 @@ export class NativeServerImpl implements NativeServer {
     let head = "";
     if (ct) {
       // Fleets repeat one content-type: the last-seen shortcut
-      // carries its classification, skipping three string scans.
+      // carries its classification, skipping the string scan.
       if (ct === this.lastSingleCt && this.lastSingleCtOk) head = this.lastSingleHead;
       else {
-        if (ct.includes("text/event-stream") ||
-            !(ct.startsWith("text/") || ct.startsWith("application/json")))
-          return false;
+        if (ct.includes("text/event-stream")) return false;
         head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
         if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
           this.singleHeadCache.set(ct, head);
@@ -897,17 +905,115 @@ export class NativeServerImpl implements NativeServer {
       }
     }
     const status = res.status;
-    const peeked = (globalThis as any).Bun?.peek?.(res.text());
-    if (typeof peeked === "string") {
-      this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive);
+    const peeked = (globalThis as any).Bun?.peek?.((res as any).bytes());
+    if (peeked instanceof Uint8Array) {
+      this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive);
     } else if (peeked && typeof peeked.then === "function") {
-      void (peeked as Promise<string>).then((text) =>
-        this.queueResponseText(idLo, idHi, status, head, text, keepAlive),
+      void (peeked as Promise<Uint8Array>).then((bytes) =>
+        this.queueResponseBytes(idLo, idHi, status, head, bytes, keepAlive),
       );
     } else {
-      this.queueResponseText(idLo, idHi, status, head, "", keepAlive);
+      this.queueResponseBytes(idLo, idHi, status, head, EMPTY_BODY, keepAlive);
     }
     return true;
+  }
+
+  // Raw prebuilt head+body from already-encoded body bytes: two
+  // native copies into respBuf, no encode, no head build. The
+  // full head (with exact content-length) is cached last-seen;
+  // fleets repeat status+type+length every response.
+  private lastRawHead: { status: number; head: string; keepAlive: boolean; bodyLen: number; bytes: Uint8Array } | null = null;
+  // Repeated small body (health/JSON fleets): one copy of the
+  // cached raw response instead of head+body two copies. The
+  // memcmp is JS, so only small bodies qualify; large/echo
+  // bodies take the native two-copy path below. Populated only
+  // on a repeat sighting, varied bodies never pay the slice.
+  private lastRawBytes: { status: number; head: string; keepAlive: boolean; body: Uint8Array; raw: Uint8Array } | null = null;
+  private lastRawBytesCandidate: Uint8Array | null = null;
+  private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false): void {
+    if (!this.rawOk) {
+      this.queueResponse(idLo, idHi, status, head, body, 0);
+      return;
+    }
+    if (body.length <= 256) {
+      const lr = this.lastRawBytes;
+      if (lr && lr.status === status && lr.head === head && lr.keepAlive === keepAlive && bytesEqual(lr.body, body)) {
+        const recLen = 20 + lr.raw.length;
+        if (this.respLen + recLen + 3 > this.respBuf.length) {
+          if (this.respCount > 0) this.flushResponses();
+          if (4 + recLen > this.respBuf.length) {
+            const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+            grown.set(this.respBuf.subarray(0, this.respLen));
+            this.respBuf = grown;
+            this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+          }
+        }
+        const off = this.respLen;
+        const r32 = this.resp32; const w = off >> 2;
+        r32[w] = idLo; r32[w + 1] = idHi;
+        r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
+        r32[w + 4] = lr.raw.length;
+        this.respBuf.set(lr.raw, off + 20);
+        this.respLen = (off + recLen + 3) & ~3;
+        this.respCount += 1;
+        this.afterQueue();
+        return;
+      }
+    }
+    let headBytes: Uint8Array;
+    const last = this.lastRawHead;
+    if (last && last.status === status && last.head === head && last.keepAlive === keepAlive && last.bodyLen === body.length) {
+      headBytes = last.bytes;
+    } else {
+      const cacheKey = `${status}\0${keepAlive ? 1 : 0}\0${head}`;
+      let parts = this.rawHeadCache.get(cacheKey);
+      if (!parts) {
+        const reason =
+          status === 200 ? "OK" : status === 201 ? "Created" : status === 204 ? "No Content"
+          : status === 301 ? "Moved Permanently" : status === 302 ? "Found"
+          : status === 304 ? "Not Modified" : status === 400 ? "Bad Request"
+          : status === 401 ? "Unauthorized" : status === 403 ? "Forbidden"
+          : status === 404 ? "Not Found" : status === 500 ? "Internal Server Error" : "";
+        parts = {
+          pre: `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `,
+          post: `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`,
+        };
+        if (this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
+      }
+      headBytes = encoder.encode(parts.pre + body.length + parts.post);
+      this.lastRawHead = { status, head, keepAlive, bodyLen: body.length, bytes: headBytes };
+    }
+    const recLen = 20 + headBytes.length + body.length;
+    if (this.respLen + recLen + 3 > this.respBuf.length) {
+      if (this.respCount > 0) this.flushResponses();
+      if (4 + recLen > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+        grown.set(this.respBuf.subarray(0, this.respLen));
+        this.respBuf = grown;
+        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+      }
+    }
+    const off = this.respLen;
+    const r32 = this.resp32; const w = off >> 2;
+    r32[w] = idLo; r32[w + 1] = idHi;
+    r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
+    r32[w + 4] = headBytes.length + body.length;
+    this.respBuf.set(headBytes, off + 20);
+    this.respBuf.set(body, off + 20 + headBytes.length);
+    this.respLen = (off + recLen + 3) & ~3;
+    if (body.length <= 256) {
+      if (this.lastRawBytesCandidate && bytesEqual(this.lastRawBytesCandidate, body)) {
+        this.lastRawBytes = {
+          status, head, keepAlive,
+          body: body.slice(),
+          raw: this.respBuf.slice(off + 20, off + recLen),
+        };
+      } else {
+        this.lastRawBytesCandidate = body.slice();
+      }
+    }
+    this.respCount += 1;
+    this.afterQueue();
   }
 
   private finishHttp(

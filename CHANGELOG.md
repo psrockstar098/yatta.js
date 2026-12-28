@@ -6,6 +6,24 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: bytes finish
+- Inline finish extracts response bodies with `res.bytes()` +
+  `Bun.peek` instead of `res.text()` + peek + UTF-8 encode
+  (micro: 502ms vs 661ms per 300k JSON responses), and now
+  covers single-header binary bodies too; SSE still excluded
+  before the body is consumed, declared-length/stream-mark
+  shapes still fall through. Repeated small bodies copy one
+  cached raw response, larger bodies two native copies.
+  Big bench under heavy shared VM load (absolutes a floor),
+  alternating A/B, 0 errors: dynamic 11.5k/11.5k rps c=1000,
+  10.4k/12.2k c=2000, echo 11.0k/10.2k, CPU 5.91/5.56s,
+  idle 3,000 served 0.33/0.47s; previous code 11.4k/11.1k,
+  11.8k/11.9k, echo 10.8k/8.6k, CPU 5.67/5.96s; Bun.serve
+  11.9k/12.2k, echo 10.9k, CPU 6.05s, RSS 27.8MB vs native
+  32.9/45.6MB (reclaim-noisy). Echo/CPU at-or-ahead, GET
+  ~0.96x, RSS still loses. 1-2x in all NOT reached; loop
+  continues.
+
 ### Improved — native dynamic lane: body decode + headers getter
 - LightRequest `text()`/`json()` decode via the shared
   TextDecoder instead of a Buffer view + toString (measured

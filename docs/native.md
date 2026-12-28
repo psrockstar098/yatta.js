@@ -645,6 +645,39 @@ throughput on the big bench, still losing CPU and RSS; the
   throughput mixed within load noise, RSS loses ~7MB.
   1-2x in all is NOT claimed; loop continues.
 
+- **Bytes finish wave (2026-12-28).** Inline finish extracts
+  the body with `res.bytes()` + `Bun.peek` instead of
+  `res.text()` + peek + UTF-8 `encodeInto`: micro-measured
+  ~1.2µs/req cheaper (502ms vs 661ms per 300k JSON responses,
+  near Response.json-only cost) because string/JSON/binary
+  bodies are already bytes inside Bun — the promise and the
+  encode both vanish. The lane now also covers single-header
+  binary bodies (was text/json only); SSE is still excluded
+  before `bytes()` consumes the body, declared-length and
+  stream-mark headers still fall through (header count 2+),
+  and a streamed non-SSE body buffers whole exactly as the
+  old text lane did. Repeated small bodies (<=256B) copy one
+  cached raw response; larger bodies take two native copies
+  (cached head + body). Swept and kept defaults this wave:
+  batch 128/512, accumulation 50/400µs, flush-every 0/16/64,
+  GC cadence 0/500 — all noise or worse under shared load;
+  loop-thread lane (`YATTA_NATIVE_SINGLE=0`) overlapped
+  throughput slightly up but CPU up too, default kept.
+  Big bench under heavy shared VM load (absolutes ~11k rps
+  are a floor, ratios are the signal), alternating A/B vs
+  previous code, 0 errors: new dynamic 11.5k/11.5k rps
+  c=1000, 10.4k/12.2k c=2000, echo 11.0k/10.2k, p99
+  201/199, 473/306, 97/113ms, idle 3,000 served
+  0.33/0.47s, CPU 5.91/5.56s, RSS 32.9/45.6MB (page-reclaim
+  noisy this session); previous code 11.4k/11.1k,
+  11.8k/11.9k, echo 10.8k/8.6k, CPU 5.67/5.96s; Bun.serve
+  same session 11.9k c=1000, 12.2k c=2000, echo 10.9k, CPU
+  6.05s, RSS 27.8MB, idle 0.53s. Honest score: echo and CPU
+  at-or-ahead of Bun this session, GET throughput ~0.96x,
+  RSS still loses. 1-2x in all is NOT claimed; loop
+  continues. Next: RSS remainder and poll/flush syscall
+  cost on the JS thread are the measured ceilings.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
