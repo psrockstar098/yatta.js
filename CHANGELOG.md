@@ -6,6 +6,18 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: finish/flush/RSS
+- `mallopt` arena/trim tuning, unconditional periodic
+  `malloc_trim`, smaller retained item pools and per-connection
+  buffer, `send(MSG_NOSIGNAL|MSG_DONTWAIT)` raw flush, lazy
+  pointer-dispatch buffer, tighter idle GC/buffer shrink.
+  Big bench two alternating runs: dynamic ~35.5-36.2k rps
+  c=1000, 33.2-36.4k c=2000, echo ~33.3-33.8k, CPU
+  5.11-5.25s, RSS 52.5-54.1MB vs Bun.serve ~35.7-36.6k /
+  30.4-34.7k / 33.0-35.5k, CPU 5.10-5.29s, RSS ~42MB —
+  throughput/CPU roughly parity, p99 and RSS still lose.
+  1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: aligned batch records
 - Poll/respond batch records are now 4-byte aligned (32-byte
   poll header, padded response records) so JS reads/writes them

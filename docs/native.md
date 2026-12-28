@@ -444,6 +444,30 @@ loaded VM the dynamic lane measured ~0.93-1.01x of Bun.serve
 throughput on the big bench, still losing CPU and RSS; the
 1-2x-in-all dynamic goal is not claimed.
 
+- **Finish/flush/RSS wave (2026-12-28).** Profile showed the
+  flush FFI call (Zig respond: inline write + resume) at ~3.5s
+  of the big-bench suite and finish (JS response build) ~1.8s.
+  Changes: glibc `mallopt` arena cap (2) + 64KiB trim/mmap
+  thresholds at server start, periodic `malloc_trim` no longer
+  gated on connection count (it never ran with 3,000 idle
+  connections open), retained item pool 384→192 and release
+  batch 256→128, per-connection inline read buffer 1024→512B,
+  raw flush via `send(MSG_NOSIGNAL|MSG_DONTWAIT)` on Linux,
+  pointer-dispatch descriptor buffer allocated only when that
+  lane is on, idle JS GC thresholds lowered and poll/response
+  buffers shrink to 32KiB, cached flush length. Big bench, two
+  alternating runs, 0 errors: dynamic 35.5k/36.2k rps c=1000,
+  33.2k/36.4k c=2000, echo 33.3k/33.8k, idle 3,000 served
+  0.10-0.11s, CPU 5.25/5.11s, RSS 54.1/52.5MB; Bun.serve
+  36.6k/35.7k, 34.7k/30.4k, echo 33.0k/35.5k, idle
+  0.12-0.14s, CPU 5.10/5.29s, RSS ~42MB. Honest score:
+  throughput and CPU are now roughly parity (~0.95-1.02x,
+  VM-noisy), p99 still loses, RSS still loses by ~11MB
+  (anon heap + per-connection state vs Bun's native objects;
+  smaps: ~14.5MB anon + ~30.6MB file vs Bun ~7.9 + ~27.1).
+  1-2x in all on the arbitrary-JS dynamic lane is NOT
+  claimed; template/cache/fast lanes remain the winners.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

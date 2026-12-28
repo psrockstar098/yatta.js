@@ -1889,7 +1889,7 @@ const Conn = struct {
     // Inline buffers last: untouched tail pages stay out of RSS
     // for idle connections (3000-conn bench).
     fast_key_buf: [64]u8 = undefined,
-    rbuf_storage: [1024]u8 = undefined,
+    rbuf_storage: [512]u8 = undefined,
 
     fn retain(self: *Conn) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -2923,6 +2923,7 @@ fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
 // the worker lane with their buffered bytes intact.
 
 extern fn malloc_trim(pad: usize) c_int;
+extern fn mallopt(param: c_int, value: c_int) c_int;
 
 /// Copy src into a retained buffer, growing only when needed.
 fn copyInto(buf: *[]u8, src: []const u8) ?[]u8 {
@@ -3010,7 +3011,7 @@ const Loop = struct {
             self.server.releaseItem(item);
             return;
         };
-        if (self.release_local.items.len >= 256) self.flushReleaseLocal();
+        if (self.release_local.items.len >= 128) self.flushReleaseLocal();
     }
     fn flushReleaseLocal(self: *Loop) void {
         if (self.release_local.items.len == 0) return;
@@ -3025,7 +3026,7 @@ const Loop = struct {
                 }
                 server.slot_free.append(galloc, item.slot) catch {};
             }
-            if (server.item_pool.items.len < 384) {
+            if (server.item_pool.items.len < 192) {
                 server.item_pool.append(galloc, item) catch {};
             } else {
                 // Destroy overflow under the lock is safe here: the
@@ -3130,7 +3131,10 @@ fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool 
         // Raw prebuilt response: plain write, no iovec setup.
         var sent: usize = 0;
         while (sent < body.len) {
-            const n = std.c.write(conn.stream.socket.handle, body.ptr + sent, body.len - sent);
+            const n = if (builtin.os.tag == .linux)
+                std.c.send(conn.stream.socket.handle, body.ptr + sent, body.len - sent, 0x4000 | 0x40)
+            else
+                std.c.write(conn.stream.socket.handle, body.ptr + sent, body.len - sent);
             if (n < 0) {
                 const err = std.c._errno().*;
                 if (err == @intFromEnum(std.c.E.INTR)) continue;
@@ -3843,7 +3847,7 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
         flushServed();
         // Return freed heap pages to the OS after load bursts so
         // RSS tracks live connections, not the historical peak.
-        if (now - loop.last_trim_ms > 1000 and loop.conns.items.len < 256) {
+        if (now - loop.last_trim_ms > 1000) {
             loop.last_trim_ms = now;
             _ = malloc_trim(0);
         }
@@ -4152,6 +4156,16 @@ pub export fn yatta_server_start(
     reuse_port: u32, // bit0 SO_REUSEPORT, bit1 force loop threads
     out_port: ?*u16,
 ) i64 {
+    if (builtin.os.tag == .linux) {
+        // RSS discipline: cap glibc arenas (13 threads otherwise
+        // retain freed pages per-arena), trim/mmap thresholds low
+        // so burst allocations return to the OS instead of sitting
+        // in the heap high-water mark. M_ARENA_MAX=-8,
+        // M_TRIM_THRESHOLD=-1, M_MMAP_THRESHOLD=-3.
+        _ = mallopt(-8, 2);
+        _ = mallopt(-1, 64 * 1024);
+        _ = mallopt(-3, 64 * 1024);
+    }
     if (host_len == 0 or host == null) return -1;
     if ((cert_len == 0) != (key_len == 0)) return -1;
     var tls_cfg: ?*TlsConfig = null;

@@ -303,8 +303,8 @@ export class NativeServerImpl implements NativeServer {
   private pollBuf = new Uint8Array(128 * 1024);
   private pollCap = 131072n;
   // Pointer-dispatch descriptors: 512 x 96 bytes, reused per batch.
-  private descBuf = new Uint8Array(512 * 96);
-  private desc32 = new Uint32Array(this.descBuf.buffer);
+  private descBuf = new Uint8Array(0);
+  private desc32 = new Uint32Array(0);
   private pointerDispatch = false;
   private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
   private peers = new WeakMap<Request, string>();
@@ -380,6 +380,8 @@ export class NativeServerImpl implements NativeServer {
     if (this.pointerDispatch) {
       try {
         this.ptrToArrayBuffer = require("bun:ffi").toArrayBuffer;
+        this.descBuf = new Uint8Array(512 * 96);
+        this.desc32 = new Uint32Array(this.descBuf.buffer);
       } catch {
         this.pointerDispatch = false;
       }
@@ -492,12 +494,12 @@ export class NativeServerImpl implements NativeServer {
         if (nowMs - this.lastGcMs > 2000) {
           this.lastGcMs = nowMs;
           const mem = process.memoryUsage();
-          if (mem.heapUsed > 4 * 1024 * 1024 || mem.heapTotal > 8 * 1024 * 1024) {
+          if (mem.heapUsed > 2 * 1024 * 1024 || mem.heapTotal > 4 * 1024 * 1024) {
             (globalThis as any).Bun?.gc?.(true);
           }
-          if (this.pollBuf.length > 65536) { this.pollBuf = new Uint8Array(65536); this.pollCap = 65536n; }
-          if (this.respBuf.length > 65536 && this.respCount === 0) {
-            this.respBuf = new Uint8Array(65536);
+          if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
+          if (this.respBuf.length > 32768 && this.respCount === 0) {
+            this.respBuf = new Uint8Array(32768);
             this.respView = new DataView(this.respBuf.buffer); this.resp32 = new Uint32Array(this.respBuf.buffer);
             this.respLen = 4;
           }
@@ -1137,12 +1139,18 @@ export class NativeServerImpl implements NativeServer {
     }
   }
 
+  private respLenBig = 0n;
+  private respLenBigFor = -1;
   private flushResponses(): void {
     this.flushScheduled = false;
     if (this.respCount === 0) return;
     this.resp32[0] = this.respCount;
     const ft0 = this.prof ? performance.now() : 0;
-    this.lib.yatta_server_respond(this.handle, this.respBuf, BigInt(this.respLen));
+    if (this.respLenBigFor !== this.respLen) {
+      this.respLenBigFor = this.respLen;
+      this.respLenBig = BigInt(this.respLen);
+    }
+    this.lib.yatta_server_respond(this.handle, this.respBuf, this.respLenBig);
     if (this.prof) this.prof.flushMs += performance.now() - ft0;
     this.respLen = 4;
     this.respCount = 0;
