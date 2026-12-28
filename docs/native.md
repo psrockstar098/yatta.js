@@ -208,6 +208,30 @@ server.native; // true = Zig server, false = Bun.serve fallback
   checks, cached/static JSON, landing payloads — anything whose
   response does not depend on the request. On the Bun.serve
   fallback the same table is checked in JS first.
+- **Template routes — handler execution in Zig (opt-in).**
+  Pattern keys (`GET /users/:id`, `GET /files/*`) with a
+  `template` render per hit entirely in Zig, zero JS:
+  `{{params.id}}`, `{{query.q}}`, `{{headers.x-name}}`,
+  `{{body}}`, `{{method}}`, `{{path}}`, and `{{json:...}}`
+  for JSON-string escaping. Example:
+  `"GET /users/:id": { template: '{"id":"{{json:params.id}}"}' }`.
+- **Response-cache routes (opt-in).** `cache: { ttlMs,
+  varyHeaders }` on any exact/pattern route: first hit runs
+  your JS `fetch` handler, the 200 response is stored in Zig
+  (key = method + full target incl. query + vary header
+  values; bounded 4096 keys per route; Set-Cookie/streaming
+  never cached) and hits serve from Zig until TTL expires.
+  `server.stats()` reports `cache_hits=`/`cache_misses=`.
+  Only opt in routes whose response is safe to reuse.
+- Template/cache big bench (100k c=1000, 100k c=2000, echo
+  50k c=500, 3,000 idle held then served; median of 3
+  alternating runs, 0 errors, VM noisy): template
+  51.6k/41.6k/45.7k rps vs Bun.serve 44.6k/37.6k/36.1k
+  (~1.11-1.27x), cache 43.5k/39.5k/44.0k (~0.98-1.22x),
+  suite CPU ~3.85s vs Bun 4.44s, RSS ~39-41MB both. The
+  arbitrary-JS dynamic lane is unchanged and still loses to
+  Bun (~0.84-0.91x); template/cache routes are how a hot
+  dynamic route moves past it without leaving Yatta's API.
 - Honest speed (this VM, external client process,
   `benchmarks/native-server-external.ts`, JSON response, 0 errors):
   sequential keep-alive — Bun.serve 13.6k/28.4k/29.1k/28.0k rps at
@@ -361,9 +385,9 @@ Yatta's generic shape:
   objects are native C++ in one thread, ours cross FFI with JS
   Request/Response construction plus a Zig loop thread. The
   fast lane beats Bun on every measured axis. 1-2x on the
-  arbitrary-JS dynamic lane is not claimed; it would need
-  handler execution in Zig (template/cache routes) or more
-  cores than this CPU-quota VM gives the bench.
+  arbitrary-JS dynamic lane is not claimed; handler execution
+  in Zig shipped as opt-in template/cache routes (above,
+  ~0.98-1.27x of Bun on the big bench).
 
 ## Roadmap
 

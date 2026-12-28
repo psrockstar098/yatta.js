@@ -311,6 +311,49 @@ describe("native server", () => {
     }
   });
 
+  test("template + cache routes execute in Zig (opt-in)", async () => {
+    let handlerHits = 0;
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: {
+        "GET /users/:id": {
+          template: '{"id":"{{json:params.id}}","q":"{{json:query.q}}","path":"{{path}}"}',
+        },
+        "GET /files/*": { template: "file:{{params.rest}}" },
+        "GET /cached": { cache: { ttlMs: 60_000 } },
+        "GET /cached/:id": { cache: { ttlMs: 60_000 } },
+      },
+      fetch(req: Request) {
+        handlerHits++;
+        return Response.json({ hit: handlerHits, path: new URL(req.url).pathname });
+      },
+    } as any);
+    try {
+      const u = await fetch(`http://127.0.0.1:${server.port}/users/42?q=hi`);
+      expect(await u.json()).toEqual({ id: "42", q: "hi", path: "/users/42" });
+      const f = await fetch(`http://127.0.0.1:${server.port}/files/a/b.txt`);
+      expect(await f.text()).toBe("file:a/b.txt");
+      expect(handlerHits).toBe(0); // template hits never touch JS
+      const c1 = await fetch(`http://127.0.0.1:${server.port}/cached`);
+      expect(await c1.json()).toEqual({ hit: 1, path: "/cached" });
+      const c2 = await fetch(`http://127.0.0.1:${server.port}/cached`);
+      expect(await c2.json()).toEqual({ hit: 1, path: "/cached" }); // Zig cache
+      expect(handlerHits).toBe(1);
+      const p1 = await fetch(`http://127.0.0.1:${server.port}/cached/7`);
+      expect(await p1.json()).toEqual({ hit: 2, path: "/cached/7" });
+      const p2 = await fetch(`http://127.0.0.1:${server.port}/cached/7`);
+      expect(await p2.json()).toEqual({ hit: 2, path: "/cached/7" });
+      const p3 = await fetch(`http://127.0.0.1:${server.port}/cached/8`);
+      expect(await p3.json()).toEqual({ hit: 3, path: "/cached/8" }); // per-key
+      if (server.native) {
+        expect(server.stats()).toContain("cache_hits=");
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("handlerWorkers run fetch in parallel worker threads", async () => {
     const server = nativeServe({
       port: 0,

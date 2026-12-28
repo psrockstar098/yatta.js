@@ -27,7 +27,23 @@ if (mode === "server") {
             "POST /echo": { echo: true },
           },
         }
-      : {}),
+      : lane === "template"
+        ? {
+            fastRoutes: {
+              "GET /hello": {
+                template: '{"ok":true,"path":"{{json:path}}","n":42}',
+              },
+              "POST /echo": { echo: true },
+            },
+          }
+        : lane === "cache"
+          ? {
+              fastRoutes: {
+                "GET /hello": { cache: { ttlMs: 600_000 } },
+                "POST /echo": { echo: true },
+              },
+            }
+          : {}),
     fetch(req: Request) {
       const url = new URL(req.url);
       if (url.pathname === "/echo") return req.text().then((b) => new Response(b));

@@ -6,6 +6,25 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Added — native template + response-cache routes (handler execution in Zig, opt-in)
+- `fastRoutes` keys may be patterns (`GET /users/:id`,
+  `GET /files/*`). `template:` renders in Zig per hit
+  (`{{params.id}} {{query.q}} {{headers.x}} {{body}}`,
+  `{{json:...}}` escaping) — zero JS. `cache: { ttlMs,
+  varyHeaders }` runs the JS handler on first hit, stores the
+  200 response in Zig (bounded 4096 keys/route, Set-Cookie and
+  streaming never cached), serves hits from Zig until TTL;
+  `stats()` gains `cache_hits=`/`cache_misses=`. Bun.serve
+  fallback renders/caches in JS with the same semantics.
+- Big bench (100k c=1000, 100k c=2000, echo 50k c=500, 3,000
+  idle; median of 3 alternating, 0 errors): template
+  51.6k/41.6k/45.7k rps vs Bun.serve 44.6k/37.6k/36.1k
+  (~1.11-1.27x), cache 43.5k/39.5k/44.0k (~0.98-1.22x),
+  suite CPU ~3.85s vs Bun 4.44s, RSS ~39-41MB both, idle
+  served ~0.1-0.15s both. Arbitrary-JS dynamic lane unchanged
+  (~0.84-0.91x of Bun) — template/cache is the opt-in path
+  past it, not a claim that all handlers moved.
+
 ### Improved — native dynamic-lane iteration (slot inflight, dedupe, zero-copy)
 - Slot-array inflight (lock-free get), poll-batch head/target/peer
   dedupe, zero-copy head/body, loop-local pending batch, batched

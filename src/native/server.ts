@@ -29,16 +29,34 @@ export interface FastRouteResponse {
   /** Reflect the request body back entirely in Zig (echo/webhook
    *  endpoints): zero JS per hit, like a static fast route. */
   echo?: boolean;
+  /**
+   * Template rendered entirely in Zig per hit — handler execution
+   * without JS. Key may be a pattern: "GET /users/:id" or
+   * "GET /files/*". Placeholders: {{params.id}} {{query.q}}
+   * {{headers.x-name}} {{body}} {{method}} {{path}}; prefix
+   * {{json:params.id}} for JSON-string escaping. Content-Type
+   * defaults to application/json when the template starts with {.
+   */
+  template?: string;
+  /**
+   * Response cache: first hit runs your JS `fetch` handler, the
+   * 200 response is stored in Zig and served from there (zero JS)
+   * until ttlMs expires. Key = method + full target (incl. query)
+   * + varyHeaders values. Set-Cookie/streaming never cached.
+   * Opt-in only — use for cacheable dynamic routes.
+   */
+  cache?: { ttlMs: number; varyHeaders?: string[] };
 }
 
 export interface NativeServeOptions {
   /**
-   * Hot routes served entirely in Zig from prebuilt response bytes —
-   * no FFI crossing, no JS Request/Response per hit. Key is
-   * "GET /path" (exact path, query ignored). Use for health checks,
-   * cached/static JSON, landing payloads: anything whose response
-   * does not depend on the request. Everything else goes to `fetch`.
-   * On the Bun.serve fallback the same table is checked in JS first.
+   * Hot routes served entirely in Zig — no FFI crossing, no JS
+   * Request/Response per hit. Key is "GET /path", or a pattern
+   * "GET /users/:id" / "GET /files/*" for template/cache routes.
+   * Static/echo/template hits never touch JS; cache hits serve a
+   * stored JS-handler response until TTL. Everything else goes
+   * to `fetch`. On the Bun.serve fallback the same table is
+   * checked in JS first (template rendered / cache held in JS).
    */
   fastRoutes?: Record<string, FastRouteResponse>;
   port?: number;
@@ -845,7 +863,13 @@ class NativeWebSocketImpl implements NativeWebSocket {
 function fastRouteParts(r: FastRouteResponse): { status: number; head: string; body: Uint8Array } {
   const headers = { ...(r.headers ?? {}) };
   let body: Uint8Array;
-  if (r.json !== undefined) {
+  if (r.template !== undefined) {
+    body = encoder.encode(r.template);
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type"))
+      headers["content-type"] = r.template.trimStart().startsWith("{")
+        ? "application/json"
+        : "text/plain; charset=utf-8";
+  } else if (r.json !== undefined) {
     body = encoder.encode(JSON.stringify(r.json));
     if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type"))
       headers["content-type"] = "application/json";
@@ -865,10 +889,18 @@ function installFastRoutes(
 ): void {
   const entries = Object.entries(routes).map(([key, r]) => ({
     key: encoder.encode(key),
-    echo: r.echo === true,
+    flags:
+      (r.echo === true ? 1 : 0) |
+      (r.template !== undefined ? 2 : 0) |
+      (r.cache ? 4 : 0),
+    ttlMs: r.cache?.ttlMs ?? 0,
+    vary: encoder.encode((r.cache?.varyHeaders ?? []).join(",")),
     ...fastRouteParts(r),
   }));
-  const total = entries.reduce((n, e) => n + 18 + e.key.length + encoder.encode(e.head).length + e.body.length, 4);
+  const total = entries.reduce(
+    (n, e) => n + 26 + e.key.length + encoder.encode(e.head).length + e.body.length + e.vary.length,
+    4,
+  );
   const buf = new Uint8Array(total);
   const view = new DataView(buf.buffer);
   view.setUint32(0, entries.length, true);
@@ -879,16 +911,72 @@ function installFastRoutes(
     view.setUint16(off + 4, e.status, true);
     view.setUint32(off + 6, head.length, true);
     view.setUint32(off + 10, e.body.length, true);
-    view.setUint32(off + 14, (e as any).echo ? 1 : 0, true);
-    off += 18;
+    view.setUint32(off + 14, e.flags, true);
+    view.setUint32(off + 18, e.ttlMs, true);
+    view.setUint32(off + 22, e.vary.length, true);
+    off += 26;
     buf.set(e.key, off); off += e.key.length;
     buf.set(head, off); off += head.length;
     buf.set(e.body, off); off += e.body.length;
+    buf.set(e.vary, off); off += e.vary.length;
   }
   lib.yatta_server_set_fast_routes(handle, buf, BigInt(buf.length));
 }
 
+function matchFastPattern(
+  routes: Record<string, FastRouteResponse> | undefined,
+  method: string,
+  pathname: string,
+): { route: FastRouteResponse; params: Record<string, string> } | null {
+  if (!routes) return null;
+  const exact = routes[`${method} ${pathname}`];
+  if (exact) return { route: exact, params: {} };
+  for (const [key, route] of Object.entries(routes)) {
+    const sp = key.indexOf(" ");
+    if (sp < 0 || key.slice(0, sp) !== method) continue;
+    const patSegs = key.slice(sp + 1).split("/");
+    const actSegs = pathname.split("/");
+    const params: Record<string, string> = {};
+    let ok = true;
+    for (let i = 0; i < patSegs.length; i++) {
+      const seg = patSegs[i]!;
+      if (seg === "*") {
+        params.rest = actSegs.slice(i).join("/");
+        return { route, params };
+      }
+      const actual = actSegs[i];
+      if (actual === undefined) { ok = false; break; }
+      if (seg.startsWith(":")) {
+        if (!actual) { ok = false; break; }
+        params[seg.slice(1)] = actual;
+      } else if (seg !== actual) { ok = false; break; }
+    }
+    if (ok && actSegs.length === patSegs.length) return { route, params };
+  }
+  return null;
+}
+
+function renderTemplateJs(
+  tpl: string,
+  req: Request,
+  url: URL,
+  params: Record<string, string>,
+  body: string,
+): string {
+  return tpl.replace(/\{\{\s*(json:)?\s*([\w.*-]+)\s*\}\}/g, (_m, json, expr) => {
+    let value = "";
+    if (expr.startsWith("params.")) value = params[expr.slice(7)] ?? "";
+    else if (expr.startsWith("query.")) value = url.searchParams.get(expr.slice(6)) ?? "";
+    else if (expr.startsWith("headers.")) value = req.headers.get(expr.slice(8)) ?? "";
+    else if (expr === "body") value = body;
+    else if (expr === "method") value = req.method;
+    else if (expr === "path") value = url.pathname;
+    return json ? JSON.stringify(value).slice(1, -1) : value;
+  });
+}
+
 function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
+  const jsCache = new Map<string, { expires: number; status: number; head: string; body: Uint8Array }>();
   const server = Bun.serve({
     port: opts.port ?? 0,
     hostname: opts.hostname,
@@ -897,8 +985,57 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
     reusePort: opts.reusePort,
     development: opts.development,
     tls: opts.tls,
-    fetch: (req: Request, srv: any) => {
-      const fast = opts.fastRoutes?.[`${req.method} ${new URL(req.url).pathname}`];
+    fetch: async (req: Request, srv: any) => {
+      const url = new URL(req.url);
+      const matched = matchFastPattern(opts.fastRoutes, req.method, url.pathname);
+      const fast = matched?.route;
+      if (fast?.cache) {
+        const vary = (fast.cache.varyHeaders ?? [])
+          .map((h) => req.headers.get(h) ?? "")
+          .join("\0");
+        const cacheKey = `${req.method} ${url.pathname}${url.search}\0${vary}`;
+        const hit = jsCache.get(cacheKey);
+        if (hit && hit.expires > Date.now()) {
+          const headers: Record<string, string> = {};
+          for (const line of hit.head.split("\r\n")) {
+            const i = line.indexOf(":");
+            if (i > 0) headers[line.slice(0, i)] = line.slice(i + 2);
+          }
+          return new Response(req.method === "HEAD" ? null : (hit.body as BodyInit), {
+            status: hit.status,
+            headers,
+          });
+        }
+        const res = await opts.fetch(req, wrapBunServer(srv, reason));
+        if (res && res.status === 200 && !res.headers.has("set-cookie")) {
+          const body = new Uint8Array(await res.clone().arrayBuffer());
+          const headLines: string[] = [];
+          res.headers.forEach((v, k) => {
+            if (!["content-length", "transfer-encoding", "connection"].includes(k))
+              headLines.push(`${k}: ${v}`);
+          });
+          if (jsCache.size >= 4096) jsCache.clear();
+          jsCache.set(cacheKey, {
+            expires: Date.now() + fast.cache.ttlMs,
+            status: res.status,
+            head: headLines.join("\r\n"),
+            body,
+          });
+        }
+        return res as any;
+      }
+      if (fast?.template !== undefined) {
+        const bodyText =
+          req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
+        const rendered = renderTemplateJs(fast.template, req, url, matched!.params, bodyText);
+        const { status, head } = fastRouteParts(fast);
+        const headers: Record<string, string> = {};
+        for (const line of head.split("\r\n")) {
+          const i = line.indexOf(":");
+          if (i > 0) headers[line.slice(0, i)] = line.slice(i + 2);
+        }
+        return new Response(req.method === "HEAD" ? null : rendered, { status, headers });
+      }
       if (fast?.echo) {
         return req.arrayBuffer().then(
           (ab) => new Response(ab, { status: fast.status ?? 200, headers: fast.headers }),
