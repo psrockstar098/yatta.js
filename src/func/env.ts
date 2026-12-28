@@ -34,6 +34,17 @@ export interface Env {
    * rejected request.
    */
   MAX_REQUEST_BODY_BYTES?: number;
+  /**
+   * HTTP server lane. "native" (default) is the Zig server with
+   * Bun.serve fallback; "bun" forces Bun.serve; "native-required"
+   * refuses to boot without the Zig server.
+   */
+  YATTA_SERVER: "native" | "bun" | "native-required";
+  /** PEM cert/key file paths for native HTTPS (TLS 1.3 in Zig). */
+  YATTA_TLS_CERT_FILE?: string;
+  YATTA_TLS_KEY_FILE?: string;
+  /** Zig server worker threads. Default 128. */
+  YATTA_NATIVE_WORKERS?: number;
   NODE_ENV: NodeEnv;
   /** Signing/encryption secret. Always set by the time subsystems mount. */
   STORAGE_SECRET: string;
@@ -251,6 +262,21 @@ export function loadEnv(): Env {
     issues,
   );
 
+  const yattaServerRaw = (process.env.YATTA_SERVER ?? "native").toLowerCase();
+  if (!["native", "bun", "native-required"].includes(yattaServerRaw)) {
+    issues.push(`YATTA_SERVER must be native, bun or native-required, received "${yattaServerRaw}"`);
+  }
+  const nativeWorkers = optionalNumber(
+    process.env.YATTA_NATIVE_WORKERS,
+    "YATTA_NATIVE_WORKERS",
+    issues,
+  );
+  const tlsCertFile = process.env.YATTA_TLS_CERT_FILE || undefined;
+  const tlsKeyFile = process.env.YATTA_TLS_KEY_FILE || undefined;
+  if ((tlsCertFile === undefined) !== (tlsKeyFile === undefined)) {
+    issues.push("YATTA_TLS_CERT_FILE and YATTA_TLS_KEY_FILE must be set together");
+  }
+
   if (issues.length > 0) throw new EnvValidationError(issues);
 
   return {
@@ -260,6 +286,10 @@ export function loadEnv(): Env {
     YATTA_OBSERVE_TOKEN: process.env.YATTA_OBSERVE_TOKEN || undefined,
     IDLE_TIMEOUT_SEC: idleTimeoutSec,
     MAX_REQUEST_BODY_BYTES: maxRequestBodyBytes,
+    YATTA_SERVER: yattaServerRaw as Env["YATTA_SERVER"],
+    YATTA_TLS_CERT_FILE: tlsCertFile,
+    YATTA_TLS_KEY_FILE: tlsKeyFile,
+    YATTA_NATIVE_WORKERS: nativeWorkers,
     NODE_ENV: nodeEnv.value,
     STORAGE_SECRET: secret.secret,
     DATABASE_URL: databaseUrl,

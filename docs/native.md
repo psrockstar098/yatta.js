@@ -146,9 +146,55 @@ only where measured:
   the per-item hardware lane still wins — measured 21ms vs 33ms/10k.) Per-subsystem locks mean cache traffic no longer
   blocks jobs/events/metrics under concurrency.
 
+## Native HTTP/HTTPS server
+
+The server itself is Zig now. Worker threads accept connections, parse
+HTTP/1.1 (keep-alive, pipelining, chunked bodies), terminate TLS 1.3
+and speak WebSocket frames; requests batch to your unchanged JS
+handlers through FFI and responses batch back. Streaming responses
+(SSE, `x-yatta-stream: 1`, declared length over 1MiB) stream chunk by
+chunk.
+
+```ts
+import { nativeServe } from "yatta.js/native";
+
+const server = nativeServe({
+  port: 3000,
+  fetch(req, server) {
+    if (server.upgrade(req, { data: {} })) return undefined;
+    return Response.json({ ok: true, ip: server.requestIP(req)?.address });
+  },
+  websocket: {
+    open(ws) { ws.subscribe("room"); ws.send("welcome"); },
+    message(ws, message) { ws.publish("room", message); },
+  },
+  tls: { cert: certPem, key: keyPem }, // optional HTTPS
+});
+server.native; // true = Zig server, false = Bun.serve fallback
+```
+
+- The app server uses it by default. `YATTA_SERVER=bun` forces
+  Bun.serve, `YATTA_SERVER=native-required` refuses the fallback,
+  `YATTA_TLS_CERT_FILE` + `YATTA_TLS_KEY_FILE` enable HTTPS,
+  `YATTA_NATIVE_WORKERS` sizes the Zig worker pool (default 128).
+- TLS 1.3 in Zig: X25519, AES-128-GCM and ChaCha20-Poly1305,
+  Ed25519 or ECDSA-P256 certificates, ALPN http/1.1. No 0-RTT, no
+  client certs, no session resumption. RSA keys fall back to
+  Bun.serve TLS with the reason logged — same handler either way.
+- Honest speed (this VM, external client, JSON handler): native
+  ~4.5-5.3k rps at c=1, ~10-12k at c=10-100, ~9-10k at c=500;
+  Bun.serve ~4.2-9.2k / ~17-26k / ~12k on the same runs (VM is
+  noisy; ranges across repeated runs). Bun.serve is still faster
+  for raw small-JSON throughput today — its Request/Response work
+  happens in C++, ours crosses FFI into JS. The native lane wins
+  control: our TLS, our parser limits, BEAT beside it, and the
+  same fallback switch if you want Bun's speed. Benchmark:
+  `benchmarks/native-server-bench.ts`.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
-Phase 2 native HTTP/WebSocket fan-out → Phase 3 vectors/uploads →
-Phase 4 Drak graphics pack → Phase 5 Drak AI/world. Each phase ships
-alone, fallback always works, claims only with measured numbers.
+Phase 2 native HTTP/WebSocket server (shipped, above) → Phase 3
+vectors/uploads → Phase 4 Drak graphics pack → Phase 5 Drak
+AI/world. Each phase ships alone, fallback always works, claims
+only with measured numbers.

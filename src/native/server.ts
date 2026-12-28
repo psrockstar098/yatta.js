@@ -1,0 +1,578 @@
+/**
+ * Yatta native server — Zig HTTP/HTTPS in front, your handlers unchanged.
+ *
+ * `nativeServe` mirrors the `Bun.serve` shape Yatta uses:
+ * `{ port, hostname, fetch(req, server), websocket, tls, idleTimeout,
+ * maxRequestBodySize }` and returns `{ port, hostname, stop(),
+ * requestIP(req), upgrade(req, { data }), publish(topic, data) }`.
+ *
+ * Zig worker threads accept, parse HTTP/1.1 (keep-alive, chunked,
+ * pipelining), terminate TLS 1.3 (X25519, AES-128-GCM /
+ * ChaCha20-Poly1305, Ed25519 / ECDSA-P256 certs) and speak
+ * WebSocket frames. Requests are batched to JS over Bun FFI; your
+ * `fetch` handler runs exactly as before and responses batch back.
+ *
+ * Fallback always works: no native binary, `YATTA_NATIVE=off`, an RSA
+ * TLS key (Zig lane does not sign RSA yet), or any start failure in
+ * `auto` mode → plain `Bun.serve`, same handler, logged reason.
+ * `server.native` says which lane is live — no silent magic.
+ */
+
+import { createHash } from "node:crypto";
+import { zigSymbols } from "./index";
+
+export interface NativeServeOptions {
+  port?: number;
+  hostname?: string;
+  fetch: (req: Request, server: NativeServer) => Response | Promise<Response> | undefined;
+  websocket?: {
+    open?: (ws: NativeWebSocket) => void;
+    message?: (ws: NativeWebSocket, message: string | Buffer) => void;
+    close?: (ws: NativeWebSocket, code: number, reason: string) => void;
+    drain?: (ws: NativeWebSocket) => void;
+    ping?: (ws: NativeWebSocket, data: Buffer) => void;
+    pong?: (ws: NativeWebSocket, data: Buffer) => void;
+  };
+  tls?: { cert: string; key: string };
+  idleTimeout?: number; // seconds, like Bun.serve
+  maxRequestBodySize?: number;
+  /** Zig worker threads (one in-flight request each). Default 128. */
+  workers?: number;
+  development?: boolean;
+  error?: (err: Error) => Response;
+  /** "auto" (default) falls back to Bun.serve; "required" throws. */
+  native?: "auto" | "required" | "off";
+}
+
+export interface NativeWebSocket {
+  data: any;
+  readonly readyState: number;
+  readonly remoteAddress: string;
+  send(data: string | ArrayBufferView | ArrayBuffer): number;
+  sendText(data: string): number;
+  sendBinary(data: ArrayBufferView | ArrayBuffer): number;
+  publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number;
+  subscribe(topic: string): void;
+  unsubscribe(topic: string): void;
+  isSubscribed(topic: string): boolean;
+  close(code?: number, reason?: string): void;
+  ping(data?: string | Buffer): void;
+  pong(data?: string | Buffer): void;
+}
+
+export interface NativeServer {
+  readonly port: number;
+  readonly hostname: string;
+  readonly url: URL;
+  /** True when the Zig server is live, false on Bun.serve fallback. */
+  readonly native: boolean;
+  readonly fallbackReason: string | null;
+  stop(force?: boolean): Promise<void>;
+  requestIP(req: Request): { address: string; port: number; family: string } | null;
+  upgrade(req: Request, options?: { data?: any; headers?: Record<string, string> }): boolean;
+  publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number;
+  subscriberCount(topic: string): number;
+  stats(): string | null;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+interface PendingUpgrade {
+  id: bigint;
+  data: any;
+  headers?: Record<string, string>;
+  key: string;
+  peer: string;
+}
+
+class NativeServerImpl implements NativeServer {
+  readonly native = true;
+  readonly fallbackReason = null;
+  readonly url: URL;
+  private lib: NonNullable<ReturnType<typeof zigSymbols>>;
+  private handle: bigint;
+  private opts: NativeServeOptions;
+  private running = true;
+  private pollBuf = new Uint8Array(256 * 1024);
+  private peers = new WeakMap<Request, string>();
+  private upgrades = new WeakMap<Request, PendingUpgrade>();
+  private sockets = new Map<bigint, NativeWebSocketImpl>();
+  private topics = new Map<string, Set<NativeWebSocketImpl>>();
+  private readyResponses: Uint8Array[] = [];
+  private flushScheduled = false;
+  private idleSpins = 0;
+
+  constructor(
+    lib: NonNullable<ReturnType<typeof zigSymbols>>,
+    handle: bigint,
+    readonly port: number,
+    readonly hostname: string,
+    opts: NativeServeOptions,
+  ) {
+    this.lib = lib;
+    this.handle = handle;
+    this.opts = opts;
+    this.url = new URL(`${opts.tls ? "https" : "http"}://${hostname}:${port}/`);
+    void this.loop();
+  }
+
+  requestIP(req: Request) {
+    const address = this.peers.get(req);
+    if (!address) return null;
+    return { address, port: 0, family: address.includes(":") ? "IPv6" : "IPv4" };
+  }
+
+  upgrade(req: Request, options?: { data?: any; headers?: Record<string, string> }): boolean {
+    const pending = (req as any).__yattaUpgrade as PendingUpgrade | undefined;
+    if (!pending) return false;
+    pending.data = options?.data;
+    pending.headers = options?.headers;
+    this.upgrades.set(req, pending);
+    return true;
+  }
+
+  publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number {
+    const subs = this.topics.get(topic);
+    if (!subs) return 0;
+    let sent = 0;
+    for (const ws of subs) sent += ws.send(data as any);
+    return sent;
+  }
+
+  subscriberCount(topic: string): number {
+    return this.topics.get(topic)?.size ?? 0;
+  }
+
+  stats(): string | null {
+    const out = new Uint8Array(256);
+    const n = Number(this.lib.yatta_server_stats(this.handle, out, BigInt(out.length)));
+    return n > 0 ? decoder.decode(out.subarray(0, n)) : null;
+  }
+
+  async stop(force = false): Promise<void> {
+    if (!this.running) return;
+    this.running = false;
+    this.lib.yatta_server_stop(this.handle, force ? 1 : 0);
+    for (const ws of this.sockets.values()) ws.markClosed();
+    this.sockets.clear();
+    this.topics.clear();
+  }
+
+  // -- internal, used by NativeWebSocketImpl --
+  wsSend(id: bigint, opcode: number, data: Uint8Array): number {
+    const rc = this.lib.yatta_server_ws_send(this.handle, id, opcode, data, BigInt(data.length));
+    return rc === 0 ? data.length : 0;
+  }
+  wsClose(id: bigint, code: number, reason: string): void {
+    const r = encoder.encode(reason);
+    this.lib.yatta_server_ws_close(this.handle, id, code, r, BigInt(r.length));
+  }
+  topicJoin(topic: string, ws: NativeWebSocketImpl): void {
+    let set = this.topics.get(topic);
+    if (!set) this.topics.set(topic, (set = new Set()));
+    set.add(ws);
+  }
+  topicLeave(topic: string, ws: NativeWebSocketImpl): void {
+    this.topics.get(topic)?.delete(ws);
+  }
+  topicPublish(topic: string, data: any, exclude: NativeWebSocketImpl): number {
+    const subs = this.topics.get(topic);
+    if (!subs) return 0;
+    let sent = 0;
+    for (const ws of subs) if (ws !== exclude) sent += ws.send(data);
+    return sent;
+  }
+
+  private async loop(): Promise<void> {
+    while (this.running) {
+      let n = Number(
+        this.lib.yatta_server_poll(this.handle, this.pollBuf, BigInt(this.pollBuf.length)),
+      );
+      if (n < 0) {
+        // First item bigger than buffer: grow and retry immediately.
+        this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024));
+        continue;
+      }
+      if (n <= 4) {
+        // Adaptive idle: spin briefly (low latency under load), then
+        // sleep 1ms (idle CPU near zero).
+        if (this.idleSpins < 200) {
+          this.idleSpins++;
+          await new Promise((r) => setImmediate(r));
+        } else {
+          await Bun.sleep(1);
+        }
+        continue;
+      }
+      this.idleSpins = 0;
+      this.dispatch(this.pollBuf.subarray(0, n));
+      // Microtask yield only: handler continuations run, then we poll
+      // again immediately. A setImmediate here added a full loop turn
+      // of latency to every batch under load.
+      await Promise.resolve();
+    }
+  }
+
+  private dispatch(buf: Uint8Array): void {
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const count = view.getUint32(0, true);
+    let off = 4;
+    for (let i = 0; i < count; i++) {
+      const kind = buf[off];
+      const flags = buf[off + 1];
+      const id = view.getBigUint64(off + 2, true);
+      const aLen = view.getUint32(off + 10, true);
+      const bLen = view.getUint32(off + 14, true);
+      const cLen = view.getUint32(off + 18, true);
+      const headLen = view.getUint32(off + 22, true);
+      const bodyLen = view.getUint32(off + 26, true);
+      off += 30;
+      const a = buf.subarray(off, off + aLen); off += aLen;
+      const b = buf.subarray(off, off + bLen); off += bLen;
+      const c = buf.subarray(off, off + cLen); off += cLen;
+      const head = buf.subarray(off, off + headLen); off += headLen;
+      const body = buf.slice(off, off + bodyLen); off += bodyLen;
+      if (kind === 1) {
+        void this.handleHttp(id, flags!, decoder.decode(a), decoder.decode(b), decoder.decode(c), decoder.decode(head), body);
+      } else {
+        this.handleWsEvent(kind!, flags!, id, body);
+      }
+    }
+  }
+
+  private handleWsEvent(kind: number, flags: number, id: bigint, body: Uint8Array): void {
+    const ws = this.sockets.get(id);
+    if (!ws) return;
+    const handlers = this.opts.websocket;
+    try {
+      if (kind === 2) {
+        handlers?.message?.(ws, flags === 1 ? decoder.decode(body) : Buffer.from(body));
+      } else if (kind === 3) {
+        const code = body.length >= 2 ? (body[0]! << 8) | body[1]! : 1006;
+        this.sockets.delete(id);
+        ws.markClosed();
+        handlers?.close?.(ws, code, "");
+      } else if (kind === 4) {
+        handlers?.ping?.(ws, Buffer.from(body));
+      } else if (kind === 5) {
+        handlers?.pong?.(ws, Buffer.from(body));
+      }
+    } catch (err) {
+      console.error("[native-server:websocket]", err);
+    }
+  }
+
+  private async handleHttp(
+    id: bigint,
+    flags: number,
+    method: string,
+    target: string,
+    peer: string,
+    rawHead: string,
+    body: Uint8Array,
+  ): Promise<void> {
+    const isTls = (flags & 1) !== 0;
+    const isUpgrade = (flags & 2) !== 0;
+    const headers: Record<string, string> = {};
+    let host = `${this.hostname}:${this.port}`;
+    let wsKey = "";
+    for (const line of rawHead.split("\r\n").slice(1)) {
+      const colon = line.indexOf(":");
+      if (colon <= 0) continue;
+      const name = line.slice(0, colon).trim().toLowerCase();
+      const value = line.slice(colon + 1).trim();
+      if (name === "host") host = value;
+      if (name === "sec-websocket-key") wsKey = value;
+      // Framing headers are re-derived by the native writer.
+      if (name === "content-length" || name === "transfer-encoding" || name === "connection") continue;
+      headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
+    }
+    const scheme = isTls ? "https" : "http";
+    const url = target.startsWith("http://") || target.startsWith("https://")
+      ? target
+      : `${scheme}://${host}${target.startsWith("/") ? target : `/${target}`}`;
+    let req: Request;
+    try {
+      req = new Request(url, {
+        method,
+        headers,
+        body: method === "GET" || method === "HEAD" || body.length === 0 ? undefined : (body as BodyInit),
+      });
+    } catch {
+      this.queueResponse(id, 400, "content-type: text/plain", encoder.encode("bad request"), 0);
+      return;
+    }
+    this.peers.set(req, peer);
+    if (isUpgrade) {
+      (req as any).__yattaUpgrade = { id, data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
+    }
+    let res: Response | undefined;
+    try {
+      const maybe = this.opts.fetch(req, this);
+      // Sync fast path: a handler that returns a Response directly
+      // skips a microtask turn per request.
+      res = maybe instanceof Response || maybe === undefined ? maybe : await maybe;
+    } catch (err) {
+      res = this.opts.error
+        ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
+        : Response.json({ error: "Internal Server Error" }, { status: 500 });
+      if (!this.opts.error) console.error("[native-server:error]", err);
+    }
+    const upgrade = this.upgrades.get(req);
+    if (upgrade) {
+      const accept = createHash("sha1").update(upgrade.key + WS_GUID).digest("base64");
+      let head = `upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}`;
+      if (upgrade.headers) {
+        for (const [k, v] of Object.entries(upgrade.headers)) head += `\r\n${k}: ${v}`;
+      }
+      const ws = new NativeWebSocketImpl(this, id, upgrade.data, peer);
+      this.sockets.set(id, ws);
+      this.queueResponse(id, 101, head, new Uint8Array(0), 0);
+      // Open after the 101 response flushes (microtask queued by
+      // queueResponse runs first), or a welcome frame sent from
+      // open() would reach the client before the upgrade response.
+      queueMicrotask(() => {
+        try {
+          this.opts.websocket?.open?.(ws);
+        } catch (err) {
+          console.error("[native-server:websocket]", err);
+        }
+      });
+      return;
+    }
+    if (!res) {
+      this.queueResponse(id, 404, "content-type: text/plain", encoder.encode("not found"), 0);
+      return;
+    }
+    await this.sendResponse(id, res);
+  }
+
+  private async sendResponse(id: bigint, res: Response): Promise<void> {
+    const headLines: string[] = [];
+    res.headers.forEach((value, name) => {
+      if (name === "content-length" || name === "transfer-encoding" || name === "connection") return;
+      if (name === "x-yatta-stream") return;
+      headLines.push(`${name}: ${value}`);
+    });
+    const setCookies = headLines.some((l) => l.startsWith("set-cookie:"))
+      ? ((res.headers as any).getSetCookie?.() as string[] | undefined)
+      : undefined;
+    if (setCookies && setCookies.length > 0) {
+      // forEach already emitted a combined set-cookie on some runtimes;
+      // replace it with the individual cookies.
+      const filtered = headLines.filter((l) => !l.toLowerCase().startsWith("set-cookie:"));
+      headLines.length = 0;
+      headLines.push(...filtered);
+      for (const cookie of setCookies) headLines.push(`set-cookie: ${cookie}`);
+    }
+    const head = headLines.join("\r\n");
+    const contentType = res.headers.get("content-type") ?? "";
+    const declared = Number(res.headers.get("content-length") ?? 0);
+    const wantStream =
+      res.body !== null &&
+      (contentType.includes("text/event-stream") ||
+        res.headers.get("x-yatta-stream") === "1" ||
+        declared > 1024 * 1024);
+    if (!res.body) {
+      this.queueResponse(id, res.status, head, new Uint8Array(0), 0);
+      return;
+    }
+    if (!wantStream) {
+      const body = new Uint8Array(await res.arrayBuffer());
+      this.queueResponse(id, res.status, head, body, 0);
+      return;
+    }
+    this.queueResponse(id, res.status, head, new Uint8Array(0), 1);
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0);
+        }
+      }
+    } catch {
+      // Client gone or stream errored: end the body either way.
+    } finally {
+      const empty = new Uint8Array(0);
+      this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1);
+    }
+  }
+
+  private queueResponse(id: bigint, status: number, head: string, body: Uint8Array, flags: number): void {
+    const headBytes = encoder.encode(head);
+    const rec = new Uint8Array(20 + headBytes.length + body.length);
+    const view = new DataView(rec.buffer);
+    view.setBigUint64(0, id, true);
+    view.setUint16(8, status, true);
+    rec[10] = flags;
+    view.setUint32(12, headBytes.length, true);
+    view.setUint32(16, body.length, true);
+    rec.set(headBytes, 20);
+    rec.set(body, 20 + headBytes.length);
+    this.readyResponses.push(rec);
+    if (!this.flushScheduled) {
+      this.flushScheduled = true;
+      queueMicrotask(() => this.flushResponses());
+    }
+  }
+
+  private flushResponses(): void {
+    this.flushScheduled = false;
+    if (this.readyResponses.length === 0) return;
+    const recs = this.readyResponses;
+    this.readyResponses = [];
+    const total = 4 + recs.reduce((n, r) => n + r.length, 0);
+    const buf = new Uint8Array(total);
+    new DataView(buf.buffer).setUint32(0, recs.length, true);
+    let off = 4;
+    for (const rec of recs) {
+      buf.set(rec, off);
+      off += rec.length;
+    }
+    this.lib.yatta_server_respond(this.handle, buf, BigInt(buf.length));
+  }
+}
+
+class NativeWebSocketImpl implements NativeWebSocket {
+  readyState = 1;
+  private subs = new Set<string>();
+  constructor(
+    private server: NativeServerImpl,
+    private id: bigint,
+    public data: any,
+    readonly remoteAddress: string,
+  ) {}
+  markClosed(): void {
+    this.readyState = 3;
+    for (const topic of this.subs) this.server.topicLeave(topic, this);
+    this.subs.clear();
+  }
+  send(data: string | ArrayBufferView | ArrayBuffer): number {
+    if (typeof data === "string") return this.sendText(data);
+    return this.sendBinary(data as ArrayBufferView);
+  }
+  sendText(data: string): number {
+    if (this.readyState !== 1) return 0;
+    return this.server.wsSend(this.id, 1, encoder.encode(data));
+  }
+  sendBinary(data: ArrayBufferView | ArrayBuffer): number {
+    if (this.readyState !== 1) return 0;
+    const bytes = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      : new Uint8Array(data);
+    return this.server.wsSend(this.id, 2, bytes);
+  }
+  publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number {
+    return this.server.topicPublish(topic, data, this);
+  }
+  subscribe(topic: string): void {
+    this.subs.add(topic);
+    this.server.topicJoin(topic, this);
+  }
+  unsubscribe(topic: string): void {
+    this.subs.delete(topic);
+    this.server.topicLeave(topic, this);
+  }
+  isSubscribed(topic: string): boolean {
+    return this.subs.has(topic);
+  }
+  close(code = 1000, reason = ""): void {
+    if (this.readyState !== 1) return;
+    this.readyState = 2;
+    this.server.wsClose(this.id, code, reason);
+  }
+  ping(data: string | Buffer = ""): void {
+    const bytes = typeof data === "string" ? encoder.encode(data) : new Uint8Array(data);
+    this.server.wsSend(this.id, 9, bytes);
+  }
+  pong(data: string | Buffer = ""): void {
+    const bytes = typeof data === "string" ? encoder.encode(data) : new Uint8Array(data);
+    this.server.wsSend(this.id, 10, bytes);
+  }
+}
+
+function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
+  const server = Bun.serve({
+    port: opts.port ?? 0,
+    hostname: opts.hostname,
+    idleTimeout: opts.idleTimeout,
+    maxRequestBodySize: opts.maxRequestBodySize,
+    development: opts.development,
+    tls: opts.tls,
+    fetch: (req: Request, srv: any) => opts.fetch(req, wrapBunServer(srv, reason)) as any,
+    websocket: opts.websocket as any,
+    error: opts.error,
+  } as any);
+  return wrapBunServer(server, reason);
+}
+
+const bunWrappers = new WeakMap<object, NativeServer>();
+function wrapBunServer(server: any, reason: string): NativeServer {
+  let wrapped = bunWrappers.get(server);
+  if (wrapped) return wrapped;
+  wrapped = {
+    port: server.port,
+    hostname: server.hostname,
+    url: server.url,
+    native: false,
+    fallbackReason: reason,
+    stop: (force?: boolean) => server.stop(force),
+    requestIP: (req: Request) => server.requestIP(req),
+    upgrade: (req: Request, options?: any) => server.upgrade(req, options),
+    publish: (topic: string, data: any) => server.publish(topic, data),
+    subscriberCount: (topic: string) => server.subscriberCount(topic),
+    stats: () => null,
+  };
+  bunWrappers.set(server, wrapped);
+  return wrapped;
+}
+
+/**
+ * Start the native Zig HTTP/HTTPS server (Bun.serve fallback in auto
+ * mode). Same handler either way; `server.native` tells the truth.
+ */
+export function nativeServe(opts: NativeServeOptions): NativeServer {
+  const mode = opts.native ?? (process.env.YATTA_NATIVE === "off" ? "off" : "auto");
+  if (mode === "off") return bunFallback(opts, "native server off");
+  const lib = zigSymbols();
+  if (!lib || typeof lib.yatta_server_start !== "function") {
+    if (mode === "required") throw new Error("yatta native server required but Zig library unavailable");
+    return bunFallback(opts, "Zig native library unavailable");
+  }
+  const hostname = opts.hostname ?? "0.0.0.0";
+  const hostBytes = encoder.encode(hostname);
+  const certBytes = opts.tls ? encoder.encode(opts.tls.cert) : new Uint8Array(0);
+  const keyBytes = opts.tls ? encoder.encode(opts.tls.key) : new Uint8Array(0);
+  const outPort = new Uint16Array(1);
+  const handle = lib.yatta_server_start(
+    hostBytes,
+    BigInt(hostBytes.length),
+    opts.port ?? 0,
+    opts.workers ?? 128,
+    BigInt(opts.maxRequestBodySize ?? 10 * 1024 * 1024),
+    (opts.idleTimeout ?? 255) * 1000,
+    certBytes,
+    BigInt(certBytes.length),
+    keyBytes,
+    BigInt(keyBytes.length),
+    outPort,
+  );
+  if (handle < 0n) {
+    const reason =
+      handle === -3n
+        ? "TLS key type not supported by native lane (RSA) — Bun.serve TLS"
+        : handle === -4n
+          ? "TLS cert/key parse failed in native lane"
+          : handle === -2n
+            ? "native bind/listen failed"
+            : `native server start failed (${handle})`;
+    if (mode === "required") throw new Error(`yatta native server required: ${reason}`);
+    console.warn(`[native-server] ${reason}; falling back to Bun.serve`);
+    return bunFallback(opts, reason);
+  }
+  return new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts);
+}

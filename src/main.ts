@@ -1,7 +1,9 @@
 import { createRuntime, defineSubsystem } from "yatta.js/runtime";
 import { loadEnv } from "./func/env";
 import { rememberPeerAddress } from "./func/peer";
+import { nativeServe, type NativeServer } from "./native/server";
 import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
 
 // Validate configuration before any subsystem, database, or socket is created.
 export const env = loadEnv();
@@ -161,7 +163,7 @@ async function bootstrap() {
   let hadFatalFault = false;
   let observerStarted = false;
   let runtimeStarted = false;
-  let server: ReturnType<typeof Bun.serve> | undefined;
+  let server: NativeServer | undefined;
 
   const shutdown = async (signal: string) => {
     const isFatal =
@@ -360,7 +362,7 @@ async function bootstrap() {
     // duration observation and a trace id header, without any per-route work.
     // Declared before Bun.serve so the handler never touches a TDZ binding.
     const instrumented = observer.instrument(
-      async (request: Request): Promise<Response> => routers(request, activeServer),
+      async (request: Request): Promise<Response> => routers(request, activeServer as any),
       (request: Request) => {
         const path =
           requestPathCache.get(request) ?? new URL(request.url).pathname;
@@ -375,9 +377,26 @@ async function bootstrap() {
 
     // From the validated env, not a second raw read.
     const port = env.PORT;
-    const activeServer = Bun.serve({
+    // Native Zig HTTP/HTTPS server by default (YATTA_SERVER=bun forces
+    // Bun.serve; native-required refuses the fallback). Same fetch and
+    // websocket handlers either way; the startup log names the lane.
+    const tls =
+      env.YATTA_TLS_CERT_FILE && env.YATTA_TLS_KEY_FILE
+        ? {
+            cert: readFileSync(env.YATTA_TLS_CERT_FILE, "utf8"),
+            key: readFileSync(env.YATTA_TLS_KEY_FILE, "utf8"),
+          }
+        : undefined;
+    const activeServer = nativeServe({
       port,
-      reusePort: isCluster,
+      workers: env.YATTA_NATIVE_WORKERS,
+      tls,
+      native:
+        env.YATTA_SERVER === "bun"
+          ? "off"
+          : env.YATTA_SERVER === "native-required"
+            ? "required"
+            : "auto",
 
       /*
        * Both set explicitly, because both defaults are wrong here.
@@ -497,7 +516,7 @@ async function bootstrap() {
         return instrumented(req);
       },
 
-      websocket: realtime.websocket,
+      websocket: realtime.websocket as any,
 
       development: env.NODE_ENV === "development",
 
@@ -517,7 +536,7 @@ async function bootstrap() {
         `✓ Mounted ${subsystems.length} subsystems (${subsystems.map((s) => s.name).join(", ")})`,
       );
       console.log(
-        `Yatta server running at http://localhost:${activeServer.port} (PID: ${process.pid})`,
+        `Yatta server running at ${tls ? "https" : "http"}://localhost:${activeServer.port} (PID: ${process.pid}, ${activeServer.native ? "native Zig server" : `Bun.serve fallback: ${activeServer.fallbackReason}`})`,
       );
     }
   } catch (err) {

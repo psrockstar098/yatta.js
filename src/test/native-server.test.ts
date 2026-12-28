@@ -1,0 +1,198 @@
+import { describe, expect, test } from "bun:test";
+import { connect } from "node:net";
+import { nativeServe } from "../native/server";
+import { nativeStatus } from "../native/index";
+
+// Native Zig HTTP/HTTPS server. On linux-x64 the prebuilt lib ships
+// in-repo, so the native lane must be the one answering. Everywhere
+// else the Bun.serve fallback must answer identically.
+const status = nativeStatus();
+const isLinuxX64 = status.platform === "linux-x64";
+
+// Throwaway self-signed Ed25519 test fixture (CN=localhost). Test-only.
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBPDCB76ADAgECAhRFdUs9I6IpInpRmMHtiks5Mn4pTjAFBgMrZXAwFDESMBAG
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODAxMTUwOFoXDTI2MTIzMDAxMTUwOFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEAZS12z1SyP1ZznT1/5suw
+uHTN0ZNA6+PrwuqjNk5N8SujUzBRMB0GA1UdDgQWBBRzYd6mDg6TfGNHFMo0gXCY
+b+a3YTAfBgNVHSMEGDAWgBRzYd6mDg6TfGNHFMo0gXCYb+a3YTAPBgNVHRMBAf8E
+BTADAQH/MAUGAytlcANBAEDArhs+c+dIZrQ1xBhGmKcndd4T0+bJo17vOC/UMWKs
+sKXcddLqgxzGimfC5fl3lQuy8+S0OMbqerT7wHnu4AA=
+-----END CERTIFICATE-----`;
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIPEpvj23V28Plf/27at3LT4haTDvjW+qHBBsEnedSyuv
+-----END PRIVATE KEY-----`;
+
+function makeServer(extra: Record<string, unknown> = {}) {
+  return nativeServe({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req: Request, server: any) {
+      const url = new URL(req.url);
+      if (url.pathname === "/ws") {
+        if (server.upgrade(req, { data: { room: "r1" } })) {
+          return undefined as unknown as Response;
+        }
+        return new Response("upgrade failed", { status: 400 });
+      }
+      if (url.pathname === "/echo") {
+        return req.text().then((body: string) =>
+          Response.json({ echo: body, ip: server.requestIP(req)?.address }),
+        );
+      }
+      if (url.pathname === "/sse") {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: hi\n\n"));
+            controller.enqueue(new TextEncoder().encode("data: bye\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return Response.json({ ok: true, path: url.pathname });
+    },
+    websocket: {
+      open(ws: any) {
+        ws.subscribe("r1");
+        ws.send("welcome");
+      },
+      message(ws: any, message: any) {
+        ws.send(`you:${message}`);
+        ws.publish("r1", `room:${message}`);
+      },
+    },
+    ...extra,
+  } as any);
+}
+
+describe("native server", () => {
+  test("serves HTTP JSON + echo + peer IP on the native lane", async () => {
+    const server = makeServer();
+    try {
+      if (isLinuxX64) expect(server.native).toBe(true);
+      const res = await fetch(`http://127.0.0.1:${server.port}/hello`);
+      expect(await res.json()).toEqual({ ok: true, path: "/hello" });
+      const echo = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+        method: "POST",
+        body: "hello body",
+      });
+      expect(await echo.json()).toEqual({ echo: "hello body", ip: "127.0.0.1" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("keep-alive pipelining and chunked request body", async () => {
+    const server = makeServer();
+    try {
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write(
+            "GET /one HTTP/1.1\r\nHost: x\r\n\r\n" +
+              "GET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+          );
+        });
+        let data = "";
+        sock.on("data", (chunk) => (data += chunk.toString()));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("pipelining timeout")), 5000);
+      });
+      expect(raw).toContain('"/one"');
+      expect(raw).toContain('"/two"');
+
+      const chunked = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write(
+            "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+              "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+          );
+        });
+        let data = "";
+        sock.on("data", (chunk) => (data += chunk.toString()));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("chunked timeout")), 5000);
+      });
+      expect(chunked).toContain("hello world");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("body limit rejects with 413", async () => {
+    const server = makeServer({ maxRequestBodySize: 16 });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+        method: "POST",
+        body: "x".repeat(100),
+      });
+      expect(res.status).toBe(413);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("SSE streaming response", async () => {
+    const server = makeServer();
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/sse`);
+      expect(await res.text()).toBe("data: hi\n\ndata: bye\n\n");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("websocket welcome, echo and close", async () => {
+    const server = makeServer();
+    try {
+      const messages: string[] = [];
+      const done = new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+        const timer = setTimeout(() => reject(new Error("ws timeout")), 5000);
+        ws.onmessage = (event) => {
+          messages.push(String(event.data));
+          if (messages.length === 1) ws.send("ping123");
+          if (messages.length === 2) ws.close();
+        };
+        ws.onclose = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("ws error"));
+      });
+      await done;
+      expect(messages).toEqual(["welcome", "you:ping123"]);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("TLS 1.3 HTTPS with Ed25519 cert", async () => {
+    const server = makeServer({ tls: { cert: TEST_CERT, key: TEST_KEY } });
+    try {
+      if (isLinuxX64) expect(server.native).toBe(true);
+      const res = await fetch(`https://127.0.0.1:${server.port}/secure`, {
+        tls: { rejectUnauthorized: false },
+      } as any);
+      expect(await res.json()).toEqual({ ok: true, path: "/secure" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("native off falls back to Bun.serve with same handler", async () => {
+    const server = makeServer({ native: "off" });
+    try {
+      expect(server.native).toBe(false);
+      expect(server.fallbackReason).toBeTruthy();
+      const res = await fetch(`http://127.0.0.1:${server.port}/hello`);
+      expect(await res.json()).toEqual({ ok: true, path: "/hello" });
+    } finally {
+      await server.stop(true);
+    }
+  });
+});

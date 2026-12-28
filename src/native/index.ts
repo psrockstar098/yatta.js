@@ -117,6 +117,24 @@ interface ZigLib {
   yatta_metric_inc_many(n: Uint8Array, nl: bigint, delta: bigint): bigint;
   yatta_job_push_many(runAt: bigint, p: Uint8Array, pl: bigint): bigint;
   yatta_event_emit_many(l: Uint8Array, ll: bigint): bigint;
+  yatta_server_start(
+    host: Uint8Array, hostLen: bigint, port: number, workers: number,
+    maxBody: bigint, idleMs: number,
+    cert: Uint8Array, certLen: bigint, key: Uint8Array, keyLen: bigint,
+    outPort: Uint16Array,
+  ): bigint;
+  yatta_server_stop(handle: bigint, force: number): number;
+  yatta_server_poll(handle: bigint, out: Uint8Array, cap: bigint): bigint;
+  yatta_server_respond(handle: bigint, data: Uint8Array, len: bigint): bigint;
+  yatta_server_chunk(handle: bigint, id: bigint, data: Uint8Array, len: bigint, final: number): number;
+  yatta_server_ws_send(handle: bigint, id: bigint, opcode: number, data: Uint8Array, len: bigint): number;
+  yatta_server_ws_close(handle: bigint, id: bigint, code: number, reason: Uint8Array, len: bigint): number;
+  yatta_server_stats(handle: bigint, out: Uint8Array, cap: bigint): bigint;
+}
+
+/** Internal: raw Zig symbols for src/native/server.ts. */
+export function zigSymbols(): ZigLib | null {
+  return loadZig();
 }
 
 let zigLib: ZigLib | null = null;
@@ -193,6 +211,17 @@ function loadZig(): ZigLib | null {
       yatta_metric_inc_many: { args: [FFIType.ptr, FFIType.u64, FFIType.i64], returns: FFIType.i64 },
       yatta_job_push_many: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_event_emit_many: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+      yatta_server_start: {
+        args: [FFIType.ptr, FFIType.u64, FFIType.u16, FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+        returns: FFIType.i64,
+      },
+      yatta_server_stop: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
+      yatta_server_poll: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+      yatta_server_respond: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+      yatta_server_chunk: { args: [FFIType.i64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+      yatta_server_ws_send: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+      yatta_server_ws_close: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+      yatta_server_stats: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
     });
     const abi = symbols.yatta_abi_version();
     if (abi !== EXPECTED_ABI) {
@@ -946,3 +975,6 @@ export const nativeBatch = {
     return seq;
   },
 };
+
+export { nativeServe } from "./server";
+export type { NativeServeOptions, NativeServer, NativeWebSocket } from "./server";

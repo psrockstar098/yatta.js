@@ -6,6 +6,23 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Added — native Zig HTTP/HTTPS server
+- The app server is Zig by default: worker threads accept, parse
+  HTTP/1.1 (keep-alive, pipelining, chunked), terminate TLS 1.3
+  (X25519, AES-128-GCM/ChaCha20-Poly1305, Ed25519/ECDSA-P256 certs,
+  ALPN http/1.1) and speak WebSocket frames; unchanged JS handlers
+  run through batched FFI. SSE/streaming responses stream chunked.
+- `nativeServe` mirrors the Bun.serve shape Yatta uses (fetch,
+  websocket open/message/close/ping/pong, upgrade, publish,
+  subscribe, requestIP, stop). Fallback always: no binary,
+  `YATTA_SERVER=bun`, or an RSA TLS key → Bun.serve, same handler,
+  reason logged. `YATTA_SERVER=native-required` refuses fallback;
+  `YATTA_TLS_CERT_FILE`/`YATTA_TLS_KEY_FILE` enable HTTPS.
+- Honest benchmark (VM, external client): native ~10-12k rps
+  JSON at c=10-100 vs Bun.serve ~17-26k — Bun still wins raw
+  small-JSON throughput; native wins TLS/parser control.
+  `benchmarks/native-server-bench.ts`, numbers in docs/native.md.
+
 ### Improved — native lane speed/concurrency/bug-fix wave
 - Jobs are a binary heap (pop-due 20k: ~297ms → ~17ms), events a fixed
   ring buffer, vector scores SIMD + multi-threaded, per-subsystem

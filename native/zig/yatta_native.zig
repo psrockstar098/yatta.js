@@ -973,3 +973,1658 @@ pub export fn yatta_event_emit_many(
     }
     return last;
 }
+
+// ---------------------------------------------------------------------
+// Native HTTP/HTTPS server (Zig). Worker threads accept, parse and
+// write; JS handlers stay exactly as they are. Requests are batched
+// to JS through yatta_server_poll, responses come back through
+// yatta_server_respond — one FFI call per batch, never per byte.
+// TLS 1.3 is implemented here (std has a TLS client only): X25519,
+// AES-128-GCM / ChaCha20-Poly1305, Ed25519 / ECDSA-P256 certs.
+// RSA certs return an honest error so TS falls back to Bun.serve.
+// ---------------------------------------------------------------------
+
+const builtin = @import("builtin");
+const is_windows = builtin.os.tag == .windows;
+
+const TlsKeyKind = enum { ed25519, ecdsa_p256 };
+const TlsConfig = struct {
+    certs_der: [][]u8,
+    kind: TlsKeyKind,
+    secret: [32]u8,
+};
+
+const ItemKind = enum(u8) { http = 1, ws_msg = 2, ws_close = 3, ws_ping = 4, ws_pong = 5 };
+
+const Item = struct {
+    kind: ItemKind,
+    flags: u8 = 0, // http: bit0 tls, bit1 upgrade; ws_msg: opcode
+    id: u64,
+    a: []u8 = &.{}, // method
+    b: []u8 = &.{}, // target
+    c: []u8 = &.{}, // peer ip
+    head: []u8 = &.{}, // raw headers block
+    body: []u8 = &.{},
+    // response slot (http only)
+    resp_state: std.atomic.Value(u32) = .init(0), // 0 wait 1 ready 2 abort
+    resp_status: u16 = 0,
+    resp_flags: u8 = 0, // bit0 stream, bit1 close
+    resp_head: []u8 = &.{},
+    resp_body: []u8 = &.{},
+    chunk_mutex: SpinMutex = .{},
+    chunks: std.ArrayList([]u8) = .empty,
+    chunk_final: bool = false,
+    chunk_epoch: std.atomic.Value(u32) = .init(0),
+
+    fn deinit(self: *Item) void {
+        if (self.a.len > 0) galloc.free(self.a);
+        if (self.b.len > 0) galloc.free(self.b);
+        if (self.c.len > 0) galloc.free(self.c);
+        if (self.head.len > 0) galloc.free(self.head);
+        if (self.body.len > 0) galloc.free(self.body);
+        if (self.resp_head.len > 0) galloc.free(self.resp_head);
+        if (self.resp_body.len > 0) galloc.free(self.resp_body);
+        for (self.chunks.items) |ch| galloc.free(ch);
+        self.chunks.deinit(galloc);
+        galloc.destroy(self);
+    }
+    fn serializedLen(self: *const Item) usize {
+        return 1 + 1 + 8 + 4 * 5 + self.a.len + self.b.len + self.c.len + self.head.len + self.body.len;
+    }
+};
+
+const WsConn = struct {
+    server: *Server,
+    id: u64,
+    stream: std.Io.net.Stream,
+    tls: ?*TlsConn,
+    write_mutex: SpinMutex = .{},
+    closed: std.atomic.Value(bool) = .init(false),
+};
+
+const Server = struct {
+    threaded: std.Io.Threaded,
+    io: std.Io,
+    listen: std.Io.net.Server,
+    port: u16,
+    tls: ?*TlsConfig,
+    max_body: usize,
+    idle_ms: u32,
+    stopping: std.atomic.Value(bool) = .init(false),
+    next_id: std.atomic.Value(u64) = .init(1),
+    active_conns: std.atomic.Value(u32) = .init(0),
+    served: std.atomic.Value(u64) = .init(0),
+    queue_mutex: SpinMutex = .{},
+    pending: std.ArrayList(*Item) = .empty,
+    inflight: std.AutoHashMapUnmanaged(u64, *Item) = .empty,
+    ws_map: std.AutoHashMapUnmanaged(u64, *WsConn) = .empty,
+    conn_streams: std.AutoHashMapUnmanaged(i64, std.Io.net.Stream) = .empty,
+
+    fn enqueue(self: *Server, item: *Item) bool {
+        self.queue_mutex.lock();
+        defer self.queue_mutex.unlock();
+        if (self.pending.items.len >= 8192) return false;
+        self.pending.append(galloc, item) catch return false;
+        if (item.kind == .http) {
+            self.inflight.put(galloc, item.id, item) catch {};
+        }
+        return true;
+    }
+    fn enqueueEvent(self: *Server, kind: ItemKind, id: u64, flags: u8, body: []const u8) void {
+        const item = galloc.create(Item) catch return;
+        item.* = .{ .kind = kind, .id = id, .flags = flags, .body = galloc.dupe(u8, body) catch &.{} };
+        if (!self.enqueue(item)) item.deinit();
+    }
+};
+
+// Atomic slots: a plain [16]?*Server global got its registry loop
+// const-folded away by the optimizer in the shared library (the
+// initializer is comptime-known and the address never escapes).
+var registry_ptr: std.atomic.Value(usize) = .init(0);
+var registry_mutex: SpinMutex = .{};
+
+/// Caller must hold registry_mutex.
+fn registry() *[16]usize {
+    const existing = registry_ptr.load(.acquire);
+    if (existing != 0) return @ptrFromInt(existing);
+    const slots = galloc.create([16]usize) catch @panic("oom");
+    slots.* = @splat(0);
+    registry_ptr.store(@intFromPtr(slots), .release);
+    return slots;
+}
+
+fn getServer(handle: i64) ?*Server {
+    if (handle < 1 or handle > 16) return null;
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const raw = registry()[@intCast(handle - 1)];
+    if (raw == 0) return null;
+    return @ptrFromInt(raw);
+}
+
+// --- connection IO ---------------------------------------------------
+
+const Conn = struct {
+    server: *Server,
+    stream: std.Io.net.Stream,
+    tls: ?*TlsConn = null,
+    rbuf: [16384]u8 = undefined,
+    rstart: usize = 0,
+    rend: usize = 0,
+
+    fn fd(self: *Conn) i64 {
+        if (comptime is_windows) return @intCast(@intFromPtr(self.stream.socket.handle));
+        return @intCast(self.stream.socket.handle);
+    }
+    fn rawRead(self: *Conn, buf: []u8) !usize {
+        if (comptime is_windows) {
+            var data = [1][]u8{buf};
+            return self.stream.read(self.server.io, &data) catch return error.ReadFailed;
+        } else {
+            return std.posix.read(self.stream.socket.handle, buf) catch return error.ReadFailed;
+        }
+    }
+    fn rawWriteAll(self: *Conn, data: []const u8) !void {
+        var wbuf: [16384]u8 = undefined;
+        var writer = std.Io.net.Stream.Writer.init(self.stream, self.server.io, &wbuf);
+        writer.interface.writeAll(data) catch return error.WriteFailed;
+        writer.interface.flush() catch return error.WriteFailed;
+    }
+    /// Plaintext read (TLS-decrypted when TLS). 0 = EOF.
+    fn read(self: *Conn, buf: []u8) !usize {
+        if (self.tls) |t| return t.readPlain(self, buf);
+        return self.rawRead(buf);
+    }
+    fn writeAll(self: *Conn, data: []const u8) !void {
+        if (self.tls) |t| return t.writePlain(self, data);
+        return self.rawWriteAll(data);
+    }
+    /// Buffered plaintext byte source for HTTP/WS parsing.
+    fn fill(self: *Conn) !bool {
+        if (self.rstart < self.rend) return true;
+        self.rstart = 0;
+        self.rend = try self.read(&self.rbuf);
+        return self.rend > 0;
+    }
+    fn readExact(self: *Conn, out: []u8) !void {
+        var off: usize = 0;
+        while (off < out.len) {
+            if (self.rstart < self.rend) {
+                const n = @min(out.len - off, self.rend - self.rstart);
+                @memcpy(out[off .. off + n], self.rbuf[self.rstart .. self.rstart + n]);
+                self.rstart += n;
+                off += n;
+            } else if (!try self.fill()) return error.EndOfStream;
+        }
+    }
+    fn close(self: *Conn) void {
+        if (self.tls) |t| {
+            t.sendCloseNotify(self);
+            t.deinit();
+            galloc.destroy(t);
+            self.tls = null;
+        }
+        self.stream.shutdown(self.server.io, .both) catch {};
+        self.stream.close(self.server.io);
+    }
+};
+
+fn setSockOpts(server: *Server, stream: std.Io.net.Stream) void {
+    if (comptime is_windows) return;
+    const fd = stream.socket.handle;
+    const one: c_int = 1;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    const idle_sec: i64 = @intCast(@max(1, server.idle_ms / 1000));
+    const tv = std.posix.timeval{ .sec = @intCast(idle_sec), .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    const tv2 = std.posix.timeval{ .sec = 30, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv2)) catch {};
+}
+
+fn peerString(stream: std.Io.net.Stream, buf: []u8) []u8 {
+    const addr = stream.socket.address;
+    switch (addr) {
+        .ip4 => |a| {
+            const b = a.bytes;
+            return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch buf[0..0];
+        },
+        .ip6 => |a| {
+            const b = a.bytes;
+            // IPv4-mapped form is the common dual-stack case.
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+                return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[12], b[13], b[14], b[15] }) catch buf[0..0];
+            }
+            var w: std.Io.Writer = .fixed(buf);
+            for (0..8) |i| {
+                if (i > 0) w.writeByte(':') catch break;
+                w.print("{x}", .{std.mem.readInt(u16, b[i * 2 ..][0..2], .big)}) catch break;
+            }
+            return w.buffered();
+        },
+    }
+}
+
+// --- HTTP ------------------------------------------------------------
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
+fn reasonPhrase(status: u16) []const u8 {
+    return switch (status) {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        else => "Status",
+    };
+}
+
+fn writeSimple(conn: *Conn, status: u16, body: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const head = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\ncontent-type: text/plain\r\ncontent-length: {d}\r\nconnection: close\r\nserver: yatta-native\r\n\r\n", .{ status, reasonPhrase(status), body.len }) catch return;
+    conn.writeAll(head) catch return;
+    conn.writeAll(body) catch {};
+}
+
+const HeadResult = struct {
+    method: []u8,
+    target: []u8,
+    head: []u8,
+    version_minor: u8,
+    keep_alive: bool,
+    content_length: ?usize,
+    chunked: bool,
+    upgrade_ws: bool,
+    expect_continue: bool,
+};
+
+fn readHead(conn: *Conn) !?HeadResult {
+    // Accumulate until CRLFCRLF (cap 64KiB), keeping pipelined leftover.
+    var acc: std.ArrayList(u8) = .empty;
+    defer acc.deinit(galloc);
+    while (true) {
+        if (std.mem.indexOf(u8, acc.items, "\r\n\r\n")) |end| {
+            const head_len = end + 4;
+            const leftover = acc.items[head_len..];
+            // Push leftover back into conn buffer (it came from there,
+            // possibly across fills; conn buffer is empty at this point
+            // only if acc consumed whole fills — handle generally by
+            // requiring leftover fits and shifting).
+            if (leftover.len > conn.rbuf.len) return error.HeadTooLarge;
+            @memcpy(conn.rbuf[0..leftover.len], leftover);
+            conn.rstart = 0;
+            conn.rend = leftover.len;
+            const head = try galloc.dupe(u8, acc.items[0..end]);
+            errdefer galloc.free(head);
+            const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+            const line = head[0..line_end];
+            var parts = std.mem.splitScalar(u8, line, ' ');
+            const method = parts.next() orelse return error.BadRequest;
+            const target = parts.next() orelse return error.BadRequest;
+            const version = parts.next() orelse return error.BadRequest;
+            if (method.len == 0 or method.len > 32 or target.len == 0) return error.BadRequest;
+            if (!std.mem.startsWith(u8, version, "HTTP/1.")) return error.BadRequest;
+            const minor: u8 = if (version.len > 7) version[7] - '0' else 1;
+            const conn_hdr = headerValue(head, "connection") orelse "";
+            var keep_alive = minor >= 1;
+            if (containsIgnoreCase(conn_hdr, "close")) keep_alive = false;
+            if (containsIgnoreCase(conn_hdr, "keep-alive")) keep_alive = true;
+            var content_length: ?usize = null;
+            if (headerValue(head, "content-length")) |cl| {
+                content_length = std.fmt.parseInt(usize, cl, 10) catch return error.BadRequest;
+            }
+            const te = headerValue(head, "transfer-encoding") orelse "";
+            const chunked = containsIgnoreCase(te, "chunked");
+            const upgrade = headerValue(head, "upgrade") orelse "";
+            const upgrade_ws = std.ascii.eqlIgnoreCase(upgrade, "websocket") and
+                headerValue(head, "sec-websocket-key") != null;
+            const expect = headerValue(head, "expect") orelse "";
+            return .{
+                .method = try galloc.dupe(u8, method),
+                .target = try galloc.dupe(u8, target),
+                .head = head,
+                .version_minor = minor,
+                .keep_alive = keep_alive,
+                .content_length = content_length,
+                .chunked = chunked,
+                .upgrade_ws = upgrade_ws,
+                .expect_continue = std.ascii.eqlIgnoreCase(expect, "100-continue"),
+            };
+        }
+        if (acc.items.len > 65536) return error.HeadTooLarge;
+        if (conn.rstart >= conn.rend) {
+            if (!try conn.fill()) {
+                if (acc.items.len == 0) return null; // clean EOF
+                return error.EndOfStream;
+            }
+        }
+        const avail = conn.rbuf[conn.rstart..conn.rend];
+        try acc.appendSlice(galloc, avail);
+        conn.rstart = conn.rend;
+    }
+}
+
+fn readBody(conn: *Conn, hr: *const HeadResult, max_body: usize) ![]u8 {
+    if (hr.chunked) {
+        var body: std.ArrayList(u8) = .empty;
+        errdefer body.deinit(galloc);
+        var line_buf: [128]u8 = undefined;
+        while (true) {
+            // chunk-size line
+            var llen: usize = 0;
+            while (true) {
+                var byte: [1]u8 = undefined;
+                try conn.readExact(&byte);
+                if (byte[0] == '\n') break;
+                if (llen < line_buf.len) {
+                    line_buf[llen] = byte[0];
+                    llen += 1;
+                }
+            }
+            const line = std.mem.trim(u8, line_buf[0..llen], "\r \t");
+            const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
+            const size = std.fmt.parseInt(usize, line[0..semi], 16) catch return error.BadRequest;
+            if (size == 0) {
+                // trailers: lines until an empty line
+                while (true) {
+                    var tlen: usize = 0;
+                    while (true) {
+                        var b2: [1]u8 = undefined;
+                        try conn.readExact(&b2);
+                        if (b2[0] == '\n') break;
+                        if (b2[0] != '\r') tlen += 1;
+                        if (tlen > 8192) return error.BadRequest;
+                    }
+                    if (tlen == 0) break;
+                }
+                break;
+            }
+            if (body.items.len + size > max_body) return error.BodyTooLarge;
+            const start = body.items.len;
+            try body.resize(galloc, start + size);
+            try conn.readExact(body.items[start..]);
+            var crlf: [2]u8 = undefined;
+            try conn.readExact(&crlf);
+        }
+        return body.toOwnedSlice(galloc);
+    }
+    const len = hr.content_length orelse 0;
+    if (len > max_body) return error.BodyTooLarge;
+    if (len == 0) return &.{};
+    const body = try galloc.alloc(u8, len);
+    errdefer galloc.free(body);
+    try conn.readExact(body);
+    return body;
+}
+
+fn waitResponse(server: *Server, item: *Item) bool {
+    while (item.resp_state.load(.acquire) == 0) {
+        if (server.stopping.load(.acquire)) return false;
+        server.io.futexWaitUncancelable(u32, &item.resp_state.raw, 0);
+    }
+    return item.resp_state.load(.acquire) == 1;
+}
+
+fn handleConn(server: *Server, stream: std.Io.net.Stream) void {
+    _ = server.active_conns.fetchAdd(1, .monotonic);
+    defer _ = server.active_conns.fetchSub(1, .monotonic);
+    setSockOpts(server, stream);
+    var conn = Conn{ .server = server, .stream = stream };
+    {
+        server.queue_mutex.lock();
+        server.conn_streams.put(galloc, conn.fd(), stream) catch {};
+        server.queue_mutex.unlock();
+    }
+    defer {
+        server.queue_mutex.lock();
+        _ = server.conn_streams.remove(conn.fd());
+        server.queue_mutex.unlock();
+        conn.close();
+    }
+    if (server.tls) |cfg| {
+        conn.tls = tlsHandshake(server, &conn, cfg) catch return;
+    }
+    var peer_buf: [64]u8 = undefined;
+    const peer = peerString(stream, &peer_buf);
+    var requests: u32 = 0;
+    while (!server.stopping.load(.acquire)) {
+        requests += 1;
+        if (requests > 10000) break;
+        const hr_opt = readHead(&conn) catch |err| {
+            if (err == error.HeadTooLarge) writeSimple(&conn, 431, "headers too large");
+            if (err == error.BadRequest) writeSimple(&conn, 400, "bad request");
+            break;
+        };
+        var hr = hr_opt orelse break;
+        if (hr.expect_continue) {
+            conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n") catch {
+                galloc.free(hr.method);
+                galloc.free(hr.target);
+                galloc.free(hr.head);
+                break;
+            };
+        }
+        const body = readBody(&conn, &hr, server.max_body) catch |err| {
+            if (err == error.BodyTooLarge) writeSimple(&conn, 413, "payload too large");
+            if (err == error.BadRequest) writeSimple(&conn, 400, "bad request");
+            galloc.free(hr.method);
+            galloc.free(hr.target);
+            galloc.free(hr.head);
+            break;
+        };
+        const item = galloc.create(Item) catch break;
+        item.* = .{
+            .kind = .http,
+            .id = server.next_id.fetchAdd(1, .monotonic),
+            .flags = (if (server.tls != null) @as(u8, 1) else 0) | (if (hr.upgrade_ws) @as(u8, 2) else 0),
+            .a = hr.method,
+            .b = hr.target,
+            .c = galloc.dupe(u8, peer) catch &.{},
+            .head = hr.head,
+            .body = body,
+        };
+        if (!server.enqueue(item)) {
+            writeSimple(&conn, 503, "server busy");
+            item.deinit();
+            break;
+        }
+        if (!waitResponse(server, item)) {
+            server.queue_mutex.lock();
+            _ = server.inflight.remove(item.id);
+            server.queue_mutex.unlock();
+            item.deinit();
+            break;
+        }
+        const is_ws = hr.upgrade_ws and item.resp_status == 101;
+        const close_after = !hr.keep_alive or (item.resp_flags & 2) != 0;
+        const stream_resp = (item.resp_flags & 1) != 0;
+        // status line + JS headers + framing
+        var head_buf: std.ArrayList(u8) = .empty;
+        defer head_buf.deinit(galloc);
+        head_buf.print(galloc, "HTTP/1.1 {d} {s}\r\n", .{ item.resp_status, reasonPhrase(item.resp_status) }) catch {};
+        if (item.resp_head.len > 0) {
+            head_buf.appendSlice(galloc, item.resp_head) catch {};
+            if (!std.mem.endsWith(u8, item.resp_head, "\r\n")) head_buf.appendSlice(galloc, "\r\n") catch {};
+        }
+        const no_body = item.resp_status == 204 or item.resp_status == 304 or
+            (item.resp_status >= 100 and item.resp_status < 200);
+        if (stream_resp and !no_body) {
+            head_buf.appendSlice(galloc, "transfer-encoding: chunked\r\n") catch {};
+        } else if (!no_body and !is_ws) {
+            head_buf.print(galloc, "content-length: {d}\r\n", .{item.resp_body.len}) catch {};
+        }
+        head_buf.print(galloc, "connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+            if (close_after and !is_ws) "close" else "keep-alive",
+        }) catch {};
+        // One write for head+body on the buffered path.
+        const single_write = !stream_resp and !no_body and !is_ws and
+            !std.ascii.eqlIgnoreCase(hr.method, "HEAD") and item.resp_body.len > 0;
+        if (single_write) head_buf.appendSlice(galloc, item.resp_body) catch {};
+        const head_ok = blk: {
+            conn.writeAll(head_buf.items) catch break :blk false;
+            break :blk true;
+        };
+        var write_ok = head_ok;
+        if (write_ok and !no_body and !is_ws and !std.ascii.eqlIgnoreCase(hr.method, "HEAD")) {
+            if (stream_resp) {
+                if (item.resp_body.len > 0) write_ok = writeChunk(&conn, item.resp_body);
+                // pump JS chunks until final
+                while (write_ok) {
+                    var chunk: ?[]u8 = null;
+                    var final = false;
+                    item.chunk_mutex.lock();
+                    if (item.chunks.items.len > 0) chunk = item.chunks.orderedRemove(0);
+                    final = item.chunk_final and item.chunks.items.len == 0;
+                    const epoch = item.chunk_epoch.load(.acquire);
+                    item.chunk_mutex.unlock();
+                    if (chunk) |ch| {
+                        if (ch.len > 0) write_ok = writeChunk(&conn, ch);
+                        galloc.free(ch);
+                        continue;
+                    }
+                    if (final) break;
+                    if (server.stopping.load(.acquire)) break;
+                    server.io.futexWaitUncancelable(u32, &item.chunk_epoch.raw, epoch);
+                }
+                if (write_ok) conn.writeAll("0\r\n\r\n") catch {
+                    write_ok = false;
+                };
+            } else if (item.resp_body.len > 0 and !single_write) {
+                conn.writeAll(item.resp_body) catch {
+                    write_ok = false;
+                };
+            }
+        }
+        _ = server.served.fetchAdd(1, .monotonic);
+        const item_id = item.id;
+        server.queue_mutex.lock();
+        _ = server.inflight.remove(item_id);
+        server.queue_mutex.unlock();
+        item.deinit();
+        if (!write_ok) break;
+        if (is_ws) {
+            wsLoop(server, &conn, item_id);
+            break;
+        }
+        if (close_after) break;
+    }
+}
+
+fn writeChunk(conn: *Conn, data: []const u8) bool {
+    var buf: [32]u8 = undefined;
+    const head = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return false;
+    conn.writeAll(head) catch return false;
+    conn.writeAll(data) catch return false;
+    conn.writeAll("\r\n") catch return false;
+    return true;
+}
+
+// --- WebSocket ---------------------------------------------------------
+
+fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
+    ws.write_mutex.lock();
+    defer ws.write_mutex.unlock();
+    if (ws.closed.load(.acquire)) return false;
+    var conn = Conn{ .server = ws.server, .stream = ws.stream, .tls = ws.tls };
+    var head: [10]u8 = undefined;
+    var hlen: usize = 2;
+    head[0] = 0x80 | opcode;
+    if (data.len < 126) {
+        head[1] = @intCast(data.len);
+    } else if (data.len <= 0xffff) {
+        head[1] = 126;
+        std.mem.writeInt(u16, head[2..4], @intCast(data.len), .big);
+        hlen = 4;
+    } else {
+        head[1] = 127;
+        std.mem.writeInt(u64, head[2..10], data.len, .big);
+        hlen = 10;
+    }
+    conn.writeAll(head[0..hlen]) catch return false;
+    if (data.len > 0) conn.writeAll(data) catch return false;
+    return true;
+}
+
+fn wsLoop(server: *Server, conn: *Conn, id: u64) void {
+    const ws = galloc.create(WsConn) catch return;
+    ws.* = .{ .server = server, .id = id, .stream = conn.stream, .tls = conn.tls };
+    server.queue_mutex.lock();
+    server.ws_map.put(galloc, id, ws) catch {};
+    server.queue_mutex.unlock();
+    defer {
+        server.queue_mutex.lock();
+        _ = server.ws_map.remove(id);
+        server.queue_mutex.unlock();
+        ws.closed.store(true, .release);
+        // WsConn intentionally leaked: JS may race a send against close;
+        // the closed flag makes it a no-op. One small struct per socket.
+    }
+    var frag: std.ArrayList(u8) = .empty;
+    defer frag.deinit(galloc);
+    var frag_opcode: u8 = 0;
+    var close_code: u16 = 1005; // no status received
+    while (!server.stopping.load(.acquire)) {
+        var h: [2]u8 = undefined;
+        conn.readExact(&h) catch break;
+        const fin = (h[0] & 0x80) != 0;
+        const opcode = h[0] & 0x0f;
+        const masked = (h[1] & 0x80) != 0;
+        var len: u64 = h[1] & 0x7f;
+        if (len == 126) {
+            var ext: [2]u8 = undefined;
+            conn.readExact(&ext) catch break;
+            len = std.mem.readInt(u16, &ext, .big);
+        } else if (len == 127) {
+            var ext: [8]u8 = undefined;
+            conn.readExact(&ext) catch break;
+            len = std.mem.readInt(u64, &ext, .big);
+        }
+        if (len > 16 * 1024 * 1024) break;
+        var mask: [4]u8 = .{ 0, 0, 0, 0 };
+        if (masked) conn.readExact(&mask) catch break;
+        const payload = galloc.alloc(u8, @intCast(len)) catch break;
+        conn.readExact(payload) catch {
+            galloc.free(payload);
+            break;
+        };
+        if (masked) {
+            for (payload, 0..) |*byte, i| byte.* ^= mask[i % 4];
+        }
+        switch (opcode) {
+            0, 1, 2 => {
+                if (opcode != 0) frag_opcode = opcode;
+                frag.appendSlice(galloc, payload) catch {};
+                galloc.free(payload);
+                if (frag.items.len > 16 * 1024 * 1024) break;
+                if (fin) {
+                    server.enqueueEvent(.ws_msg, id, frag_opcode, frag.items);
+                    frag.clearRetainingCapacity();
+                }
+            },
+            8 => {
+                if (payload.len >= 2) {
+                    close_code = std.mem.readInt(u16, payload[0..2], .big);
+                } else {
+                    close_code = 1005;
+                }
+                _ = wsSendFrame(ws, 8, payload);
+                galloc.free(payload);
+                break;
+            },
+            9 => {
+                _ = wsSendFrame(ws, 10, payload);
+                server.enqueueEvent(.ws_ping, id, 9, payload);
+                galloc.free(payload);
+            },
+            10 => {
+                server.enqueueEvent(.ws_pong, id, 10, payload);
+                galloc.free(payload);
+            },
+            else => {
+                galloc.free(payload);
+                break;
+            },
+        }
+    }
+    var code_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &code_buf, close_code, .big);
+    server.enqueueEvent(.ws_close, id, 0, &code_buf);
+}
+
+fn workerMain(server: *Server) void {
+    while (!server.stopping.load(.acquire)) {
+        if (comptime !is_windows) {
+            var pfd = [1]std.posix.pollfd{.{
+                .fd = server.listen.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&pfd, 250) catch 0;
+            if (ready == 0) continue;
+            if (pfd[0].revents & std.posix.POLL.IN == 0) continue;
+        }
+        const stream = server.listen.accept(server.io) catch {
+            if (server.stopping.load(.acquire)) break;
+            // Transient accept errors (EMFILE etc.): brief backoff.
+            server.io.sleep(.fromMilliseconds(5), .awake) catch {};
+            continue;
+        };
+        handleConn(server, stream);
+    }
+}
+
+// --- server FFI exports ------------------------------------------------
+
+/// Start native server. Returns handle >0, or negative:
+/// -1 bad args, -2 bind/listen failed, -3 TLS key unsupported (RSA),
+/// -4 TLS cert/key parse failed, -5 too many servers.
+pub export fn yatta_server_start(
+    host: ?[*]const u8,
+    host_len: usize,
+    port: u16,
+    workers: u32,
+    max_body: usize,
+    idle_ms: u32,
+    cert_pem: ?[*]const u8,
+    cert_len: usize,
+    key_pem: ?[*]const u8,
+    key_len: usize,
+    out_port: ?*u16,
+) i64 {
+    if (host_len == 0 or host == null) return -1;
+    if ((cert_len == 0) != (key_len == 0)) return -1;
+    var tls_cfg: ?*TlsConfig = null;
+    if (cert_len > 0) {
+        tls_cfg = parseTlsConfig(cert_pem.?[0..cert_len], key_pem.?[0..key_len]) catch |err| {
+            return if (err == error.UnsupportedKey) -3 else -4;
+        };
+    }
+    const server = galloc.create(Server) catch return -2;
+    server.threaded = std.Io.Threaded.init(galloc, .{});
+    server.io = server.threaded.io();
+    const addr = std.Io.net.IpAddress.resolve(server.io, host.?[0..host_len], port) catch return -2;
+    server.listen = addr.listen(server.io, .{
+        .reuse_address = true,
+        .kernel_backlog = 4096,
+    }) catch return -2;
+    server.port = server.listen.socket.address.getPort();
+    server.tls = tls_cfg;
+    server.max_body = if (max_body == 0) 10 * 1024 * 1024 else max_body;
+    server.idle_ms = if (idle_ms == 0) 255000 else idle_ms;
+    server.stopping = .init(false);
+    server.next_id = .init(1);
+    server.active_conns = .init(0);
+    server.served = .init(0);
+    server.queue_mutex = .{};
+    server.pending = .empty;
+    server.inflight = .empty;
+    server.ws_map = .empty;
+    server.conn_streams = .empty;
+    var handle: i64 = -5;
+    {
+        registry_mutex.lock();
+        defer registry_mutex.unlock();
+        const slots = registry();
+        for (0..slots.len) |i| {
+            if (slots[i] == 0) {
+                slots[i] = @intFromPtr(server);
+                handle = @intCast(i + 1);
+                break;
+            }
+        }
+    }
+    if (handle < 0) return -5;
+    const n_workers = std.math.clamp(workers, 1, 512);
+    for (0..n_workers) |_| {
+        const t = std.Thread.spawn(.{}, workerMain, .{server}) catch break;
+        t.detach();
+    }
+    if (out_port) |p| p.* = server.port;
+    return handle;
+}
+
+/// Stop accepting; force!=0 also drops live connections and aborts
+/// in-flight requests. Server struct is leaked (workers may still be
+/// unwinding) — bounded by the 16-slot registry.
+pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
+    const server = getServer(handle) orelse return -1;
+    {
+        registry_mutex.lock();
+        defer registry_mutex.unlock();
+        registry()[@intCast(handle - 1)] = 0;
+    }
+    server.stopping.store(true, .release);
+    server.listen.socket.close(server.io);
+    if (force != 0) {
+        server.queue_mutex.lock();
+        var it = server.inflight.valueIterator();
+        while (it.next()) |item| {
+            item.*.resp_state.store(2, .release);
+            server.io.futexWake(u32, &item.*.resp_state.raw, 1);
+        }
+        var fit = server.conn_streams.valueIterator();
+        while (fit.next()) |st| {
+            st.shutdown(server.io, .both) catch {};
+        }
+        server.queue_mutex.unlock();
+    }
+    return 0;
+}
+
+/// Drain pending items into `out`. Format: u32 count, then per item
+/// kind u8, flags u8, id u64, a/b/c/head/body lens u32 each, bytes.
+/// Returns bytes written (4 when empty), or -needed when the first
+/// item does not fit (JS grows its buffer and retries).
+pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    const o = out orelse return -1;
+    if (cap < 4) return -1;
+    server.queue_mutex.lock();
+    defer server.queue_mutex.unlock();
+    var written: usize = 4;
+    var count: u32 = 0;
+    while (server.pending.items.len > 0) {
+        const item = server.pending.items[0];
+        const need = item.serializedLen();
+        if (written + need > cap) {
+            if (count == 0) return -@as(i64, @intCast(4 + need));
+            break;
+        }
+        _ = server.pending.orderedRemove(0);
+        var p = o[written..];
+        p[0] = @intFromEnum(item.kind);
+        p[1] = item.flags;
+        std.mem.writeInt(u64, p[2..10], item.id, .little);
+        std.mem.writeInt(u32, p[10..14], @intCast(item.a.len), .little);
+        std.mem.writeInt(u32, p[14..18], @intCast(item.b.len), .little);
+        std.mem.writeInt(u32, p[18..22], @intCast(item.c.len), .little);
+        std.mem.writeInt(u32, p[22..26], @intCast(item.head.len), .little);
+        std.mem.writeInt(u32, p[26..30], @intCast(item.body.len), .little);
+        var off: usize = 30;
+        for ([_][]u8{ item.a, item.b, item.c, item.head, item.body }) |part| {
+            @memcpy(p[off .. off + part.len], part);
+            off += part.len;
+        }
+        written += need;
+        count += 1;
+        if (item.kind != .http) item.deinit();
+        // http items stay alive in inflight until the worker writes.
+        if (count >= 512) break;
+    }
+    std.mem.writeInt(u32, o[0..4], count, .little);
+    return @intCast(written);
+}
+
+/// Batch responses: u32 count; per response id u64, status u16,
+/// flags u8, pad u8, head_len u32, body_len u32, head, body.
+/// Returns how many were accepted.
+pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    const d = (data orelse return -1)[0..len];
+    if (len < 4) return -1;
+    const count = std.mem.readInt(u32, d[0..4], .little);
+    var off: usize = 4;
+    var accepted: i64 = 0;
+    for (0..count) |_| {
+        if (off + 20 > len) break;
+        const id = std.mem.readInt(u64, d[off..][0..8], .little);
+        const status = std.mem.readInt(u16, d[off + 8 ..][0..2], .little);
+        const flags = d[off + 10];
+        const head_len = std.mem.readInt(u32, d[off + 12 ..][0..4], .little);
+        const body_len = std.mem.readInt(u32, d[off + 16 ..][0..4], .little);
+        off += 20;
+        if (off + head_len + body_len > len) break;
+        const head = d[off .. off + head_len];
+        const body = d[off + head_len .. off + head_len + body_len];
+        off += head_len + body_len;
+        server.queue_mutex.lock();
+        const item = server.inflight.get(id);
+        server.queue_mutex.unlock();
+        const it = item orelse continue;
+        if (it.resp_state.load(.acquire) != 0) continue;
+        it.resp_status = status;
+        it.resp_flags = flags;
+        it.resp_head = galloc.dupe(u8, head) catch &.{};
+        it.resp_body = galloc.dupe(u8, body) catch &.{};
+        it.resp_state.store(1, .release);
+        server.io.futexWake(u32, &it.resp_state.raw, 1);
+        accepted += 1;
+    }
+    return accepted;
+}
+
+/// Append one streaming chunk (final!=0 ends the body).
+pub export fn yatta_server_chunk(handle: i64, id: u64, data: ?[*]const u8, len: usize, final: u32) i32 {
+    const server = getServer(handle) orelse return -1;
+    server.queue_mutex.lock();
+    const item = server.inflight.get(id);
+    server.queue_mutex.unlock();
+    const it = item orelse return -2;
+    it.chunk_mutex.lock();
+    if (len > 0) {
+        const copy = galloc.dupe(u8, (data orelse return -1)[0..len]) catch {
+            it.chunk_mutex.unlock();
+            return -3;
+        };
+        it.chunks.append(galloc, copy) catch {
+            galloc.free(copy);
+            it.chunk_mutex.unlock();
+            return -3;
+        };
+    }
+    if (final != 0) it.chunk_final = true;
+    _ = it.chunk_epoch.fetchAdd(1, .release);
+    it.chunk_mutex.unlock();
+    server.io.futexWake(u32, &it.chunk_epoch.raw, 1);
+    return 0;
+}
+
+pub export fn yatta_server_ws_send(handle: i64, id: u64, opcode: u32, data: ?[*]const u8, len: usize) i32 {
+    const server = getServer(handle) orelse return -1;
+    server.queue_mutex.lock();
+    const ws = server.ws_map.get(id);
+    server.queue_mutex.unlock();
+    const w = ws orelse return -2;
+    const payload: []const u8 = if (len == 0) &.{} else (data orelse return -1)[0..len];
+    return if (wsSendFrame(w, @intCast(opcode), payload)) 0 else -3;
+}
+
+pub export fn yatta_server_ws_close(handle: i64, id: u64, code: u32, reason: ?[*]const u8, reason_len: usize) i32 {
+    const server = getServer(handle) orelse return -1;
+    server.queue_mutex.lock();
+    const ws = server.ws_map.get(id);
+    server.queue_mutex.unlock();
+    const w = ws orelse return -2;
+    var buf: [128]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], @intCast(code), .big);
+    const rlen = @min(reason_len, buf.len - 2);
+    if (rlen > 0) @memcpy(buf[2 .. 2 + rlen], reason.?[0..rlen]);
+    _ = wsSendFrame(w, 8, buf[0 .. 2 + rlen]);
+    w.closed.store(true, .release);
+    w.stream.shutdown(server.io, .both) catch {};
+    return 0;
+}
+
+pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    const o = out orelse return -1;
+    server.queue_mutex.lock();
+    const pending = server.pending.items.len;
+    const ws_count = server.ws_map.count();
+    server.queue_mutex.unlock();
+    const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d}", .{
+        server.port,
+        server.active_conns.load(.monotonic),
+        server.served.load(.monotonic),
+        pending,
+        ws_count,
+        @intFromBool(server.tls != null),
+    }) catch return -2;
+    return @intCast(text.len);
+}
+
+// --- TLS 1.3 server ----------------------------------------------------
+// Subset, honestly scoped: TLS_AES_128_GCM_SHA256 and
+// TLS_CHACHA20_POLY1305_SHA256, X25519 key share, Ed25519 or
+// ECDSA-P256 certificates, ALPN http/1.1, no 0-RTT, no client certs,
+// no session resumption. Anything else fails the handshake cleanly
+// (or, for RSA keys, fails at start so TS falls back to Bun.serve).
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+
+fn pemBlocks(pem: []const u8, label: []const u8, out: *std.ArrayList([]u8)) !void {
+    const begin = try std.fmt.allocPrint(galloc, "-----BEGIN {s}-----", .{label});
+    defer galloc.free(begin);
+    const end = try std.fmt.allocPrint(galloc, "-----END {s}-----", .{label});
+    defer galloc.free(end);
+    var rest = pem;
+    while (std.mem.indexOf(u8, rest, begin)) |start| {
+        rest = rest[start + begin.len ..];
+        const stop = std.mem.indexOf(u8, rest, end) orelse break;
+        const b64 = rest[0..stop];
+        rest = rest[stop + end.len ..];
+        const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+        const buf = try galloc.alloc(u8, b64.len / 4 * 3 + 3);
+        const written = decoder.decode(buf, b64) catch {
+            galloc.free(buf);
+            return error.BadPem;
+        };
+        try out.append(galloc, buf[0..written]);
+    }
+}
+
+// Minimal DER reader (definite lengths only, as in certs/keys).
+const Der = struct {
+    data: []const u8,
+    pos: usize = 0,
+    fn next(self: *Der) !struct { tag: u8, value: []const u8 } {
+        if (self.pos + 2 > self.data.len) return error.BadDer;
+        const tag = self.data[self.pos];
+        self.pos += 1;
+        var len: usize = self.data[self.pos];
+        self.pos += 1;
+        if (len & 0x80 != 0) {
+            const n = len & 0x7f;
+            if (n == 0 or n > 4 or self.pos + n > self.data.len) return error.BadDer;
+            len = 0;
+            for (0..n) |_| {
+                len = (len << 8) | self.data[self.pos];
+                self.pos += 1;
+            }
+        }
+        if (self.pos + len > self.data.len) return error.BadDer;
+        const value = self.data[self.pos .. self.pos + len];
+        self.pos += len;
+        return .{ .tag = tag, .value = value };
+    }
+};
+
+const oid_ed25519 = [_]u8{ 0x2b, 0x65, 0x70 };
+const oid_ec = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+const oid_p256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
+const oid_rsa = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
+
+fn parseTlsConfig(cert_pem: []const u8, key_pem: []const u8) !*TlsConfig {
+    var certs: std.ArrayList([]u8) = .empty;
+    try pemBlocks(cert_pem, "CERTIFICATE", &certs);
+    if (certs.items.len == 0) return error.BadPem;
+    var keys: std.ArrayList([]u8) = .empty;
+    try pemBlocks(key_pem, "PRIVATE KEY", &keys);
+    var sec1 = false;
+    if (keys.items.len == 0) {
+        try pemBlocks(key_pem, "EC PRIVATE KEY", &keys);
+        sec1 = true;
+    }
+    if (keys.items.len == 0) {
+        // RSA PRIVATE KEY label: honest unsupported.
+        var rsa: std.ArrayList([]u8) = .empty;
+        try pemBlocks(key_pem, "RSA PRIVATE KEY", &rsa);
+        if (rsa.items.len > 0) return error.UnsupportedKey;
+        return error.BadPem;
+    }
+    const der = keys.items[0];
+    var kind: TlsKeyKind = .ecdsa_p256;
+    var secret: [32]u8 = undefined;
+    if (sec1) {
+        var top = Der{ .data = der };
+        const seq = try top.next();
+        var inner = Der{ .data = seq.value };
+        _ = try inner.next(); // version
+        const priv = try inner.next();
+        if (priv.value.len != 32) return error.BadDer;
+        @memcpy(&secret, priv.value);
+        kind = .ecdsa_p256;
+    } else {
+        var top = Der{ .data = der };
+        const seq = try top.next();
+        var inner = Der{ .data = seq.value };
+        _ = try inner.next(); // version
+        const alg = try inner.next();
+        var alg_der = Der{ .data = alg.value };
+        const oid = try alg_der.next();
+        const priv_octet = try inner.next();
+        if (std.mem.eql(u8, oid.value, &oid_rsa)) return error.UnsupportedKey;
+        if (std.mem.eql(u8, oid.value, &oid_ed25519)) {
+            var pd = Der{ .data = priv_octet.value };
+            const seed = try pd.next();
+            if (seed.value.len != 32) return error.BadDer;
+            @memcpy(&secret, seed.value);
+            kind = .ed25519;
+        } else if (std.mem.eql(u8, oid.value, &oid_ec)) {
+            const params = try alg_der.next();
+            if (!std.mem.eql(u8, params.value, &oid_p256)) return error.UnsupportedKey;
+            var pd = Der{ .data = priv_octet.value };
+            const sec1_seq = try pd.next();
+            var s1 = Der{ .data = sec1_seq.value };
+            _ = try s1.next();
+            const priv = try s1.next();
+            if (priv.value.len != 32) return error.BadDer;
+            @memcpy(&secret, priv.value);
+            kind = .ecdsa_p256;
+        } else return error.UnsupportedKey;
+    }
+    const cfg = try galloc.create(TlsConfig);
+    cfg.* = .{ .certs_der = try certs.toOwnedSlice(galloc), .kind = kind, .secret = secret };
+    return cfg;
+}
+
+const Cipher = enum { aes128gcm, chacha20 };
+const TrafficKeys = struct {
+    key: [32]u8,
+    key_len: usize,
+    iv: [12]u8,
+    seq: u64 = 0,
+};
+
+fn expandLabel(secret: [32]u8, label: []const u8, context: []const u8, out: []u8) void {
+    var info: [4 + 6 + 32 + 1 + 32]u8 = undefined;
+    std.mem.writeInt(u16, info[0..2], @intCast(out.len), .big);
+    const full_label_len = 6 + label.len;
+    info[2] = @intCast(full_label_len);
+    @memcpy(info[3..9], "tls13 ");
+    @memcpy(info[9 .. 9 + label.len], label);
+    var p: usize = 9 + label.len;
+    info[p] = @intCast(context.len);
+    p += 1;
+    @memcpy(info[p .. p + context.len], context);
+    p += context.len;
+    Hkdf.expand(out, info[0..p], secret);
+}
+
+fn deriveSecret(secret: [32]u8, label: []const u8, transcript_hash: [32]u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    expandLabel(secret, label, &transcript_hash, &out);
+    return out;
+}
+
+fn trafficKeys(secret: [32]u8, cipher: Cipher) TrafficKeys {
+    var tk = TrafficKeys{ .key = @splat(0), .key_len = if (cipher == .aes128gcm) 16 else 32, .iv = undefined };
+    expandLabel(secret, "key", "", tk.key[0..tk.key_len]);
+    expandLabel(secret, "iv", "", &tk.iv);
+    return tk;
+}
+
+const TlsConn = struct {
+    cipher: Cipher,
+    read_keys: TrafficKeys,
+    write_keys: TrafficKeys,
+    read_secret: [32]u8,
+    write_secret: [32]u8,
+    plain: std.ArrayList(u8) = .empty,
+    plain_pos: usize = 0,
+    write_mutex: SpinMutex = .{},
+
+    fn deinit(self: *TlsConn) void {
+        self.plain.deinit(galloc);
+    }
+    fn nonce(iv: [12]u8, seq: u64) [12]u8 {
+        var n = iv;
+        const s = std.mem.readInt(u64, n[4..12], .big) ^ seq;
+        std.mem.writeInt(u64, n[4..12], s, .big);
+        return n;
+    }
+    fn encryptRecord(self: *TlsConn, conn: *Conn, content_type: u8, data: []const u8) !void {
+        // data <= 16384
+        var inner: std.ArrayList(u8) = .empty;
+        defer inner.deinit(galloc);
+        try inner.appendSlice(galloc, data);
+        try inner.append(galloc, content_type);
+        const total = inner.items.len + 16;
+        var header: [5]u8 = .{ 23, 3, 3, @intCast(total >> 8), @intCast(total & 0xff) };
+        const out = try galloc.alloc(u8, 5 + total);
+        defer galloc.free(out);
+        @memcpy(out[0..5], &header);
+        const n = nonce(self.write_keys.iv, self.write_keys.seq);
+        self.write_keys.seq += 1;
+        switch (self.cipher) {
+            .aes128gcm => {
+                var tag: [16]u8 = undefined;
+                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(
+                    out[5 .. 5 + inner.items.len],
+                    &tag,
+                    inner.items,
+                    &header,
+                    n,
+                    self.write_keys.key[0..16].*,
+                );
+                @memcpy(out[5 + inner.items.len ..], &tag);
+            },
+            .chacha20 => {
+                var tag: [16]u8 = undefined;
+                std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(
+                    out[5 .. 5 + inner.items.len],
+                    &tag,
+                    inner.items,
+                    &header,
+                    n,
+                    self.write_keys.key,
+                );
+                @memcpy(out[5 + inner.items.len ..], &tag);
+            },
+        }
+        header = header; // silence
+        try conn.rawWriteAll(out);
+    }
+    fn writePlain(self: *TlsConn, conn: *Conn, data: []const u8) !void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = @min(data.len - off, 16384);
+            try self.encryptRecord(conn, 23, data[off .. off + n]);
+            off += n;
+        }
+        if (data.len == 0) try self.encryptRecord(conn, 23, "");
+    }
+    /// Read one decrypted record; returns content type, appends payload
+    /// to `out` (handshake) or plain buffer (app data).
+    fn readRecord(self: *TlsConn, conn: *Conn) !u8 {
+        var header: [5]u8 = undefined;
+        try readRawExact(conn, &header);
+        const len = std.mem.readInt(u16, header[3..5], .big);
+        if (len > 16645) return error.RecordTooLarge;
+        const payload = try galloc.alloc(u8, len);
+        defer galloc.free(payload);
+        try readRawExact(conn, payload);
+        if (header[0] == 20) return 20; // change_cipher_spec, ignore
+        if (header[0] == 21) return error.Alert;
+        if (header[0] != 23) return error.BadRecord;
+        if (len < 17) return error.BadRecord;
+        const cipher_text = payload[0 .. len - 16];
+        const tag = payload[len - 16 ..][0..16].*;
+        const plain = try galloc.alloc(u8, cipher_text.len);
+        defer galloc.free(plain);
+        const n = nonce(self.read_keys.iv, self.read_keys.seq);
+        switch (self.cipher) {
+            .aes128gcm => std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(
+                plain,
+                cipher_text,
+                tag,
+                &header,
+                n,
+                self.read_keys.key[0..16].*,
+            ) catch return error.DecryptFailed,
+            .chacha20 => std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(
+                plain,
+                cipher_text,
+                tag,
+                &header,
+                n,
+                self.read_keys.key,
+            ) catch return error.DecryptFailed,
+        }
+        self.read_keys.seq += 1;
+        // strip padding zeros; last nonzero byte is content type
+        var end = plain.len;
+        while (end > 0 and plain[end - 1] == 0) end -= 1;
+        if (end == 0) return error.BadRecord;
+        const ctype = plain[end - 1];
+        const content = plain[0 .. end - 1];
+        if (ctype == 23) {
+            if (self.plain_pos > 0) {
+                const rest = self.plain.items[self.plain_pos..];
+                @memmove(self.plain.items[0..rest.len], rest);
+                self.plain.items.len = rest.len;
+                self.plain_pos = 0;
+            }
+            try self.plain.appendSlice(galloc, content);
+        } else if (ctype == 22) {
+            // handshake (Finished / KeyUpdate): stash in plain too,
+            // caller distinguishes via returned type and drains it.
+            self.plain.clearRetainingCapacity();
+            self.plain_pos = 0;
+            try self.plain.appendSlice(galloc, content);
+        } else if (ctype == 21) {
+            return error.Alert;
+        }
+        return ctype;
+    }
+    fn readPlain(self: *TlsConn, conn: *Conn, buf: []u8) !usize {
+        while (self.plain_pos >= self.plain.items.len) {
+            const ctype = self.readRecord(conn) catch return error.ReadFailed;
+            if (ctype == 22) {
+                // post-handshake message (KeyUpdate)
+                try self.handlePostHandshake(conn);
+                self.plain.clearRetainingCapacity();
+                self.plain_pos = 0;
+            }
+        }
+        const avail = self.plain.items[self.plain_pos..];
+        const n = @min(buf.len, avail.len);
+        @memcpy(buf[0..n], avail[0..n]);
+        self.plain_pos += n;
+        return n;
+    }
+    fn handlePostHandshake(self: *TlsConn, conn: *Conn) !void {
+        const msg = self.plain.items;
+        if (msg.len >= 5 and msg[0] == 24) {
+            // KeyUpdate: rotate client read secret
+            var next: [32]u8 = undefined;
+            expandLabel(self.read_secret, "traffic upd", "", &next);
+            self.read_secret = next;
+            self.read_keys = trafficKeys(next, self.cipher);
+            if (msg[4] == 1) {
+                // update_requested: send our KeyUpdate, rotate write
+                try self.encryptRecord(conn, 22, &[_]u8{ 24, 0, 0, 1, 0 });
+                var wnext: [32]u8 = undefined;
+                expandLabel(self.write_secret, "traffic upd", "", &wnext);
+                self.write_secret = wnext;
+                self.write_keys = trafficKeys(wnext, self.cipher);
+            }
+        }
+        // NewSessionTicket etc. from client: ignore.
+    }
+    fn sendCloseNotify(self: *TlsConn, conn: *Conn) void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        self.encryptRecord(conn, 21, &[_]u8{ 1, 0 }) catch {};
+    }
+};
+
+fn readRawExact(conn: *Conn, out: []u8) !void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const n = try conn.rawRead(out[off..]);
+        if (n == 0) return error.EndOfStream;
+        off += n;
+    }
+}
+
+fn sendAlert(conn: *Conn, code: u8) void {
+    conn.rawWriteAll(&[_]u8{ 21, 3, 3, 0, 2, 2, code }) catch {};
+}
+
+fn handshakeMsg(alloc_list: *std.ArrayList(u8), msg_type: u8, body: []const u8) !void {
+    try alloc_list.append(galloc, msg_type);
+    try alloc_list.append(galloc, @intCast((body.len >> 16) & 0xff));
+    try alloc_list.append(galloc, @intCast((body.len >> 8) & 0xff));
+    try alloc_list.append(galloc, @intCast(body.len & 0xff));
+    try alloc_list.appendSlice(galloc, body);
+}
+
+fn tlsHandshake(server: *Server, conn: *Conn, cfg: *TlsConfig) !*TlsConn {
+    // --- read ClientHello (possibly fragmented across records) ---
+    var hs: std.ArrayList(u8) = .empty;
+    defer hs.deinit(galloc);
+    var client_hello: []u8 = &.{};
+    while (true) {
+        var header: [5]u8 = undefined;
+        try readRawExact(conn, &header);
+        if (header[0] != 22) {
+            sendAlert(conn, 10);
+            return error.BadHandshake;
+        }
+        const len = std.mem.readInt(u16, header[3..5], .big);
+        if (len > 16645) return error.BadHandshake;
+        const payload = try galloc.alloc(u8, len);
+        defer galloc.free(payload);
+        try readRawExact(conn, payload);
+        try hs.appendSlice(galloc, payload);
+        if (hs.items.len >= 4) {
+            const msg_len = (@as(usize, hs.items[1]) << 16) | (@as(usize, hs.items[2]) << 8) | hs.items[3];
+            if (hs.items.len >= 4 + msg_len) {
+                client_hello = try galloc.dupe(u8, hs.items[0 .. 4 + msg_len]);
+                break;
+            }
+        }
+        if (hs.items.len > 65536) return error.BadHandshake;
+    }
+    defer galloc.free(client_hello);
+    if (client_hello[0] != 1) {
+        sendAlert(conn, 10);
+        return error.BadHandshake;
+    }
+    // --- parse ClientHello body ---
+    const body = client_hello[4..];
+    var p: usize = 0;
+    const need = struct {
+        fn take(b: []const u8, pos: *usize, n: usize) ![]const u8 {
+            if (pos.* + n > b.len) return error.BadHandshake;
+            defer pos.* += n;
+            return b[pos.* .. pos.* + n];
+        }
+    };
+    _ = try need.take(body, &p, 2 + 32); // legacy version + random
+    const sid_len = (try need.take(body, &p, 1))[0];
+    const session_id = try need.take(body, &p, sid_len);
+    const cs_len = std.mem.readInt(u16, (try need.take(body, &p, 2))[0..2], .big);
+    const cipher_suites = try need.take(body, &p, cs_len);
+    const comp_len = (try need.take(body, &p, 1))[0];
+    _ = try need.take(body, &p, comp_len);
+    var cipher: ?Cipher = null;
+    var i: usize = 0;
+    while (i + 2 <= cipher_suites.len) : (i += 2) {
+        const cs = std.mem.readInt(u16, cipher_suites[i..][0..2], .big);
+        if (cs == 0x1301) cipher = .aes128gcm;
+        if (cs == 0x1303 and cipher == null) cipher = .chacha20;
+    }
+    const chosen_cipher = cipher orelse {
+        sendAlert(conn, 40);
+        return error.NoCipher;
+    };
+    var client_pub: ?[32]u8 = null;
+    var supports_tls13 = false;
+    var alpn_http11 = false;
+    var sig_algs_ok = true;
+    if (p + 2 <= body.len) {
+        const ext_total = std.mem.readInt(u16, body[p..][0..2], .big);
+        p += 2;
+        const ext_end = @min(body.len, p + ext_total);
+        while (p + 4 <= ext_end) {
+            const etype = std.mem.readInt(u16, body[p..][0..2], .big);
+            const elen = std.mem.readInt(u16, body[p + 2 ..][0..2], .big);
+            p += 4;
+            if (p + elen > body.len) break;
+            const edata = body[p .. p + elen];
+            p += elen;
+            switch (etype) {
+                43 => { // supported_versions
+                    if (edata.len >= 1) {
+                        var q: usize = 1;
+                        while (q + 2 <= edata.len) : (q += 2) {
+                            if (std.mem.readInt(u16, edata[q..][0..2], .big) == 0x0304) supports_tls13 = true;
+                        }
+                    }
+                },
+                51 => { // key_share
+                    if (edata.len >= 2) {
+                        var q: usize = 2;
+                        while (q + 4 <= edata.len) {
+                            const group = std.mem.readInt(u16, edata[q..][0..2], .big);
+                            const klen = std.mem.readInt(u16, edata[q + 2 ..][0..2], .big);
+                            q += 4;
+                            if (q + klen > edata.len) break;
+                            if (group == 0x001d and klen == 32) {
+                                client_pub = edata[q..][0..32].*;
+                            }
+                            q += klen;
+                        }
+                    }
+                },
+                16 => { // ALPN
+                    if (std.mem.indexOf(u8, edata, "http/1.1") != null) alpn_http11 = true;
+                },
+                13 => { // signature_algorithms
+                    const want: u16 = if (cfg.kind == .ed25519) 0x0807 else 0x0403;
+                    sig_algs_ok = false;
+                    var q: usize = 2;
+                    while (q + 2 <= edata.len) : (q += 2) {
+                        if (std.mem.readInt(u16, edata[q..][0..2], .big) == want) sig_algs_ok = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    if (!supports_tls13 or client_pub == null or !sig_algs_ok) {
+        sendAlert(conn, 40);
+        return error.BadHandshake;
+    }
+    // --- ServerHello ---
+    var seed: [32]u8 = undefined;
+    server.io.random(&seed);
+    const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed);
+    const shared = std.crypto.dh.X25519.scalarmult(kp.secret_key, client_pub.?) catch {
+        sendAlert(conn, 40);
+        return error.BadHandshake;
+    };
+    var server_random: [32]u8 = undefined;
+    server.io.random(&server_random);
+    var sh_body: std.ArrayList(u8) = .empty;
+    defer sh_body.deinit(galloc);
+    try sh_body.appendSlice(galloc, &[_]u8{ 3, 3 });
+    try sh_body.appendSlice(galloc, &server_random);
+    try sh_body.append(galloc, @intCast(session_id.len));
+    try sh_body.appendSlice(galloc, session_id);
+    const cs_bytes: [2]u8 = if (chosen_cipher == .aes128gcm) .{ 0x13, 0x01 } else .{ 0x13, 0x03 };
+    try sh_body.appendSlice(galloc, &cs_bytes);
+    try sh_body.append(galloc, 0); // compression
+    // extensions: supported_versions + key_share
+    var sh_ext: std.ArrayList(u8) = .empty;
+    defer sh_ext.deinit(galloc);
+    try sh_ext.appendSlice(galloc, &[_]u8{ 0, 43, 0, 2, 3, 4 });
+    try sh_ext.appendSlice(galloc, &[_]u8{ 0, 51, 0, 36, 0, 29, 0, 32 });
+    try sh_ext.appendSlice(galloc, &kp.public_key);
+    try sh_body.append(galloc, @intCast(sh_ext.items.len >> 8));
+    try sh_body.append(galloc, @intCast(sh_ext.items.len & 0xff));
+    try sh_body.appendSlice(galloc, sh_ext.items);
+    var sh_msg: std.ArrayList(u8) = .empty;
+    defer sh_msg.deinit(galloc);
+    try handshakeMsg(&sh_msg, 2, sh_body.items);
+    // send ServerHello record + dummy CCS (middlebox compat)
+    {
+        var rec: std.ArrayList(u8) = .empty;
+        defer rec.deinit(galloc);
+        try rec.appendSlice(galloc, &[_]u8{ 22, 3, 3, @intCast(sh_msg.items.len >> 8), @intCast(sh_msg.items.len & 0xff) });
+        try rec.appendSlice(galloc, sh_msg.items);
+        try rec.appendSlice(galloc, &[_]u8{ 20, 3, 3, 0, 1, 1 });
+        try conn.rawWriteAll(rec.items);
+    }
+    // --- key schedule ---
+    var transcript = Sha256.init(.{});
+    transcript.update(client_hello);
+    transcript.update(sh_msg.items);
+    var th_ch_sh: [32]u8 = undefined;
+    {
+        var t = transcript;
+        t.final(&th_ch_sh);
+    }
+    const zeros: [32]u8 = @splat(0);
+    const early = Hkdf.extract(&zeros, &zeros);
+    var empty_hash: [32]u8 = undefined;
+    Sha256.hash("", &empty_hash, .{});
+    const derived1 = deriveSecret(early, "derived", empty_hash);
+    const handshake_secret = Hkdf.extract(&derived1, &shared);
+    const c_hs = deriveSecret(handshake_secret, "c hs traffic", th_ch_sh);
+    const s_hs = deriveSecret(handshake_secret, "s hs traffic", th_ch_sh);
+    const derived2 = deriveSecret(handshake_secret, "derived", empty_hash);
+    const master = Hkdf.extract(&derived2, &zeros);
+
+    const tls = try galloc.create(TlsConn);
+    tls.* = .{
+        .cipher = chosen_cipher,
+        .read_keys = trafficKeys(c_hs, chosen_cipher),
+        .write_keys = trafficKeys(s_hs, chosen_cipher),
+        .read_secret = c_hs,
+        .write_secret = s_hs,
+    };
+    errdefer {
+        tls.deinit();
+        galloc.destroy(tls);
+    }
+    // --- encrypted flight: EE, Certificate, CertVerify, Finished ---
+    var flight: std.ArrayList(u8) = .empty;
+    defer flight.deinit(galloc);
+    {
+        var ee: std.ArrayList(u8) = .empty;
+        defer ee.deinit(galloc);
+        if (alpn_http11) {
+            // extensions len, ALPN ext: list len, proto len, "http/1.1"
+            try ee.appendSlice(galloc, &[_]u8{ 0, 15, 0, 16, 0, 11, 0, 9, 8 });
+            try ee.appendSlice(galloc, "http/1.1");
+        } else {
+            try ee.appendSlice(galloc, &[_]u8{ 0, 0 });
+        }
+        try handshakeMsg(&flight, 8, ee.items);
+        transcript.update(flight.items);
+    }
+    {
+        var cert_body: std.ArrayList(u8) = .empty;
+        defer cert_body.deinit(galloc);
+        try cert_body.append(galloc, 0); // request context
+        var entries: std.ArrayList(u8) = .empty;
+        defer entries.deinit(galloc);
+        for (cfg.certs_der) |der| {
+            try entries.append(galloc, @intCast((der.len >> 16) & 0xff));
+            try entries.append(galloc, @intCast((der.len >> 8) & 0xff));
+            try entries.append(galloc, @intCast(der.len & 0xff));
+            try entries.appendSlice(galloc, der);
+            try entries.appendSlice(galloc, &[_]u8{ 0, 0 }); // extensions
+        }
+        try cert_body.append(galloc, @intCast((entries.items.len >> 16) & 0xff));
+        try cert_body.append(galloc, @intCast((entries.items.len >> 8) & 0xff));
+        try cert_body.append(galloc, @intCast(entries.items.len & 0xff));
+        try cert_body.appendSlice(galloc, entries.items);
+        const before = flight.items.len;
+        try handshakeMsg(&flight, 11, cert_body.items);
+        transcript.update(flight.items[before..]);
+    }
+    {
+        var th: [32]u8 = undefined;
+        var t = transcript;
+        t.final(&th);
+        // signed content: 64 spaces + context + 0x00 + transcript hash
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(galloc);
+        try content.appendNTimes(galloc, ' ', 64);
+        try content.appendSlice(galloc, "TLS 1.3, server CertificateVerify");
+        try content.append(galloc, 0);
+        try content.appendSlice(galloc, &th);
+        var cv_body: std.ArrayList(u8) = .empty;
+        defer cv_body.deinit(galloc);
+        switch (cfg.kind) {
+            .ed25519 => {
+                const ed_kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(cfg.secret);
+                const sig = try ed_kp.sign(content.items, null);
+                try cv_body.appendSlice(galloc, &[_]u8{ 0x08, 0x07, 0, 64 });
+                try cv_body.appendSlice(galloc, &sig.toBytes());
+            },
+            .ecdsa_p256 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+                const sk = try Ecdsa.SecretKey.fromBytes(cfg.secret);
+                const ec_kp = try Ecdsa.KeyPair.fromSecretKey(sk);
+                var noise: [32]u8 = undefined;
+                server.io.random(&noise);
+                const sig = try ec_kp.sign(content.items, noise);
+                var der_buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+                const der_sig = sig.toDer(&der_buf);
+                try cv_body.appendSlice(galloc, &[_]u8{ 0x04, 0x03 });
+                try cv_body.append(galloc, @intCast(der_sig.len >> 8));
+                try cv_body.append(galloc, @intCast(der_sig.len & 0xff));
+                try cv_body.appendSlice(galloc, der_sig);
+            },
+        }
+        const before = flight.items.len;
+        try handshakeMsg(&flight, 15, cv_body.items);
+        transcript.update(flight.items[before..]);
+    }
+    {
+        var th: [32]u8 = undefined;
+        var t = transcript;
+        t.final(&th);
+        var finished_key: [32]u8 = undefined;
+        expandLabel(s_hs, "finished", "", &finished_key);
+        var verify: [32]u8 = undefined;
+        HmacSha256.create(&verify, &th, &finished_key);
+        const before = flight.items.len;
+        try handshakeMsg(&flight, 20, &verify);
+        transcript.update(flight.items[before..]);
+    }
+    try tls.encryptRecord(conn, 22, flight.items);
+    // app secrets from transcript through server Finished
+    var th_full: [32]u8 = undefined;
+    {
+        var t = transcript;
+        t.final(&th_full);
+    }
+    const c_ap = deriveSecret(master, "c ap traffic", th_full);
+    const s_ap = deriveSecret(master, "s ap traffic", th_full);
+    // --- read client Finished ---
+    while (true) {
+        const ctype = try tls.readRecord(conn);
+        if (ctype == 20) continue;
+        if (ctype != 22) return error.BadHandshake;
+        const msg = tls.plain.items;
+        if (msg.len < 4 or msg[0] != 20) return error.BadHandshake;
+        const msg_len = (@as(usize, msg[1]) << 16) | (@as(usize, msg[2]) << 8) | msg[3];
+        if (msg.len < 4 + msg_len or msg_len != 32) return error.BadHandshake;
+        var finished_key: [32]u8 = undefined;
+        expandLabel(c_hs, "finished", "", &finished_key);
+        var expected: [32]u8 = undefined;
+        HmacSha256.create(&expected, &th_full, &finished_key);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, msg[4..36].*)) {
+            return error.BadFinished;
+        }
+        break;
+    }
+    tls.plain.clearRetainingCapacity();
+    tls.plain_pos = 0;
+    tls.read_secret = c_ap;
+    tls.write_secret = s_ap;
+    tls.read_keys = trafficKeys(c_ap, chosen_cipher);
+    tls.write_keys = trafficKeys(s_ap, chosen_cipher);
+    return tls;
+}
+
+
