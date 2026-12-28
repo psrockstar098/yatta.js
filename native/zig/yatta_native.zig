@@ -1040,6 +1040,12 @@ const WsConn = struct {
     tls: ?*TlsConn,
     write_mutex: SpinMutex = .{},
     closed: std.atomic.Value(bool) = .init(false),
+    // Frames sent by JS before the 101 response is on the wire (the
+    // welcome message from open()) queue here and flush in order when
+    // wsLoop starts. Without this they raced registration and vanished.
+    ready: bool = false,
+    pending: std.ArrayList(PendingFrame) = .empty,
+    const PendingFrame = struct { opcode: u8, data: []u8 };
 };
 
 const Server = struct {
@@ -1462,9 +1468,22 @@ fn handleConn(server: *Server, stream: std.Io.net.Stream) void {
             break;
         };
         const item = galloc.create(Item) catch break;
+        const req_id = server.next_id.fetchAdd(1, .monotonic);
+        // Register the socket before JS sees the upgrade, so a welcome
+        // frame from open() queues instead of racing registration.
+        var ws_conn: ?*WsConn = null;
+        if (hr.upgrade_ws) {
+            if (galloc.create(WsConn)) |ws| {
+                ws.* = .{ .server = server, .id = req_id, .stream = conn.stream, .tls = conn.tls };
+                server.queue_mutex.lock();
+                server.ws_map.put(galloc, req_id, ws) catch {};
+                server.queue_mutex.unlock();
+                ws_conn = ws;
+            } else |_| {}
+        }
         item.* = .{
             .kind = .http,
-            .id = server.next_id.fetchAdd(1, .monotonic),
+            .id = req_id,
             .flags = (if (server.tls != null) @as(u8, 1) else 0) | (if (hr.upgrade_ws) @as(u8, 2) else 0),
             .a = hr.method,
             .b = hr.target,
@@ -1550,10 +1569,25 @@ fn handleConn(server: *Server, stream: std.Io.net.Stream) void {
         _ = server.inflight.remove(item_id);
         server.queue_mutex.unlock();
         item.deinit();
-        if (!write_ok) break;
-        if (is_ws) {
-            wsLoop(server, &conn, item_id);
+        if (!write_ok) {
+            if (ws_conn) |ws| {
+                server.queue_mutex.lock();
+                _ = server.ws_map.remove(item_id);
+                server.queue_mutex.unlock();
+                ws.closed.store(true, .release);
+            }
             break;
+        }
+        if (is_ws) {
+            if (ws_conn) |ws| wsLoop(server, &conn, item_id, ws);
+            break;
+        }
+        if (ws_conn) |ws| {
+            // Upgrade refused by the handler: unregister.
+            server.queue_mutex.lock();
+            _ = server.ws_map.remove(item_id);
+            server.queue_mutex.unlock();
+            ws.closed.store(true, .release);
         }
         if (close_after) break;
     }
@@ -1574,6 +1608,18 @@ fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
     ws.write_mutex.lock();
     defer ws.write_mutex.unlock();
     if (ws.closed.load(.acquire)) return false;
+    if (!ws.ready) {
+        const copy = galloc.dupe(u8, data) catch return false;
+        ws.pending.append(galloc, .{ .opcode = opcode, .data = copy }) catch {
+            galloc.free(copy);
+            return false;
+        };
+        return true;
+    }
+    return wsWriteFrameLocked(ws, opcode, data);
+}
+
+fn wsWriteFrameLocked(ws: *WsConn, opcode: u8, data: []const u8) bool {
     var conn = Conn{ .server = ws.server, .stream = ws.stream, .tls = ws.tls };
     var head: [10]u8 = undefined;
     var hlen: usize = 2;
@@ -1594,12 +1640,16 @@ fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
     return true;
 }
 
-fn wsLoop(server: *Server, conn: *Conn, id: u64) void {
-    const ws = galloc.create(WsConn) catch return;
-    ws.* = .{ .server = server, .id = id, .stream = conn.stream, .tls = conn.tls };
-    server.queue_mutex.lock();
-    server.ws_map.put(galloc, id, ws) catch {};
-    server.queue_mutex.unlock();
+fn wsLoop(server: *Server, conn: *Conn, id: u64, ws: *WsConn) void {
+    // 101 is on the wire: flush queued frames in order, then go live.
+    ws.write_mutex.lock();
+    ws.ready = true;
+    for (ws.pending.items) |frame| {
+        _ = wsWriteFrameLocked(ws, frame.opcode, frame.data);
+        galloc.free(frame.data);
+    }
+    ws.pending.clearRetainingCapacity();
+    ws.write_mutex.unlock();
     defer {
         server.queue_mutex.lock();
         _ = server.ws_map.remove(id);
