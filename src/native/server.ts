@@ -300,8 +300,11 @@ export class NativeServerImpl implements NativeServer {
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
-  private pollBuf = new Uint8Array(64 * 1024);
-  private pollCap = 65536n;
+  // 256KiB: a 64KiB buffer capped echo (1KB body) dispatch batches
+  // at ~62 items, below the 256 batch target; idle shrink below
+  // returns it to 32KiB after load.
+  private pollBuf = new Uint8Array(256 * 1024);
+  private pollCap = 262144n;
   // Cached u32 view over pollBuf for dispatch (rebuilt only when
   // the buffer is replaced on grow/shrink).
   private poll32: Uint32Array | null = null;

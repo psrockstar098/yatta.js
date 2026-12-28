@@ -492,4 +492,38 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("head-parse cache invalidates on changed head on one connection", async () => {
+    const server = makeServer();
+    try {
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1");
+        let buf = "";
+        const reqs = [
+          "GET /one HTTP/1.1\r\nhost: x\r\nconnection: keep-alive\r\n\r\n",
+          "GET /one HTTP/1.1\r\nhost: x\r\nconnection: keep-alive\r\n\r\n",
+          "POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\nconnection: keep-alive\r\n\r\nhello",
+          "POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nhi",
+          "GET /two-longer HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+        ];
+        let sent = 0;
+        sock.on("connect", () => sock.write(reqs[sent++]!));
+        sock.on("data", (c) => {
+          buf += c.toString();
+          // One response per send: wait for its body before next.
+          if (sent < reqs.length && (buf.match(/HTTP\/1\.1 200/g) ?? []).length >= sent)
+            sock.write(reqs[sent++]!);
+        });
+        sock.on("end", () => resolve(buf));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("head-cache timeout: " + buf)), 5000);
+      });
+      expect((raw.match(/"path":"\/one"/g) ?? []).length).toBe(2);
+      expect(raw).toContain('"echo":"hello"');
+      expect(raw).toContain('"echo":"hi"');
+      expect(raw).toContain('"path":"/two-longer"');
+    } finally {
+      await server.stop(true);
+    }
+  });
 });

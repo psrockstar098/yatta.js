@@ -1901,6 +1901,17 @@ const Conn = struct {
     fast_route: ?*FastRoute = null, // exact-route cache; pattern == key
     fast_table: usize = 0,
     render_buf: std.ArrayList(u8) = .empty, // template/cache response build
+    // Per-connection head-parse cache: keep-alive fleets repeat the
+    // identical head; a memcmp against the stored copy replaces the
+    // full header scan. Parsed offsets/flags below are valid only
+    // when pc_head matches the incoming head byte-for-byte.
+    pc_head: std.ArrayList(u8) = .empty,
+    pc_method_off: u32 = 0,
+    pc_method_len: u32 = 0,
+    pc_target_off: u32 = 0,
+    pc_target_len: u32 = 0,
+    pc_body_len: i64 = -1, // -1 = no content-length
+    pc_flags: u8 = 0, // bit0 keep_alive bit1 chunked bit2 upgrade bit3 expect
     key_buf: std.ArrayList(u8) = .empty, // cache key build
     // Inline buffer last: untouched tail pages stay out of RSS
     // for idle connections (3000-conn bench).
@@ -2373,6 +2384,7 @@ fn destroyConn(conn: *Conn) void {
     conn.out.deinit(galloc);
     conn.render_buf.deinit(galloc);
     conn.key_buf.deinit(galloc);
+    conn.pc_head.deinit(galloc);
     galloc.destroy(conn);
 }
 
@@ -3508,9 +3520,43 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             }
             return;
         };
-        const hr = parseHead(@constCast(buf[0..head_end]), false) catch {
-            loopSimple(loop, conn, 400, "bad request");
-            return;
+        // Head-parse cache hit: identical head bytes on this
+        // connection (the keep-alive fleet shape) reuse the parsed
+        // offsets/flags; memcmp replaces the header scan.
+        const hr: HeadResult = if (conn.pc_head.items.len == head_end and head_end > 0 and
+            std.mem.eql(u8, conn.pc_head.items, buf[0..head_end]))
+        .{
+            .method = @constCast(buf[conn.pc_method_off .. conn.pc_method_off + conn.pc_method_len]),
+            .target = @constCast(buf[conn.pc_target_off .. conn.pc_target_off + conn.pc_target_len]),
+            .head = @constCast(buf[0..head_end]),
+            .version_minor = 1,
+            .keep_alive = conn.pc_flags & 1 != 0,
+            .content_length = if (conn.pc_body_len >= 0) @intCast(conn.pc_body_len) else null,
+            .chunked = conn.pc_flags & 2 != 0,
+            .upgrade_ws = conn.pc_flags & 4 != 0,
+            .expect_continue = conn.pc_flags & 8 != 0,
+            .head_owned = false,
+        } else blk: {
+            const parsed = parseHead(@constCast(buf[0..head_end]), false) catch {
+                loopSimple(loop, conn, 400, "bad request");
+                return;
+            };
+            if (head_end <= 1024) {
+                conn.pc_head.clearRetainingCapacity();
+                conn.pc_head.appendSlice(galloc, buf[0..head_end]) catch {};
+                if (conn.pc_head.items.len == head_end) {
+                    conn.pc_method_off = @intCast(@intFromPtr(parsed.method.ptr) - @intFromPtr(buf.ptr));
+                    conn.pc_method_len = @intCast(parsed.method.len);
+                    conn.pc_target_off = @intCast(@intFromPtr(parsed.target.ptr) - @intFromPtr(buf.ptr));
+                    conn.pc_target_len = @intCast(parsed.target.len);
+                    conn.pc_body_len = if (parsed.content_length) |cl| @intCast(cl) else -1;
+                    conn.pc_flags = (if (parsed.keep_alive) @as(u8, 1) else 0) |
+                        (if (parsed.chunked) @as(u8, 2) else 0) |
+                        (if (parsed.upgrade_ws) @as(u8, 4) else 0) |
+                        (if (parsed.expect_continue) @as(u8, 8) else 0);
+                }
+            }
+            break :blk parsed;
         };
         if (hr.upgrade_ws or hr.chunked or hr.expect_continue) {
             loopHandoff(loop, conn);
@@ -3971,6 +4017,7 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                         if (conn.head_acc.capacity > 0) conn.head_acc.clearAndFree(galloc);
                         if (conn.render_buf.capacity > 0) conn.render_buf.clearAndFree(galloc);
                         if (conn.key_buf.capacity > 0) conn.key_buf.clearAndFree(galloc);
+                        if (conn.pc_head.capacity > 0) conn.pc_head.clearAndFree(galloc);
                         if (conn.rbuf.ptr != &conn.rbuf_storage and conn.rstart >= conn.rend) {
                             galloc.free(conn.rbuf);
                             conn.rbuf = &conn.rbuf_storage;
@@ -5012,7 +5059,7 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
     // Inflight lookups hit one of 16 shards, not one global lock.
     while (done < count) {
         const Entry = struct { id: u64, status: u16, flags: u8, head: []const u8, body: []const u8, item: ?*Item = null };
-        var entries: [128]Entry = undefined;
+        var entries: [256]Entry = undefined;
         var n_entries: usize = 0;
         while (done + n_entries < count and n_entries < entries.len) {
             if (off + 20 > len) break;
@@ -5034,8 +5081,8 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
             off += ((20 + head_len + body_len + 3) & ~@as(usize, 3)) - 20;
         }
         if (n_entries == 0) break;
-        var done_conns: [128]*Conn = undefined;
-        var done_loops: [128]*Loop = undefined;
+        var done_conns: [256]*Conn = undefined;
+        var done_loops: [256]*Loop = undefined;
         var n_done: usize = 0;
         for (entries[0..n_entries]) |*e| e.item = server.inflightGet(e.id);
         for (entries[0..n_entries]) |*e| {

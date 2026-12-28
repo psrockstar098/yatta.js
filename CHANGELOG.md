@@ -6,6 +6,22 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: head-parse cache + poll buffer
+- Per-connection head-parse cache: identical keep-alive head
+  bytes reuse parsed method/target offsets and flags (memcmp
+  replaces the header scan; changed heads re-parse, regression
+  tested on one raw connection), poll buffer 64KiB→256KiB so
+  1KB-echo dispatch batches reach the 256 target instead of
+  capping at ~62 items (idle shrink to 32KiB unchanged),
+  respond chunk 128→256 entries. Big bench, 2 paired
+  alternating rounds, 0 errors, VM noisy: dynamic
+  36.1k/37.2k rps c=1000/2000, echo 35.9k, p99
+  71/94/46ms, idle 3,000 served 0.17s, CPU 4.97s, RSS
+  49.7MB; Bun.serve 37.1k/34.2k/35.7k, p99 66/86/49ms,
+  idle 0.16s, CPU 4.98s, RSS 41.8MB. Honest score
+  ~0.97-1.09x throughput, CPU parity, RSS/p99 still lose.
+  1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: batch 256 + conn shrink
 - Dispatch batch target 128→256 (swept 64/128/256/512
   alternating on the big bench; 256 best c=1000/echo/CPU,
