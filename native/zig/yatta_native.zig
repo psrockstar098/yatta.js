@@ -5360,6 +5360,25 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
     return @intCast(text.len);
 }
 
+/// Burst over (JS idle GC calls this): shrink the retained item
+/// pool to a warm minimum and return freed heap pages to the OS,
+/// so RSS tracks live work instead of the historical peak.
+/// Pool items above the minimum are destroyed outside the lock.
+pub export fn yatta_server_trim(handle: i64) i32 {
+    const server = getServer(handle) orelse return -1;
+    var excess: [96]*Item = undefined;
+    var n_excess: usize = 0;
+    server.item_pool_mutex.lock();
+    while (server.item_pool.items.len > 32 and n_excess < excess.len) {
+        excess[n_excess] = server.item_pool.pop().?;
+        n_excess += 1;
+    }
+    server.item_pool_mutex.unlock();
+    for (excess[0..n_excess]) |item| item.destroy();
+    if (builtin.os.tag == .linux) _ = malloc_trim(0);
+    return @intCast(n_excess);
+}
+
 /// Runtime io_uring probe (Linux): the top $12-challenge entries
 /// are all io_uring + SQLite B-tree reads. Yatta's lane is epoll
 /// today; this probe reports whether the host even allows

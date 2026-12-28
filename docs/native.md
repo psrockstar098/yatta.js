@@ -592,6 +592,23 @@ throughput on the big bench, still losing CPU and RSS; the
   wins echo/c=2000/CPU, loses c=1000/echo p99/RSS.
   1-2x in all is NOT claimed; loop continues.
 
+- **RSS trim wave (2026-12-28).** Idle GC now fires after
+  120ms of quiet (was 1s; `YATTA_NATIVE_IDLE_GC_MS` overrides)
+  and also calls new `yatta_server_trim`: item pool shrinks to
+  a 32-item warm minimum and `malloc_trim` returns freed
+  conn/item pages with the JS heap. Respond-harvest fusion
+  (extra zero-timeout epoll pass inside respond) was tried in
+  an isolated worktree and reverted — it lost both interleaved
+  reps; strace shows syscalls already minimal (1 send + 1 read
+  per request). Big bench 2 alternating rounds, 0 errors, VM
+  noisy: dynamic 32.7k/34.0k rps c=1000, 29.7k/33.6k c=2000,
+  echo 28.1k/29.0k, CPU 5.20/4.95s, RSS 49.1/48.9MB;
+  Bun.serve 32.1k/31.2k, 25.1k/27.0k, echo 32.8k/27.6k, CPU
+  5.35/5.54s, RSS 41.5/41.9MB. Native wins throughput/CPU
+  this session, RSS gap ~7MB remains (JSC heap high-water +
+  retained state, read before any idle period). 1-2x in all
+  is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

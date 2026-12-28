@@ -6,6 +6,18 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: RSS trim
+- Idle GC fires after 120ms of quiet (was 1s,
+  `YATTA_NATIVE_IDLE_GC_MS` overrides) and calls new
+  `yatta_server_trim`: item pool shrinks to 32 warm items,
+  `malloc_trim` returns freed pages with the JS heap. Big
+  bench 2 alternating rounds, 0 errors: dynamic
+  32.7k/34.0k rps c=1000, 29.7k/33.6k c=2000, echo
+  28.1k/29.0k, CPU 5.20/4.95s, RSS 49.1/48.9MB; Bun.serve
+  32.1k/31.2k, 25.1k/27.0k, echo 32.8k/27.6k, CPU
+  5.35/5.54s, RSS 41.5/41.9MB. Throughput/CPU win this
+  session, RSS still loses ~7MB. 1-2x in all NOT reached.
+
 ### Improved — native dynamic lane: echo flush + RSS idle GC
 - Async handler completions (echo shape) now flush every
   `YATTA_NATIVE_FLUSH_EVERY` (32) queued responses synchronously

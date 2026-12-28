@@ -509,7 +509,10 @@ export class NativeServerImpl implements NativeServer {
         // tracks live work, not the historical peak. At most
         // once per 5s and only when the heap actually grew.
         const nowMs = Date.now();
-        if (!this.idleGcDone && nowMs - this.lastGcMs > 1000) {
+        // 120ms of quiet = burst over (batches under load arrive
+        // every few ms); waiting a full second left RSS at the
+        // historical peak long after work ended.
+        if (!this.idleGcDone && nowMs - this.lastGcMs > (Number(process.env.YATTA_NATIVE_IDLE_GC_MS ?? 120) || 120)) {
           this.lastGcMs = nowMs;
           this.idleGcDone = true;
           // One full GC per idle period, ungated: heapUsed/
@@ -518,6 +521,9 @@ export class NativeServerImpl implements NativeServer {
           // whose runtime GCs on idle itself) never return.
           if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(process.memoryUsage()));
           (globalThis as any).Bun?.gc?.(true);
+          // Native side too: shrink item pool + malloc_trim so
+          // freed conn/item pages return to the OS with the heap.
+          try { (this.lib as any).yatta_server_trim?.(this.handle); } catch {}
           if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc-after]", JSON.stringify(process.memoryUsage()));
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respBuf.length > 32768 && this.respCount === 0) {

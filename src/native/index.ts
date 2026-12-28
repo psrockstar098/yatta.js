@@ -132,6 +132,7 @@ interface ZigLib {
   yatta_server_ws_send(handle: bigint, id: bigint, opcode: number, data: Uint8Array, len: bigint): number;
   yatta_server_ws_close(handle: bigint, id: bigint, code: number, reason: Uint8Array, len: bigint): number;
   yatta_server_stats(handle: bigint, out: Uint8Array, cap: bigint): bigint;
+  yatta_server_trim(handle: bigint): number;
   yatta_server_set_fast_routes(handle: bigint, data: Uint8Array, len: bigint): bigint;
 }
 
@@ -227,6 +228,7 @@ function loadZig(): ZigLib | null {
       yatta_server_ws_send: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
       yatta_server_ws_close: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
       yatta_server_stats: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+      yatta_server_trim: { args: [FFIType.i64], returns: FFIType.i32 },
       yatta_server_set_fast_routes: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
     });
     const abi = symbols.yatta_abi_version();
