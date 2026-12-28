@@ -19,6 +19,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { resolve as resolvePath } from "node:path";
+import { existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { zigServerSymbols } from "./index";
 
 export interface FastRouteResponse {
@@ -107,6 +110,14 @@ export interface NativeServeOptions {
    * Also enabled by YATTA_NATIVE_POINTER_DISPATCH=1.
    */
   pointerDispatch?: boolean;
+  /** Internal: handler-worker lane facts that cannot cross the
+   *  Worker boundary as functions/secrets (TLS key, route table).
+   *  rawOk/url/upgrade must still match the parent server. */
+  _workerLane?: {
+    tls: boolean;
+    hasCacheRoutes: boolean;
+    onLoopExit?: () => void;
+  };
 }
 
 export interface NativeWebSocket {
@@ -132,6 +143,9 @@ export interface NativeServer {
   /** True when the Zig server is live, false on Bun.serve fallback. */
   readonly native: boolean;
   readonly fallbackReason: string | null;
+  /** Resolves when handler workers are live (immediately otherwise);
+   *  rejects if a worker fails to start or times out. */
+  readonly ready: Promise<void>;
   stop(force?: boolean): Promise<void>;
   requestIP(req: Request): { address: string; port: number; family: string } | null;
   upgrade(req: Request, options?: { data?: any; headers?: Record<string, string> }): boolean;
@@ -197,7 +211,12 @@ Object.defineProperties(LightRequest.prototype, {
   },
   body: {
     get(this: any) {
-      return this._body.length > 0 ? new Response(this._body as BodyInit).body : null;
+      if (this._body.length === 0) return null;
+      // Copy: the backing slice is poll-buffer/conn-rbuf memory the
+      // next dispatch overwrites; an async stream reader must not
+      // observe the next request's bytes.
+      this.bodyUsed = true;
+      return new Response(this._body.slice() as BodyInit).body;
     },
   },
   signal: {
@@ -242,13 +261,13 @@ Object.defineProperties(LightRequest.prototype, {
   blob: {
     value(this: any): Promise<Blob> {
       this.bodyUsed = true;
-      return Promise.resolve(new Blob([this._body as BlobPart]));
+      return Promise.resolve(new Blob([this._body.slice() as BlobPart]));
     },
   },
   formData: {
     value(this: any): Promise<FormData> {
       this.bodyUsed = true;
-      return new Response(this._body as BodyInit, {
+      return new Response(this._body.slice() as BodyInit, {
         headers: this.headers,
       }).formData();
     },
@@ -326,7 +345,7 @@ export class NativeServerImpl implements NativeServer {
   private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
   private peers = new WeakMap<Request, string>();
   private upgrades = new WeakMap<Request, PendingUpgrade>();
-  private sockets = new Map<number, NativeWebSocketImpl>();
+  private sockets = new Map<bigint, NativeWebSocketImpl>();
   private topics = new Map<string, Set<NativeWebSocketImpl>>();
   // Responses serialize straight into one reusable buffer (u32
   // count at [0..4], records after): no per-response allocation
@@ -390,6 +409,8 @@ export class NativeServerImpl implements NativeServer {
     this.opts = opts;
     this.rawOk =
       !opts.tls &&
+      !opts._workerLane?.tls &&
+      !opts._workerLane?.hasCacheRoutes &&
       !Object.values(opts.fastRoutes ?? {}).some((r) => r.cache);
     this.pointerDispatch =
       (opts.pointerDispatch ?? process.env.YATTA_NATIVE_POINTER_DISPATCH === "1") &&
@@ -403,13 +424,17 @@ export class NativeServerImpl implements NativeServer {
         this.pointerDispatch = false;
       }
     }
-    this.url = new URL(`${opts.tls ? "https" : "http"}://${hostname}:${port}/`);
+    this.url = new URL(
+      `${opts.tls || opts._workerLane?.tls ? "https" : "http"}://${hostname}:${port}/`,
+    );
     if (startLoop) void this.loop();
   }
 
   private handlerWorkerThreads: Worker[] = [];
-  attachHandlerWorkers(workers: Worker[]): void {
+  ready: Promise<void> = Promise.resolve();
+  attachHandlerWorkers(workers: Worker[], ready?: Promise<void>): void {
     this.handlerWorkerThreads = workers;
+    if (ready) this.ready = ready;
   }
 
   requestIP(req: Request) {
@@ -419,6 +444,8 @@ export class NativeServerImpl implements NativeServer {
   }
 
   upgrade(req: Request, options?: { data?: any; headers?: Record<string, string> }): boolean {
+    // WS events cannot route back to the opening worker.
+    if (this.opts._workerLane) return false;
     const pending = (req as any).__yattaUpgrade as PendingUpgrade | undefined;
     if (!pending) return false;
     pending.data = options?.data;
@@ -428,6 +455,8 @@ export class NativeServerImpl implements NativeServer {
   }
 
   publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number {
+    if (this.opts._workerLane)
+      throw new Error("publish is not supported in handlerWorkers mode");
     const subs = this.topics.get(topic);
     if (!subs) return 0;
     let sent = 0;
@@ -440,17 +469,60 @@ export class NativeServerImpl implements NativeServer {
   }
 
   stats(): string | null {
+    if (!this.running) return null;
     const out = new Uint8Array(256);
     const n = Number(this.lib.yatta_server_stats(this.handle, out, BigInt(out.length)));
     return n > 0 ? decoder.decode(out.subarray(0, n)) : null;
   }
 
+  /** Stop this thread's poll loop only (handler-worker shutdown:
+   *  the parent owns the shared Zig handle). */
+  stopPolling(): void {
+    this.running = false;
+  }
+
   async stop(force = false): Promise<void> {
+    if (this.opts._workerLane) {
+      // The parent owns the shared handle; stopping from one
+      // worker would kill every sibling silently.
+      console.warn("[native-server] server.stop() ignored in handler worker");
+      return;
+    }
     if (!this.running) return;
     this.running = false;
-    for (const w of this.handlerWorkerThreads) w.terminate();
+    const threads = this.handlerWorkerThreads;
     this.handlerWorkerThreads = [];
+    // Stop accepting/responding first, then ask workers to exit
+    // their poll loops; terminate only stragglers. Terminating
+    // first killed in-flight handler responses mid-flight.
     this.lib.yatta_server_stop(this.handle, force ? 1 : 0);
+    if (threads.length > 0) {
+      await Promise.all(
+        threads.map(
+          (w) =>
+            new Promise<void>((done) => {
+              const timer = setTimeout(() => {
+                w.terminate();
+                done();
+              }, force ? 50 : 500);
+              w.onmessage = (event: MessageEvent) => {
+                if ((event.data as any)?.stopped) {
+                  clearTimeout(timer);
+                  w.terminate();
+                  done();
+                }
+              };
+              try {
+                w.postMessage({ type: "stop" });
+              } catch {
+                clearTimeout(timer);
+                w.terminate();
+                done();
+              }
+            }),
+        ),
+      );
+    }
     for (const ws of this.sockets.values()) ws.markClosed();
     this.sockets.clear();
     this.topics.clear();
@@ -458,10 +530,12 @@ export class NativeServerImpl implements NativeServer {
 
   // -- internal, used by NativeWebSocketImpl --
   wsSend(id: bigint, opcode: number, data: Uint8Array): number {
+    if (!this.running) return 0;
     const rc = this.lib.yatta_server_ws_send(this.handle, id, opcode, data, BigInt(data.length));
     return rc === 0 ? data.length : 0;
   }
   wsClose(id: bigint, code: number, reason: string): void {
+    if (!this.running) return;
     const r = encoder.encode(reason);
     this.lib.yatta_server_ws_close(this.handle, id, code, r, BigInt(r.length));
   }
@@ -489,6 +563,17 @@ export class NativeServerImpl implements NativeServer {
     : null;
 
   private async loop(): Promise<void> {
+    try {
+      await this.loopInner();
+    } catch (err) {
+      logError("[native-server:loop]", err);
+    } finally {
+      this.running = false;
+      this.opts._workerLane?.onLoopExit?.();
+    }
+  }
+
+  private async loopInner(): Promise<void> {
     while (this.running) {
       // Futex wait in Zig (2ms cap so JS timers still run): no
       // spin-polling a core away under load.
@@ -500,8 +585,25 @@ export class NativeServerImpl implements NativeServer {
       );
       if (this.prof) this.prof.pollMs += performance.now() - pt0;
       if (n < 0) {
-        if (!this.pointerDispatch)
-          this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024)); this.pollCap = BigInt(this.pollBuf.length);
+        if (n === -1) {
+          // -needed is always < -cap; -1 is a dead/invalid handle
+          // (e.g. stopped from another worker). Growing and
+          // retrying spun a core forever.
+          this.running = false;
+          break;
+        }
+        if (!this.pointerDispatch) {
+          const need = -n + 1024;
+          if (need > 64 * 1024 * 1024) {
+            // A single batch needing >64MiB is a protocol bug, not
+            // a buffer to grow into: stop instead of spinning.
+            logError("[native-server:poll]", new Error(`poll batch needs ${need} bytes`));
+            this.running = false;
+            break;
+          }
+          this.pollBuf = new Uint8Array(need);
+          this.pollCap = BigInt(this.pollBuf.length);
+        }
         continue;
       }
       if (this.pointerDispatch ? n === 0 : n <= 4) {
@@ -563,12 +665,24 @@ export class NativeServerImpl implements NativeServer {
       this.idleGcDone = false;
       this.lastGcMs = Date.now();
       const dt0 = this.prof ? performance.now() : 0;
-      if (this.pointerDispatch) this.dispatchPointers(n);
-      else this.dispatch(this.pollBuf, n);
+      try {
+        if (this.pointerDispatch) this.dispatchPointers(n);
+        else this.dispatch(this.pollBuf, n);
+      } catch (err) {
+        // One bad item must not kill the poll loop (and, in
+        // handlerWorkers mode, silently shrink the pool).
+        logError("[native-server:dispatch]", err);
+      }
       // Periodic minor GC: request/response churn otherwise grows
       // the JSC heap to a high-water mark RSS never returns from.
-      if (this.gcBatches > 0 && ++this.dispatchBatches % this.gcBatches === 0)
+      this.dispatchBatches++;
+      if (this.gcBatches > 0 && this.dispatchBatches % this.gcBatches === 0)
         (globalThis as any).Bun?.gc?.(false);
+      // Macrotask yield under sustained load: timers, IO
+      // completions and worker stop messages must not starve
+      // behind an endless microtask/batch chain.
+      if (this.dispatchBatches % 64 === 0)
+        await new Promise((r) => setImmediate(r));
       if (this.prof) {
         this.prof.dispatchMs += performance.now() - dt0;
         this.prof.batches++;
@@ -725,7 +839,7 @@ export class NativeServerImpl implements NativeServer {
   }
 
   private handleWsEvent(kind: number, flags: number, id: bigint, body: Uint8Array): void {
-    const ws = this.sockets.get(Number(id));
+    const ws = this.sockets.get(id);
     if (!ws) return;
     const handlers = this.opts.websocket;
     try {
@@ -733,7 +847,7 @@ export class NativeServerImpl implements NativeServer {
         handlers?.message?.(ws, flags === 1 ? decoder.decode(body) : Buffer.from(body));
       } else if (kind === 3) {
         const code = body.length >= 2 ? (body[0]! << 8) | body[1]! : 1006;
-        this.sockets.delete(Number(id));
+        this.sockets.delete(id);
         ws.markClosed();
         handlers?.close?.(ws, code, "");
       } else if (kind === 4) {
@@ -749,6 +863,21 @@ export class NativeServerImpl implements NativeServer {
   // Not async: async-function layers allocate a promise per request
   // on the hot path. Sync handlers complete synchronously; async
   // handlers chain with .then exactly once.
+  private errorResponse(err: unknown): Response {
+    if (this.opts.error) {
+      try {
+        return this.opts.error(
+          err instanceof Error ? err : new Error(String(err)),
+        );
+      } catch (errorErr) {
+        logError("[native-server:error-handler]", errorErr);
+      }
+    } else {
+      logError("[native-server:error]", err);
+    }
+    return Response.json({ error: "Internal Server Error" }, { status: 500 });
+  }
+
   private handleHttp(
     idLo: number,
     idHi: number,
@@ -773,7 +902,7 @@ export class NativeServerImpl implements NativeServer {
     const rawHead = cached || headBytes === null ? "" : decoder.decode(headBytes);
     if (!cached) cached = this.headCache.get(rawHead);
     if (!cached) {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = Object.create(null);
       let host = `${this.hostname}:${this.port}`;
       let wsKey = "";
       for (const line of rawHead.split("\r\n").slice(1)) {
@@ -838,33 +967,35 @@ export class NativeServerImpl implements NativeServer {
     try {
       maybe = this.opts.fetch(req, this);
     } catch (err) {
-      maybe = this.opts.error
-        ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
-        : Response.json({ error: "Internal Server Error" }, { status: 500 });
-      if (!this.opts.error) logError("[native-server:error]", err);
+      maybe = this.errorResponse(err);
     }
     if (this.prof) this.prof.handlerMs += performance.now() - profT1;
     const profT2 = this.prof ? performance.now() : 0;
+    if (
+      maybe !== undefined &&
+      !(maybe instanceof Response) &&
+      typeof (maybe as any)?.then !== "function"
+    ) {
+      maybe = this.errorResponse(
+        new Error("fetch handler returned a non-Response value"),
+      );
+    }
     if (maybe !== undefined && !(maybe instanceof Response)) {
       this.asyncPending++;
-      maybe.then(
-        (res) => { this.asyncPending--; this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0); },
+      (maybe as Promise<Response>).then(
+        (res) => { this.asyncPending--; this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0, method === "HEAD"); },
         (err) => {
           this.asyncPending--;
-          const res = this.opts.error
-            ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
-            : Response.json({ error: "Internal Server Error" }, { status: 500 });
-          if (!this.opts.error) logError("[native-server:error]", err);
-          this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0);
+          this.finishHttp(idLo, idHi, isUpgrade, req, peer, this.errorResponse(err), (flags & 32) !== 0, method === "HEAD");
         },
       );
       if (this.prof) this.prof.finishMs += performance.now() - profT2;
       return cached!;
     }
     if (!isUpgrade && maybe) {
-      if (!this.inlineFinish(idLo, idHi, maybe, (flags & 32) !== 0))
-        this.sendResponse(idLo, idHi, maybe, (flags & 32) !== 0);
-    } else this.finishHttp(idLo, idHi, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
+      if (!this.inlineFinish(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD"))
+        this.sendResponse(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD");
+    } else this.finishHttp(idLo, idHi, isUpgrade, req, peer, maybe, (flags & 32) !== 0, method === "HEAD");
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
   }
@@ -882,7 +1013,7 @@ export class NativeServerImpl implements NativeServer {
   // non-SSE body buffers whole here exactly as the old text()
   // lane did. Declared-length/stream-mark headers make hcount 2+,
   // so those shapes never reach this lane.
-  private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean): boolean {
+  private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean, isHead = false): boolean {
     if (!this.rawOk || typeof (res as any).bytes !== "function") return false;
     const hdrs = res.headers;
     const hcount = (hdrs as any).count as number | undefined;
@@ -907,13 +1038,22 @@ export class NativeServerImpl implements NativeServer {
     const status = res.status;
     const peeked = (globalThis as any).Bun?.peek?.((res as any).bytes());
     if (peeked instanceof Uint8Array) {
-      this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive);
+      this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive, isHead);
     } else if (peeked && typeof peeked.then === "function") {
-      void (peeked as Promise<Uint8Array>).then((bytes) =>
-        this.queueResponseBytes(idLo, idHi, status, head, bytes, keepAlive),
+      this.asyncPending++;
+      void (peeked as Promise<Uint8Array>).then(
+        (bytes) => {
+          this.asyncPending--;
+          this.queueResponseBytes(idLo, idHi, status, head, bytes, keepAlive, isHead);
+        },
+        (err) => {
+          this.asyncPending--;
+          logError("[native-server:body]", err);
+          this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0);
+        },
       );
     } else {
-      this.queueResponseBytes(idLo, idHi, status, head, EMPTY_BODY, keepAlive);
+      this.queueResponseBytes(idLo, idHi, status, head, EMPTY_BODY, keepAlive, isHead);
     }
     return true;
   }
@@ -930,12 +1070,23 @@ export class NativeServerImpl implements NativeServer {
   // on a repeat sighting, varied bodies never pay the slice.
   private lastRawBytes: { status: number; head: string; keepAlive: boolean; body: Uint8Array; raw: Uint8Array } | null = null;
   private lastRawBytesCandidate: Uint8Array | null = null;
-  private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false): void {
+  private rawRepeatMisses = 0;
+  private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false, isHead = false): void {
     if (!this.rawOk) {
+      // Classic lane: Zig suppresses HEAD/no-body bodies itself and
+      // needs body.len for the HEAD content-length.
       this.queueResponse(idLo, idHi, status, head, body, 0);
       return;
     }
-    if (body.length <= 256) {
+    // Raw lane writes bytes verbatim: 204/304/1xx must carry no
+    // content-length/body, HEAD keeps content-length but no body,
+    // or keep-alive framing corrupts (RFC 9110).
+    if (status === 204 || status === 304 || (status >= 100 && status < 200)) {
+      this.queueResponse(idLo, idHi, status, head, EMPTY_BODY, 0);
+      return;
+    }
+    const wireBody = isHead ? EMPTY_BODY : body;
+    if (!isHead && body.length <= 256) {
       const lr = this.lastRawBytes;
       if (lr && lr.status === status && lr.head === head && lr.keepAlive === keepAlive && bytesEqual(lr.body, body)) {
         const recLen = 20 + lr.raw.length;
@@ -983,7 +1134,7 @@ export class NativeServerImpl implements NativeServer {
       headBytes = encoder.encode(parts.pre + body.length + parts.post);
       this.lastRawHead = { status, head, keepAlive, bodyLen: body.length, bytes: headBytes };
     }
-    const recLen = 20 + headBytes.length + body.length;
+    const recLen = 20 + headBytes.length + wireBody.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recLen > this.respBuf.length) {
@@ -997,19 +1148,26 @@ export class NativeServerImpl implements NativeServer {
     const r32 = this.resp32; const w = off >> 2;
     r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
-    r32[w + 4] = headBytes.length + body.length;
+    r32[w + 4] = headBytes.length + wireBody.length;
     this.respBuf.set(headBytes, off + 20);
-    this.respBuf.set(body, off + 20 + headBytes.length);
+    if (wireBody.length > 0) this.respBuf.set(wireBody, off + 20 + headBytes.length);
     this.respLen = (off + recLen + 3) & ~3;
-    if (body.length <= 256) {
-      if (this.lastRawBytesCandidate && bytesEqual(this.lastRawBytesCandidate, body)) {
-        this.lastRawBytes = {
-          status, head, keepAlive,
-          body: body.slice(),
-          raw: this.respBuf.slice(off + 20, off + recLen),
-        };
-      } else {
-        this.lastRawBytesCandidate = body.slice();
+    if (!isHead && body.length <= 256) {
+      // Adaptive backoff: unique small JSON ({"id":n}) otherwise
+      // pays a slice + memcmp per request at 0% hit rate. Probe
+      // every request for the first 16 misses, then 1-in-64;
+      // constant bodies still populate on the second sighting.
+      if (++this.rawRepeatMisses < 16 || (this.rawRepeatMisses & 63) === 0) {
+        if (this.lastRawBytesCandidate && bytesEqual(this.lastRawBytesCandidate, body)) {
+          this.rawRepeatMisses = 0;
+          this.lastRawBytes = {
+            status, head, keepAlive,
+            body: body.slice(),
+            raw: this.respBuf.slice(off + 20, off + recLen),
+          };
+        } else {
+          this.lastRawBytesCandidate = body.slice();
+        }
       }
     }
     this.respCount += 1;
@@ -1024,6 +1182,7 @@ export class NativeServerImpl implements NativeServer {
     peer: string,
     res: Response | undefined,
     keepAlive = false,
+    isHead = false,
   ): void {
     const upgrade = isUpgrade ? this.upgrades.get(req) : undefined;
     if (upgrade) {
@@ -1033,7 +1192,7 @@ export class NativeServerImpl implements NativeServer {
         for (const [k, v] of Object.entries(upgrade.headers)) head += `\r\n${k}: ${v}`;
       }
       const ws = new NativeWebSocketImpl(this, upgrade.id, upgrade.data, peer);
-      this.sockets.set(Number(upgrade.id), ws);
+      this.sockets.set(upgrade.id, ws);
       this.queueResponse(idLo, idHi, 101, head, new Uint8Array(0), 0);
       // Open after the 101 response flushes (microtask queued by
       // queueResponse runs first), or a welcome frame sent from
@@ -1051,7 +1210,7 @@ export class NativeServerImpl implements NativeServer {
       this.queueResponse(idLo, idHi, 404, "content-type: text/plain", encoder.encode("not found"), 0);
       return;
     }
-    if (!this.inlineFinish(idLo, idHi, res, keepAlive)) this.sendResponse(idLo, idHi, res, keepAlive);
+    if (!this.inlineFinish(idLo, idHi, res, keepAlive, isHead)) this.sendResponse(idLo, idHi, res, keepAlive, isHead);
   }
 
   private singleHeadCache = new Map<string, string>();
@@ -1062,7 +1221,7 @@ export class NativeServerImpl implements NativeServer {
   private lastCt: string | null = null;
   private lastCtText = false;
 
-  private sendResponse(idLo: number, idHi: number, res: Response, keepAlive = false): void {
+  private sendResponse(idLo: number, idHi: number, res: Response, keepAlive = false, isHead = false): void {
     // Fast path: single content-type header (Response.json/text),
     // the overwhelmingly common shape. headers.count is a Bun
     // extension; fall through to forEach when unavailable.
@@ -1085,7 +1244,7 @@ export class NativeServerImpl implements NativeServer {
             this.lastSingleCtOk = false;
           }
         }
-        this.sendResponseBody(idLo, idHi, res, head, ct ?? "", 0, false, keepAlive);
+        this.sendResponseBody(idLo, idHi, res, head, ct ?? "", 0, false, keepAlive, isHead);
         return;
       }
     }
@@ -1127,7 +1286,7 @@ export class NativeServerImpl implements NativeServer {
     } else {
       head = headLines.join("\r\n");
     }
-    this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive);
+    this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive, isHead);
   }
 
   private sendResponseBody(
@@ -1139,6 +1298,7 @@ export class NativeServerImpl implements NativeServer {
     declared: number,
     streamMark: boolean,
     keepAlive = false,
+    isHead = false,
   ): void {
     const wantStream =
       res.body !== null &&
@@ -1167,21 +1327,39 @@ export class NativeServerImpl implements NativeServer {
         const peeked = (globalThis as any).Bun?.peek?.(res.text());
         if (typeof peeked === "string") {
           if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-          this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive);
+          this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive, isHead);
         } else {
-          void (peeked as Promise<string>).then((text) => {
-            if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-            this.queueResponseText(idLo, idHi, status, head, text, keepAlive);
-          });
+          this.asyncPending++;
+          void (peeked as Promise<string>).then(
+            (text) => {
+              this.asyncPending--;
+              if (this.prof) this.prof.textWallMs += performance.now() - textT0;
+              this.queueResponseText(idLo, idHi, status, head, text, keepAlive, isHead);
+            },
+            (err) => {
+              this.asyncPending--;
+              logError("[native-server:body]", err);
+              this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0);
+            },
+          );
         }
       } else {
         const status = res.status;
         const peeked = (globalThis as any).Bun?.peek?.(res.arrayBuffer());
         if (peeked instanceof ArrayBuffer) {
-          this.queueResponse(idLo, idHi, status, head, new Uint8Array(peeked), 0);
+          this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(peeked), keepAlive, isHead);
         } else {
-          void (peeked as Promise<ArrayBuffer>).then((ab) =>
-            this.queueResponse(idLo, idHi, status, head, new Uint8Array(ab), 0),
+          this.asyncPending++;
+          void (peeked as Promise<ArrayBuffer>).then(
+            (ab) => {
+              this.asyncPending--;
+              this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(ab), keepAlive, isHead);
+            },
+            (err) => {
+              this.asyncPending--;
+              logError("[native-server:body]", err);
+              this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0);
+            },
           );
         }
       }
@@ -1196,7 +1374,7 @@ export class NativeServerImpl implements NativeServer {
     reader: ReadableStreamDefaultReader<Uint8Array>,
   ): Promise<void> {
     try {
-      while (true) {
+      while (this.running) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.length > 0) {
@@ -1204,6 +1382,7 @@ export class NativeServerImpl implements NativeServer {
           // reading the stream until the worker drains, instead
           // of buffering without limit in native memory.
           while (
+            this.running &&
             this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0) === -4
           ) {
             await new Promise((r) => setTimeout(r, 1));
@@ -1214,7 +1393,10 @@ export class NativeServerImpl implements NativeServer {
       // Client gone or stream errored: end the body either way.
     } finally {
       const empty = new Uint8Array(0);
-      while (this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1) === -4) {
+      while (
+        this.running &&
+        this.lib.yatta_server_chunk(this.handle, id, empty, 0n, 1) === -4
+      ) {
         await new Promise((r) => setTimeout(r, 1));
       }
     }
@@ -1252,7 +1434,11 @@ export class NativeServerImpl implements NativeServer {
   // the split head/body for encryption and cache routes store
   // head/body separately, so those lanes keep the classic path.
   private rawOk = false;
-  private queueResponseText(idLo: number, idHi: number, status: number, head: string, text: string, keepAlive = false): void {
+  private queueResponseText(idLo: number, idHi: number, status: number, head: string, text: string, keepAlive = false, isHead = false): void {
+    if (this.rawOk && (status === 204 || status === 304 || (status >= 100 && status < 200))) {
+      this.queueResponse(idLo, idHi, status, head, EMPTY_BODY, 0);
+      return;
+    }
     if (!this.rawOk) {
       const headBytes = this.respHeadBytes(head);
       const maxBody = text.length * 3;
@@ -1281,7 +1467,7 @@ export class NativeServerImpl implements NativeServer {
     // Repeated identical response (health/JSON fleets): copy the
     // cached raw bytes, skip encode + head build entirely.
     const last = this.lastRaw;
-    if (last && last.status === status && last.head === head && last.text === text && last.keepAlive === keepAlive) {
+    if (!isHead && last && last.status === status && last.head === head && last.text === text && last.keepAlive === keepAlive) {
       const recMax2 = 20 + last.bytes.length;
       if (this.respLen + recMax2 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
@@ -1354,14 +1540,15 @@ export class NativeServerImpl implements NativeServer {
     const r32 = this.resp32; const w = off >> 2;
     r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
-    r32[w + 4] = headLen + written;
-    this.respLen = (bodyOff + written + 3) & ~3;
-    if (text === this.lastRawCandidate) {
+    // HEAD: content-length carries written, wire carries head only.
+    r32[w + 4] = headLen + (isHead ? 0 : written);
+    this.respLen = (bodyOff + (isHead ? 0 : written) + 3) & ~3;
+    if (!isHead && text === this.lastRawCandidate) {
       this.lastRaw = {
         status, head, text, keepAlive,
         bytes: this.respBuf.slice(off + 20, bodyOff + written),
       };
-    } else {
+    } else if (!isHead) {
       this.lastRawCandidate = text;
     }
     this.respCount += 1;
@@ -1390,6 +1577,14 @@ export class NativeServerImpl implements NativeServer {
   private respLenBigFor = -1;
   private flushResponses(): void {
     this.flushScheduled = false;
+    if (!this.running) {
+      // Stale worker flush after stop must not answer a new
+      // server that reused the registry slot (handles are also
+      // generation-tagged in Zig; this is defense in depth).
+      this.respLen = 4;
+      this.respCount = 0;
+      return;
+    }
     if (this.respCount === 0) return;
     this.resp32[0] = this.respCount;
     const ft0 = this.prof ? performance.now() : 0;
@@ -1594,11 +1789,18 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
       const matched = matchFastPattern(opts.fastRoutes, req.method, url.pathname);
       const fast = matched?.route;
       if (fast?.cache) {
+        const varyHeaders = (fast.cache.varyHeaders ?? []).map((h) => h.toLowerCase());
+        // Mirror Zig cacheTry/cacheStore: credential-bearing
+        // requests bypass unless explicitly varied on, and
+        // private/no-store/no-cache/Set-Cookie never store.
+        const credentialed =
+          (req.headers.has("authorization") && !varyHeaders.includes("authorization")) ||
+          (req.headers.has("cookie") && !varyHeaders.includes("cookie"));
         const vary = (fast.cache.varyHeaders ?? [])
           .map((h) => req.headers.get(h) ?? "")
           .join("\0");
         const cacheKey = `${req.method} ${url.pathname}${url.search}\0${vary}`;
-        const hit = jsCache.get(cacheKey);
+        const hit = credentialed ? undefined : jsCache.get(cacheKey);
         if (hit && hit.expires > Date.now()) {
           const headers: Record<string, string> = {};
           for (const line of hit.head.split("\r\n")) {
@@ -1611,7 +1813,10 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
           });
         }
         const res = await opts.fetch(req, wrapBunServer(srv, reason));
-        if (res && res.status === 200 && !res.headers.has("set-cookie")) {
+        const cc = (res?.headers.get("cache-control") ?? "").toLowerCase();
+        const uncacheable =
+          credentialed || cc.includes("private") || cc.includes("no-store") || cc.includes("no-cache");
+        if (res && res.status === 200 && !uncacheable && !res.headers.has("set-cookie")) {
           const body = new Uint8Array(await res.clone().arrayBuffer());
           const headLines: string[] = [];
           res.headers.forEach((v, k) => {
@@ -1672,6 +1877,7 @@ function wrapBunServer(server: any, reason: string): NativeServer {
     url: server.url,
     native: false,
     fallbackReason: reason,
+    ready: Promise.resolve(),
     stop: (force?: boolean) => server.stop(force),
     requestIP: (req: Request) => server.requestIP(req),
     upgrade: (req: Request, options?: any) => server.upgrade(req, options),
@@ -1689,6 +1895,37 @@ function wrapBunServer(server: any, reason: string): NativeServer {
  */
 export function nativeServe(opts: NativeServeOptions): NativeServer {
   const mode = opts.native ?? (process.env.YATTA_NATIVE === "off" ? "off" : "auto");
+  const handlerWorkers = opts.handlerWorkers ?? 0;
+  if (
+    !Number.isInteger(handlerWorkers) ||
+    handlerWorkers < 0 ||
+    handlerWorkers > 64
+  ) {
+    throw new Error("handlerWorkers must be an integer between 0 and 64");
+  }
+  if (handlerWorkers > 0) {
+    if (!opts.handlerModule) {
+      throw new Error("handlerWorkers requires handlerModule (module exporting fetch)");
+    }
+    if (opts.websocket) {
+      throw new Error("handlerWorkers does not support websocket handlers yet");
+    }
+    if (opts.error) {
+      console.warn(
+        "[native-server] opts.error is ignored with handlerWorkers; export `error` from the handler module",
+      );
+    }
+    // Pre-check file paths before binding: a typo must throw
+    // synchronously, not bind then tear down via ready:false.
+    const hm = opts.handlerModule!;
+    if (/^(\.|\/|file:|[A-Za-z]:[\\/])/.test(hm) || hm.includes("/")) {
+      const filePath = hm.startsWith("file:")
+        ? new URL(hm).pathname
+        : resolvePath(hm);
+      if (!existsSync(filePath))
+        throw new Error(`handlerModule not found: ${hm}`);
+    }
+  }
   if (mode === "off") return bunFallback(opts, "native server off");
   const lib = zigServerSymbols();
   if (!lib || typeof lib.yatta_server_start !== "function") {
@@ -1733,33 +1970,106 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     console.warn(`[native-server] ${reason}; falling back to Bun.serve`);
     return bunFallback(opts, reason);
   }
-  if (opts.fastRoutes && typeof lib.yatta_server_set_fast_routes === "function") {
-    installFastRoutes(lib, handle, opts.fastRoutes);
+  try {
+    if (opts.fastRoutes && typeof lib.yatta_server_set_fast_routes === "function") {
+      installFastRoutes(lib, handle, opts.fastRoutes);
+    }
+  } catch (err) {
+    lib.yatta_server_stop(handle, 1);
+    throw err;
   }
-  const handlerWorkers = opts.handlerWorkers ?? 0;
   if (handlerWorkers > 0) {
-    if (!opts.handlerModule) {
-      throw new Error("handlerWorkers requires handlerModule (module exporting fetch)");
-    }
-    if (opts.websocket) {
-      throw new Error("handlerWorkers does not support websocket handlers yet");
-    }
     const impl = new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts, false);
     const threads: Worker[] = [];
-    for (let i = 0; i < handlerWorkers; i++) {
-      const worker = new Worker(new URL("./handler-worker.ts", import.meta.url), {
-        type: "module",
-      } as any);
-      worker.postMessage({
-        handle: handle.toString(),
-        modulePath: opts.handlerModule,
-        port: outPort[0]!,
-        hostname,
-      });
-      threads.push(worker);
+    // Relative handler paths resolve against the caller's cwd,
+    // not the worker file's directory.
+    const modulePath =
+      /^(\.|\/|file:|[A-Za-z]:[\\/])/.test(opts.handlerModule!) ||
+      opts.handlerModule!.includes("/")
+        ? opts.handlerModule!.startsWith("file:")
+          ? opts.handlerModule!
+          : pathToFileURL(resolvePath(opts.handlerModule!)).href
+        : opts.handlerModule!;
+    const live = new Set<Worker>();
+    let readyCount = 0;
+    let readyResolve!: () => void;
+    let readyReject!: (err: Error) => void;
+    const ready = new Promise<void>((resolve, reject) => {
+      readyResolve = resolve;
+      readyReject = reject;
+    });
+    // Avoid unhandled rejection when nobody awaits ready.
+    ready.catch(() => {});
+    const readyTimer = setTimeout(() => {
+      readyReject(
+        new Error(
+          `handler workers not ready within 10s (${readyCount}/${handlerWorkers})`,
+        ),
+      );
+      void impl.stop(true);
+    }, 10_000);
+    const workerDied = (worker: Worker, why: string) => {
+      if (!live.delete(worker)) return; // once per worker
+      console.error("[native-server:handler-worker]", why);
+      worker.terminate();
+      if (readyCount < handlerWorkers) {
+        clearTimeout(readyTimer);
+        readyReject(new Error(why));
+      }
+      if (live.size === 0) void impl.stop(true);
+    };
+    try {
+      for (let i = 0; i < handlerWorkers; i++) {
+        const worker = new Worker(new URL("./handler-worker.ts", import.meta.url), {
+          type: "module",
+        } as any);
+        live.add(worker);
+        worker.onerror = (event: any) => {
+          workerDied(worker, String(event?.message ?? event));
+        };
+        worker.onmessage = (event: MessageEvent) => {
+          const data = event.data as any;
+          if (data?.ready === true) {
+            readyCount++;
+            if (readyCount >= handlerWorkers) {
+              clearTimeout(readyTimer);
+              readyResolve();
+            }
+          } else if (data?.ready === false) {
+            workerDied(
+              worker,
+              data.error ?? "handler worker failed to start",
+            );
+          } else if (data?.dead) {
+            workerDied(worker, "handler worker poll loop exited");
+          }
+        };
+        worker.postMessage({
+          type: "start",
+          handle: handle.toString(),
+          modulePath,
+          port: outPort[0]!,
+          hostname,
+          tls: !!opts.tls,
+          hasCacheRoutes: Object.values(opts.fastRoutes ?? {}).some(
+            (r) => r.cache,
+          ),
+        });
+        threads.push(worker);
+      }
+    } catch (err) {
+      clearTimeout(readyTimer);
+      for (const w of threads) w.terminate();
+      lib.yatta_server_stop(handle, 1);
+      throw err;
     }
-    impl.attachHandlerWorkers(threads);
+    impl.attachHandlerWorkers(threads, ready);
     return impl;
   }
-  return new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts);
+  try {
+    return new NativeServerImpl(lib, handle, outPort[0]!, hostname, opts);
+  } catch (err) {
+    lib.yatta_server_stop(handle, 1);
+    throw err;
+  }
 }

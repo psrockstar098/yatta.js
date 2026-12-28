@@ -6,6 +6,40 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — second native audit + handler-worker audit (2026-12-28)
+- Framing: HEAD/204/304/1xx never leak a body on raw, classic,
+  worker or handler-worker lanes (worker-lane raw responses were
+  double-wrapped); async body rejection answers 500 instead of
+  hanging; `__proto__`/`constructor` request headers survive.
+- Handler workers: drop-in worker with ready/error/stop/dead
+  handshake, `server.ready` promise, validation and module-path
+  checks before binding, TLS/cache raw-lane facts forwarded,
+  `upgrade()`/`publish()` honestly unsupported, worker
+  `server.stop()` cannot kill siblings, dead-worker accounting
+  is once-per-worker, generation-tagged Zig handles stop stale
+  workers answering a reused slot, macrotask yield under load.
+- Zig: atomic `conn.loop`, locked pending reads, registry slot
+  reserved before bind (no leaked listener on registry-full),
+  fast-route install validates whole buffer and keeps old table
+  on failure, strict httpParse (extra token, chunked+CL, CL 0
+  vs 5, long paths), length-prefixed cache batch wire (empty /
+  newline values survive), 16-shard cache/buckets/breakers,
+  8-slot TLS metric caches, TLS keypair precomputed, session-id
+  and signature-algorithms bounds, AEAD record limit, saturating
+  counters, persistent vector pool + 4 accumulators, respond
+  wake bitmask, lazy io thread with failure retry, fd cleanup.
+- Rejected with evidence: solo retain/release skip (handoff can
+  spawn a worker mid-batch; retain is the protection), poll
+  coarse-clock skip (worker/TLS cache would serve expired
+  entries after idle).
+- Big bench only (100k c=1000, 100k c=2000, echo 1KB 50k
+  c=500, 3,000 idle; 2 alternating rounds, 0 errors): native
+  34.6k/39.6k rps c=1000, 33.5k/36.5k c=2000, echo
+  27.7k/33.1k, CPU 5.01/4.63s, RSS 49.1/50.2MB, idle served
+  0.17/0.09s; Bun.serve 36.3k/35.2k, 32.2k/31.4k, echo
+  26.7k/27.2k, CPU 5.85/5.97s, RSS 42.4/42.2MB, idle
+  0.09/0.10s. Native wins throughput/CPU, loses RSS ~7MB.
+
 ### Fixed — native audit hardening (2026-12-28)
 - Second verifier pass: response cache never serves/stores
   personalized responses (Authorization/Cookie bypass unless

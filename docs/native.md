@@ -355,6 +355,20 @@ Yatta's generic shape:
   parallel worker threads sharing the Zig queue (no WebSocket
   handlers in that mode; on this 4-core VM it does not help —
   client+loop+workers oversubscribe — it is for bigger hosts).
+  The handler module exports `fetch` (and optionally `error`);
+  relative `handlerModule` paths resolve against the process
+  cwd and are checked before binding. `await server.ready`
+  resolves once every worker is live and rejects if one fails
+  to start. `server.upgrade()` returns false and
+  `server.publish()` throws in this mode — socket events cannot
+  route back to the opening worker.
+- **Multi-process scale-out (`reusePort: true`).** Run N
+  processes on the same port, each with `reusePort: true`; the
+  kernel load-balances new connections across them. Every
+  process must opt in before binding. There is no stickiness
+  and no shared state: cache, metrics, rate buckets and
+  WebSocket topics are per-process, so design for that (or put
+  shared state in BEAT/Redis).
   Big bench (`benchmarks/native-big.ts`: 100k requests c=1000,
   100k c=2000, echo 1KB 50k c=500, 3,000 idle held then served;
   median of 3 runs, 0 errors everywhere): fast lane (static +

@@ -311,4 +311,42 @@ describe("yatta native", () => {
     const events = nativeEvents.poll(seq - 1);
     expect(events.some((e) => e.seq === seq && e.payload === big)).toBe(true);
   });
+
+  test("second audit: batch empty/newline values, strict httpParse", () => {
+    nativeBatch.cacheSetMany(
+      [
+        ["audit-empty", ""],
+        ["audit-nl", "line1\nline2\n"],
+        ["", "empty-key"],
+        ["audit-spaces", "value  "],
+      ],
+      60_000,
+    );
+    expect(
+      nativeBatch.cacheGetMany([
+        "audit-empty",
+        "audit-nl",
+        "",
+        "audit-spaces",
+        "audit-missing",
+      ]),
+    ).toEqual(["", "line1\nline2\n", "empty-key", "value  ", null]);
+    // CL 0 then CL 5 disagree; extra request-line token; chunked+CL.
+    expect(
+      httpParse("POST /x HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n"),
+    ).toBeNull();
+    expect(httpParse("GET /x HTTP/1.1 extra\r\nHost: x\r\n\r\n")).toBeNull();
+    expect(httpParse("GET /x HTTP/1.1\r\nBad : v\r\n\r\n")).toBeNull();
+    expect(
+      httpParse(
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+      ),
+    ).toBeNull();
+    const longPath = "/" + "a".repeat(6000);
+    expect(httpParse(`GET ${longPath} HTTP/1.1\r\nHost: x\r\n\r\n`)?.path).toBe(
+      longPath,
+    );
+    // Event poll at max seq must not wrap into a full replay.
+    expect(nativeEvents.poll(Number.MAX_SAFE_INTEGER)).toEqual([]);
+  });
 });

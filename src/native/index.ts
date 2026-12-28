@@ -483,12 +483,18 @@ export async function beatPipeline(
       BigInt(out.length),
     );
     if (written >= 0n) {
-      return decoder.decode(out.subarray(0, Number(written))).trimEnd().split("\n");
+      if (written === 0n) return [];
+      return decoder
+        .decode(out.subarray(0, Number(written)))
+        .replace(/\r?\n$/, "")
+        .split("\n")
+        .map((line) => line.replace(/\r$/, ""));
     }
     if (mode() === "required") throw new Error(`beatPipeline native failed: ${written}`);
   }
   // JS twin: same wire protocol over a Bun TCP socket.
   return await new Promise<string[]>((resolve, reject) => {
+    const dec = new TextDecoder();
     let buffer = "";
     const lines: string[] = [];
     Bun.connect({
@@ -499,7 +505,7 @@ export async function beatPipeline(
           socket.write(payload);
         },
         data(socket, data) {
-          buffer += decoder.decode(data);
+          buffer += dec.decode(data, { stream: true });
           let idx: number;
           while ((idx = buffer.indexOf("\n")) >= 0) {
             lines.push(buffer.slice(0, idx).replace(/\r$/, ""));
@@ -719,6 +725,7 @@ export const nativeCache = {
     if (lib) {
       const out = new Uint8Array(128);
       const len = lib.yatta_cache_stats(out, BigInt(out.length));
+      if (len < 0n) return { hits: 0, misses: 0, size: 0 };
       const [hits, misses, size] = dec(out, Number(len)).split(" ").map(Number);
       return { hits: hits!, misses: misses!, size: size! };
     }
@@ -742,10 +749,13 @@ export const nativeJobs = {
     if (lib) {
       const idOut = new BigUint64Array(1);
       let out: Uint8Array = out64k;
-      let len = lib.yatta_job_pop_due(big(now), out, big(out.length), idOut);
-      if (len === -4n) {
-        out = new Uint8Array(4 * 1024 * 1024);
-        len = lib.yatta_job_pop_due(big(now), out, big(out.length), idOut);
+      const nowBig = BigInt(Math.trunc(now));
+      let len = lib.yatta_job_pop_due(nowBig, out, big(out.length), idOut);
+      // Grow until it fits: a payload past the cap used to block
+      // the queue head forever (job stayed, pop returned null).
+      while (len === -4n && out.length < 256 * 1024 * 1024) {
+        out = new Uint8Array(out.length * 4);
+        len = lib.yatta_job_pop_due(nowBig, out, big(out.length), idOut);
       }
       return len < 0n ? null : { id: Number(idOut[0]), payload: dec(out, Number(len)) };
     }
@@ -786,7 +796,7 @@ export const nativeEvents = {
         len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
       }
       if (len <= 0n) return [];
-      return dec(out, Number(len)).trimEnd().split("\n").map((line) => {
+      return dec(out, Number(len)).replace(/\n$/, "").split("\n").map((line) => {
         const first = line.indexOf(" ");
         const second = line.indexOf(" ", first + 1);
         return {
@@ -902,30 +912,41 @@ export function httpParse(head: string): {
   const lib = loadZig(false);
   if (lib) {
     const h = enc(head);
-    const out = out4k;
+    const out = out64k;
     const len = lib.yatta_http_parse(h, BigInt(h.length), out, BigInt(out.length));
     if (len < 0n) return null;
-    const [method, path, headerCount, contentLength] = dec(out, Number(len)).trimEnd().split("\n");
+    const [method, path, headerCount, contentLength] = dec(out, Number(len)).replace(/\n$/, "").split("\n");
     return { method: method!, path: path!, headerCount: Number(headerCount), contentLength: Number(contentLength) };
   }
   const lines = head.split(/\r?\n/);
-  const [method, path, version] = (lines[0] ?? "").split(" ");
+  const parts = (lines[0] ?? "").split(" ");
+  if (parts.length !== 3) return null;
+  const [method, path, version] = parts;
   if (!method || !path || !/^HTTP\/1\.[0-9]$/.test(version ?? "")) return null;
-  let headerCount = 0, contentLength = 0;
+  let headerCount = 0;
+  let contentLength: number | null = null;
+  let chunked = false;
   for (const line of lines.slice(1)) {
     if (!line) break;
-    if (!line.includes(":")) return null;
+    const colon = line.indexOf(":");
+    if (colon <= 0 || line[0] === " " || line[0] === "\t" || line[colon - 1] === " " || line[colon - 1] === "\t")
+      return null;
     headerCount++;
-    if (line.toLowerCase().startsWith("content-length:")) {
-      const value = line.slice(15).trim();
+    const name = line.slice(0, colon).toLowerCase();
+    if (name === "content-length") {
+      const value = line.slice(colon + 1).trim();
       if (!/^[0-9]+$/.test(value)) return null;
       const parsed = Number(value);
       if (!Number.isSafeInteger(parsed)) return null;
-      if (contentLength !== 0 && parsed !== contentLength) return null;
+      if (contentLength !== null && parsed !== contentLength) return null;
       contentLength = parsed;
+    } else if (name === "transfer-encoding") {
+      for (const tok of line.slice(colon + 1).split(","))
+        if (tok.trim().toLowerCase() === "chunked") chunked = true;
     }
   }
-  return { method, path, headerCount, contentLength };
+  if (chunked && contentLength !== null) return null;
+  return { method, path, headerCount, contentLength: contentLength ?? 0 };
 }
 
 // --- BEAT-backed shared lane (multi-process cache/jobs/event/metrics) ---
@@ -980,7 +1001,18 @@ export const nativeBatch = {
   cacheGetMany(keys: string[]): (string | null)[] {
     const lib = loadZig(false);
     if (lib) {
-      const k = enc(keys.join("\n"));
+      // Length-prefixed wire: empty keys/values and embedded
+      // newlines survive; miss is 0xffffffff, never an empty line.
+      const encoded = keys.map((k) => encoder.encode(k));
+      const total = encoded.reduce((n, k) => n + 4 + k.length, 0);
+      const k = new Uint8Array(total);
+      const kv = new DataView(k.buffer);
+      let koff = 0;
+      for (const e of encoded) {
+        kv.setUint32(koff, e.length, true);
+        k.set(e, koff + 4);
+        koff += 4 + e.length;
+      }
       let out: Uint8Array = out256k;
       let len = lib.yatta_cache_get_many(k, big(k.length), nowMs(), out, big(out.length));
       if (len === -4n) {
@@ -988,8 +1020,19 @@ export const nativeBatch = {
         len = lib.yatta_cache_get_many(k, big(k.length), nowMs(), out, big(out.length));
       }
       if (len >= 0n) {
-        const lines = dec(out, Number(len)).split("\n");
-        return keys.map((_, i) => (lines[i] ? lines[i]! : null));
+        const view = new DataView(out.buffer, out.byteOffset, Number(len));
+        const result: (string | null)[] = [];
+        let off = 0;
+        for (let i = 0; i < keys.length; i++) {
+          const vlen = view.getUint32(off, true);
+          off += 4;
+          if (vlen === 0xffffffff) result.push(null);
+          else {
+            result.push(decoder.decode(out.subarray(off, off + vlen)));
+            off += vlen;
+          }
+        }
+        return result;
       }
     }
     return keys.map((key) => nativeCache.get(key));
@@ -997,7 +1040,18 @@ export const nativeBatch = {
   cacheSetMany(pairs: [string, string][], ttlMs = 0): number {
     const lib = loadZig(false);
     if (lib) {
-      const p = enc(pairs.map(([k, v]) => `${k}\t${v}`).join("\n"));
+      const encoded = pairs.map(([k, v]) => [encoder.encode(k), encoder.encode(v)] as const);
+      const total = encoded.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0);
+      const p = new Uint8Array(total);
+      const pv = new DataView(p.buffer);
+      let off = 0;
+      for (const [k, v] of encoded) {
+        pv.setUint32(off, k.length, true);
+        p.set(k, off + 4);
+        pv.setUint32(off + 4 + k.length, v.length, true);
+        p.set(v, off + 8 + k.length);
+        off += 8 + k.length + v.length;
+      }
       return Number(lib.yatta_cache_set_many(p, BigInt(p.length), BigInt(ttlMs), nowMs()));
     }
     for (const [k, v] of pairs) nativeCache.set(k, v, ttlMs);

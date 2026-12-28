@@ -685,4 +685,185 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("HEAD/204/304 keep-alive framing stays aligned (raw socket)", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request) {
+        const path = new URL(req.url).pathname;
+        if (path === "/no-content") return new Response("hidden", { status: 204 });
+        if (path === "/not-modified") return new Response("hidden", { status: 304 });
+        return new Response("hello-head", {
+          headers: { "content-type": "text/plain" },
+        });
+      },
+    } as any);
+    try {
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write(
+            "HEAD /x HTTP/1.1\r\nHost: x\r\n\r\n" +
+              "GET /no-content HTTP/1.1\r\nHost: x\r\n\r\n" +
+              "GET /not-modified HTTP/1.1\r\nHost: x\r\n\r\n" +
+              "GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+          );
+        });
+        let data = "";
+        sock.on("data", (chunk) => (data += chunk.toString()));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("framing timeout")), 5000);
+      });
+      expect(raw).toContain("content-length: 10");
+      expect(raw).not.toContain("hidden");
+      // Body appears exactly once: the final GET, not the HEAD.
+      expect(raw.split("hello-head").length - 1).toBe(1);
+      expect(raw).toContain("204");
+      expect(raw).toContain("304");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("worker-lane raw responses are not double-wrapped", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      singleThread: false,
+      fetch: () =>
+        new Response("raw-ok", { headers: { "content-type": "text/plain" } }),
+    } as any);
+    try {
+      for (let i = 0; i < 20; i++) {
+        const res = await fetch(`http://127.0.0.1:${server.port}/raw`);
+        expect(await res.text()).toBe("raw-ok");
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("async body rejection answers 500 instead of hanging", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        const stream = new ReadableStream({
+          pull(controller) {
+            controller.error(new Error("body boom"));
+          },
+        });
+        return new Response(stream);
+      },
+    } as any);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/boom`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(res.status).toBe(500);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("__proto__/constructor headers do not pollute or vanish", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request) {
+        return Response.json({
+          proto: req.headers.get("__proto__"),
+          ctor: req.headers.get("constructor"),
+        });
+      },
+    } as any);
+    try {
+      const headers = new Headers();
+      headers.append("__proto__", "p1");
+      headers.append("constructor", "c1");
+      const res = await fetch(`http://127.0.0.1:${server.port}/h`, { headers });
+      expect(await res.json()).toEqual({ proto: "p1", ctor: "c1" });
+      expect(({} as any).polluted).toBeUndefined();
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("handlerWorkers validation fails before binding", () => {
+    expect(() =>
+      nativeServe({
+        port: 0,
+        hostname: "127.0.0.1",
+        handlerWorkers: 2,
+        fetch: () => new Response("x"),
+      } as any),
+    ).toThrow("handlerModule");
+    expect(() =>
+      nativeServe({
+        port: 0,
+        hostname: "127.0.0.1",
+        handlerWorkers: 1.5,
+        handlerModule: "./x.ts",
+        fetch: () => new Response("x"),
+      } as any),
+    ).toThrow("handlerWorkers");
+  });
+
+  test("handlerWorkers bad module stops server instead of hanging port", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      handlerWorkers: 1,
+      handlerModule: "./src/test/native-handler-broken-fixture.ts",
+      fetch: () => new Response("fallback"),
+    } as any);
+    // Worker reports ready:false; parent stops the shared handle.
+    let refused = false;
+    for (let i = 0; i < 50 && !refused; i++) {
+      try {
+        await fetch(`http://127.0.0.1:${server.port}/x`, {
+          signal: AbortSignal.timeout(500),
+        });
+      } catch {
+        refused = true;
+      }
+      if (!refused) await Bun.sleep(100);
+    }
+    expect(refused).toBe(true);
+    await server.stop(true);
+  });
+
+  test("handlerWorkers ready resolves, relative module path works", async () => {
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      handlerWorkers: 2,
+      handlerModule: "./src/test/native-handler-fixture.ts",
+      fetch: () => new Response("fallback"),
+    } as any);
+    try {
+      await server.ready;
+      const res = await fetch(`http://127.0.0.1:${server.port}/ready`);
+      expect(await res.json()).toEqual({
+        ok: true,
+        path: "/ready",
+        worker: true,
+      });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("handlerModule typo throws synchronously before binding", () => {
+    expect(() =>
+      nativeServe({
+        port: 0,
+        hostname: "127.0.0.1",
+        handlerWorkers: 1,
+        handlerModule: "./does-not-exist-handler.ts",
+        fetch: () => new Response("x"),
+      } as any),
+    ).toThrow("not found");
+  });
 });
