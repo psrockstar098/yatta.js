@@ -1025,6 +1025,7 @@ const Item = struct {
     keep_alive: bool = true,
     is_head: bool = false,
     upgrade_ws: bool = false,
+    enqueued_ms: i64 = 0,
 
     fn deinit(self: *Item) void {
         if (self.abc_owned) {
@@ -1101,6 +1102,7 @@ const Server = struct {
     conn_epoch: std.atomic.Value(u32) = .init(0),
 
     fn enqueue(self: *Server, item: *Item) bool {
+        item.enqueued_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         self.queue_mutex.lock();
         defer self.queue_mutex.unlock();
         if (self.pending.items.len >= 8192) return false;
@@ -2047,35 +2049,71 @@ fn acceptorMain(server: *Server) void {
             if (ready == 0) continue;
             if (pfd[0].revents & std.posix.POLL.IN == 0) continue;
         }
-        const stream = server.listen.accept(server.io) catch {
+        // Batched accept drain (io_uring multishot-accept idea on
+        // the epoll lane): one wakeup accepts everything already
+        // queued, one lock enqueues the batch, one futex wake
+        // releases that many workers.
+        var batch: [256]*Conn = undefined;
+        var n_batch: usize = 0;
+        while (n_batch < batch.len) {
+            if (n_batch > 0 and comptime !is_windows) {
+                var pfd = [1]std.posix.pollfd{.{
+                    .fd = server.listen.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfd, 0) catch 0;
+                if (ready == 0) break;
+            }
+            const stream = server.listen.accept(server.io) catch break;
+            if (comptime builtin.os.tag == .linux) {
+                const one: c_int = 1;
+                _ = std.c.setsockopt(stream.socket.handle, 6, 1, &one, @sizeOf(c_int));
+                // Clamp socket buffers (Zig #14 idea): hundreds of
+                // thousands of keep-alive sockets must fit RAM;
+                // default autotuned buffers bloat kernel memory
+                // per connection. 16 KiB each way is plenty for
+                // request/response traffic here.
+                const bufsz: c_int = 16384;
+                _ = std.c.setsockopt(stream.socket.handle, 1, 8, &bufsz, @sizeOf(c_int)); // SO_RCVBUF
+                _ = std.c.setsockopt(stream.socket.handle, 1, 7, &bufsz, @sizeOf(c_int)); // SO_SNDBUF
+            }
+            const conn = galloc.create(Conn) catch {
+                stream.close(server.io);
+                continue;
+            };
+            conn.* = .{ .server = server, .stream = stream, .rbuf = galloc.alloc(u8, 4096) catch &.{} };
+            batch[n_batch] = conn;
+            n_batch += 1;
+        }
+        if (n_batch == 0) {
             if (server.stopping.load(.acquire)) break;
             server.io.sleep(.fromMilliseconds(5), .awake) catch {};
             continue;
-        };
-        const conn = galloc.create(Conn) catch {
-            stream.close(server.io);
-            continue;
-        };
-        conn.* = .{ .server = server, .stream = stream, .rbuf = galloc.alloc(u8, 4096) catch &.{} };
-        server.conn_mutex.lock();
-        const queued = server.conn_queue.items.len - server.conn_head;
-        if (queued >= 8192) {
-            server.conn_mutex.unlock();
-            stream.close(server.io);
-            if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
-            galloc.destroy(conn);
-            continue;
         }
-        server.conn_queue.append(galloc, conn) catch {
-            server.conn_mutex.unlock();
-            stream.close(server.io);
-            if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
-            galloc.destroy(conn);
-            continue;
-        };
+        server.conn_mutex.lock();
+        var accepted: usize = 0;
+        for (batch[0..n_batch]) |conn| {
+            const queued = server.conn_queue.items.len - server.conn_head;
+            if (queued >= 65536) {
+                conn.stream.close(server.io);
+                if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
+                galloc.destroy(conn);
+                continue;
+            }
+            server.conn_queue.append(galloc, conn) catch {
+                conn.stream.close(server.io);
+                if (conn.rbuf.len > 0) galloc.free(conn.rbuf);
+                galloc.destroy(conn);
+                continue;
+            };
+            accepted += 1;
+        }
         server.conn_mutex.unlock();
-        _ = server.conn_epoch.fetchAdd(1, .release);
-        server.io.futexWake(u32, &server.conn_epoch.raw, 1);
+        if (accepted > 0) {
+            _ = server.conn_epoch.fetchAdd(1, .release);
+            server.io.futexWake(u32, &server.conn_epoch.raw, @intCast(accepted));
+        }
     }
     // Wake every worker so they can see stopping and exit.
     _ = server.conn_epoch.fetchAdd(1, .release);
@@ -2144,9 +2182,16 @@ pub export fn yatta_server_start(
     // instead of silently sharing it.
     server.listen = addr.listen(server.io, .{
         .reuse_address = reuse_port != 0,
-        .kernel_backlog = 4096,
+        .kernel_backlog = 65535,
     }) catch return -2;
     server.port = server.listen.socket.address.getPort();
+    if (comptime builtin.os.tag == .linux) {
+        // Wake the acceptor only once request data arrives, and
+        // never Nagle-delay small responses (top-$12 entries all
+        // set both; constants: TCP_DEFER_ACCEPT=9, TCP_NODELAY=1).
+        const one: c_int = 1;
+        _ = std.c.setsockopt(server.listen.socket.handle, 6, 9, &one, @sizeOf(c_int));
+    }
     server.tls = tls_cfg;
     server.max_body = if (max_body == 0) 10 * 1024 * 1024 else max_body;
     server.idle_ms = if (idle_ms == 0) 255000 else idle_ms;
@@ -2247,13 +2292,43 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
     var items = server.pending;
     server.pending = .empty;
     server.queue_mutex.unlock();
+    // Bounded pass (top-$12 idea, own implementation): answer at
+    // most 64 per poll so one pass cannot monopolize the JS thread
+    // while completions pile up. Under deep backlog (>256) the
+    // newest requests go first — they are the ones still inside
+    // their latency budget — except anything waiting over 8s,
+    // which is promoted to the front so nothing starves.
+    if (items.items.len > 256) {
+        const now_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
+        var aged: usize = 0;
+        for (items.items) |it| {
+            if (now_ms - it.enqueued_ms > 8000) aged += 1;
+        }
+        if (aged == 0) {
+            std.mem.reverse(*Item, items.items);
+        } else if (aged < items.items.len) {
+            var reordered: std.ArrayList(*Item) = .empty;
+            reordered.ensureTotalCapacity(galloc, items.items.len) catch {};
+            for (items.items) |it| {
+                if (now_ms - it.enqueued_ms > 8000) reordered.appendAssumeCapacity(it);
+            }
+            var i = items.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (now_ms - items.items[i].enqueued_ms <= 8000)
+                    reordered.appendAssumeCapacity(items.items[i]);
+            }
+            items.deinit(galloc);
+            items = reordered;
+        }
+    }
     var written: usize = 4;
     var count: u32 = 0;
     var consumed: usize = 0;
     while (consumed < items.items.len) {
         const item = items.items[consumed];
         const need = item.serializedLen();
-        if (written + need > cap or count >= 512) break;
+        if (written + need > cap or count >= 64) break;
         consumed += 1;
         var p = o[written..];
         p[0] = @intFromEnum(item.kind);
@@ -2557,15 +2632,42 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
     const pending = server.pending.items.len;
     const ws_count = server.ws_map.count();
     server.queue_mutex.unlock();
-    const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d}", .{
+    const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d} io_uring={d}", .{
         server.port,
         server.active_conns.load(.monotonic),
         server.served.load(.monotonic),
         pending,
         ws_count,
         @intFromBool(server.tls != null),
+        @intFromBool(ioUringAvailable()),
     }) catch return -2;
     return @intCast(text.len);
+}
+
+/// Runtime io_uring probe (Linux): the top $12-challenge entries
+/// are all io_uring + SQLite B-tree reads. Yatta's lane is epoll
+/// today; this probe reports whether the host even allows
+/// io_uring (many sandboxes seccomp it to EPERM) so stats/docs
+/// never claim a ring that cannot exist. 1 = setup syscall works.
+var io_uring_probe: std.atomic.Value(i32) = .init(-1);
+fn ioUringAvailable() bool {
+    const cached = io_uring_probe.load(.acquire);
+    if (cached >= 0) return cached == 1;
+    var ok = false;
+    if (comptime builtin.os.tag == .linux) {
+        var params: [120]u8 = @splat(0);
+        const rc = std.os.linux.syscall2(.io_uring_setup, 8, @intFromPtr(&params));
+        if (@as(isize, @bitCast(rc)) >= 0) {
+            ok = true;
+            _ = std.c.close(@intCast(rc));
+        }
+    }
+    io_uring_probe.store(if (ok) 1 else 0, .release);
+    return ok;
+}
+
+pub export fn yatta_io_uring_available() i64 {
+    return if (ioUringAvailable()) 1 else 0;
 }
 
 // --- TLS 1.3 server ----------------------------------------------------

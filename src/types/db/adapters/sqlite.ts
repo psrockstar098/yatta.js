@@ -248,6 +248,7 @@ export class SqliteSession implements DatabaseSession<"sync"> {
   protected db: Database;
   private static readonly MAX_STMT_CACHE = 500;
   private stmtCache = new Map<string, Statement>();
+  protected checkpointTimer: ReturnType<typeof setInterval> | null = null;
   /** Searchable tables whose FTS table is known to exist, so writes skip a lookup. */
   protected ftsReady = new Set<string>();
   /** Tables whose FTS row counts have been verified against the base table at least once in this process. */
@@ -277,6 +278,7 @@ export class SqliteSession implements DatabaseSession<"sync"> {
     this.debug = options.debug ?? false;
     this.db = new Database(this.path, { create: true });
     this.applyPragmas();
+    this.startBackgroundCheckpoint();
   }
 
   /** Direct access to the underlying `bun:sqlite` Database instance. */
@@ -308,11 +310,43 @@ export class SqliteSession implements DatabaseSession<"sync"> {
       this.db.run("PRAGMA journal_mode = WAL;");
       this.db.run("PRAGMA foreign_keys = ON;");
       this.db.run("PRAGMA synchronous = NORMAL;");
+      // Top-$12 SQLite tuning (ideas, own implementation): a real
+      // 64 MiB page cache (the ~40 MiB hot set stays resident),
+      // temp b-trees in RAM, and NO autocheckpoint on the write
+      // path — a background PASSIVE checkpoint (below) copies WAL
+      // frames off the request path, so writes never stall on a
+      // checkpoint the way the default 1000-page autocheckpoint
+      // makes them.
+      this.db.run("PRAGMA cache_size = -65536;");
+      this.db.run("PRAGMA temp_store = MEMORY;");
+      this.db.run("PRAGMA wal_autocheckpoint = 0;");
     } catch (err) {
       if (!isSqliteBusy(err) || attempts <= 1) throw err;
       sleepBusy(20 * (9 - attempts));
       this.applyPragmasWithRetry(attempts - 1);
     }
+  }
+
+  /**
+   * Background WAL checkpoint: every 5s, if the WAL has grown past
+   * 8 MiB, run a PASSIVE checkpoint. PASSIVE never blocks readers
+   * or writers; frames it cannot copy yet wait for the next tick.
+   * This replaces autocheckpoint-on-commit (which stalls the
+   * committing request) — the pattern every top $12-challenge
+   * entry uses, with their dedicated checkpoint thread.
+   */
+  private startBackgroundCheckpoint(): void {
+    if (this.path === ":memory:" || this.checkpointTimer) return;
+    const walPath = `${this.path}-wal`;
+    this.checkpointTimer = setInterval(() => {
+      try {
+        if (!fs.existsSync(walPath) || fs.statSync(walPath).size < 8 * 1024 * 1024) return;
+        this.db.run("PRAGMA wal_checkpoint(PASSIVE);");
+      } catch {
+        // A checkpoint that loses a race is retried next tick.
+      }
+    }, 5000);
+    this.checkpointTimer.unref?.();
   }
 
   /** Finalizes and purges all cached prepared statements. */
@@ -1344,6 +1378,10 @@ export class SqliteAdapter extends SqliteSession implements DatabaseAdapter<"syn
 
   /** Closes the SQLite connection and frees prepared statements. */
   close(): void {
+    if (this.checkpointTimer) {
+      clearInterval(this.checkpointTimer);
+      this.checkpointTimer = null;
+    }
     this.clearStatementCache();
     this.db.close(true);
   }

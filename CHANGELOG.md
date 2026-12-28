@@ -6,6 +6,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — $12-challenge top-5 + top-Zig study applied to native
+- Studied FicshScript/Rust/F#/Mojo/HolyPHP leaders and Zig #14
+  (280k users); re-implemented the transferable ideas, no code
+  copied: batched accept drain, TCP_DEFER_ACCEPT/NODELAY, 16 KiB
+  socket-buffer clamp, backlog 65535, bounded 64-answer passes
+  (newest-first under deep backlog, 8s aging), SQLite 64 MiB
+  page cache + temp_store=MEMORY + background PASSIVE WAL
+  checkpoint (autocheckpoint off the write path), io_uring
+  runtime probe in server stats (this VM: EPERM, `io_uring=0`).
+- Big bench `benchmarks/native-big.ts`: 100k req c=1000/2000,
+  echo 50k c=500, 3,000 idle held+served, 0 errors; Bun still
+  wins many-connection throughput/CPU/RSS, native wins p50 —
+  full honest numbers in docs/native.md.
+
 ### Added — native fast routes (hot path in Zig)
 - `nativeServe({ fastRoutes })`: exact `METHOD /path` routes served
   from prebuilt response bytes entirely in Zig — no FFI crossing, no

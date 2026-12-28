@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
 import { YattaDB } from "../types/db";
+import { SqliteAdapter } from "../types/db/adapters/sqlite";
 
 /*
  * Database correctness and crash recovery verification.
@@ -43,6 +44,17 @@ describe("WAL mode and pragmas", () => {
     const mode = sqlite.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
     expect(mode.journal_mode.toLowerCase()).toBe("wal");
     sqlite.close();
+  });
+
+  it("applies top-$12 SQLite tuning: 64MiB cache, no autocheckpoint stall", () => {
+    const session = new SqliteAdapter({ path: DB_PATH });
+    const pragma = (name: string) =>
+      (session.database.prepare(`PRAGMA ${name}`).get() as Record<string, number>)[name];
+    expect(pragma("cache_size")).toBe(-65536);
+    expect(pragma("temp_store")).toBe(2); // MEMORY
+    expect(pragma("wal_autocheckpoint")).toBe(0); // background PASSIVE instead
+    expect(pragma("synchronous")).toBe(1); // NORMAL
+    session.close();
   });
 
   it("enforces foreign keys on writes", () => {

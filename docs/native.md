@@ -224,6 +224,50 @@ server.native; // true = Zig server, false = Bun.serve fallback
   moving more of Yatta's own routing/cache into the fast lane is
   the next step, not a claim made today.
 
+## $12-challenge study (top 5 + top Zig, ideas only)
+
+Studied the leaderboard leaders — FicshScript (320k users), Rust
+kensac (310k), F# delneg (310k), Mojo oh-meh (304k), HolyPHP
+(304k), and the top Zig entry harshitkhandelwal208 (#14, 280k).
+All six share: io_uring with direct descriptors + provided
+buffers, SQLite B-tree cursor reads bypassing the SQL VM,
+group-commit write windows, background PASSIVE WAL checkpoints
+(writes never wait for checkpoints), bounded answers per pass
+with newest-first + aging under backlog, TCP_DEFER_ACCEPT +
+TCP_NODELAY, clamped socket buffers, compact per-connection
+state. No code was copied; the ideas were re-implemented for
+Yatta's generic shape:
+
+- **Applied:** batched accept drain (one wakeup, one lock, one
+  futex wake for the batch), TCP_DEFER_ACCEPT, TCP_NODELAY,
+  16 KiB socket-buffer clamp, listen backlog 65535, bounded
+  64-answer passes to JS with newest-first under deep backlog
+  (>256) and 8s aging promotion, SQLite 64 MiB page cache +
+  temp_store=MEMORY + wal_autocheckpoint=0 with a background
+  PASSIVE checkpoint every 5s once the WAL passes 8 MiB.
+- **Not applied, honestly:** io_uring itself — this VM's seccomp
+  returns EPERM for io_uring_setup (stats now report
+  `io_uring=0/1` from a runtime probe, so no host is claimed to
+  have a ring it cannot create); the epoll lane carries the same
+  batching ideas until a ring lane can be proven on a host that
+  allows it. SQLite B-tree cursor reads are schema-specific
+  (the challenge's feed/posts tables); a generic ORM cannot walk
+  cursors for arbitrary user schemas, so Yatta keeps prepared
+  statements + the page cache instead of faking it.
+- **Big-number bench** (`benchmarks/native-big.ts`, external
+  client, 0 errors everywhere; this VM caps processes at 4096
+  fds vs the challenge box's 65535, so connection counts are a
+  floor): 100k requests c=1000 — fast route ~22-31k rps, native
+  JS lane ~18-22k, Bun.serve ~26-40k across runs (VM noisy);
+  c=2000 similar; echo 1KB 50k c=500 fast ~15-22k vs Bun
+  ~22-39k; 3,000 idle keep-alive held 2s then all served
+  (fast 0.18-0.31s, Bun 0.10-0.17s). Bun still wins raw
+  many-connection throughput, CPU and RSS; native p50 latency
+  is far lower (0.5ms vs 23ms at c=1000) but its p99 tail under
+  connection flood is worse — worker-per-connection handoffs
+  vs Bun's single event loop. That loop is the next architecture
+  step, not a claim made today.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
