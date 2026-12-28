@@ -417,6 +417,25 @@ Yatta's generic shape:
   losing CPU/RSS/p99. 1-2x in all on the arbitrary-JS dynamic
   lane is not claimed; template/cache/fast lanes win.
 
+- **Pointer-dispatch prototype (2026-12-28, opt-in).**
+  `pointerDispatch: true` (or `YATTA_NATIVE_POINTER_DISPATCH=1`;
+  ignored with `handlerWorkers`) makes Zig write fixed 96-byte
+  descriptors pointing at method/target/peer/head/body slices
+  instead of copying payloads into the serialized poll buffer;
+  JS views non-deduped slices in place via Bun FFI
+  `toArrayBuffer`, WS items are held until the next poll, and
+  unread bodies still copy at batch end. Big bench, median of
+  5 alternating rounds, 0 errors: pointer 43.9k/40.3k rps
+  c=1000/2000, echo 35.9k, idle 0.13s, CPU 4.64s, RSS ~56MB;
+  serialized dynamic 44.6k/39.5k, echo 39.7k, idle 0.12s, CPU
+  4.54s, RSS ~55MB; Bun.serve 45.5k/39.5k, echo 36.7k, idle
+  0.13s, CPU 4.48s, RSS ~42MB. Honest score: pointer dispatch
+  is parity on GET/c=2000 but loses echo (~0.90x serialized),
+  CPU, RSS and p99 — view creation costs more than the memcpy
+  it removes at these sizes, so it stays opt-in and the
+  serialized lane remains default. 1-2x in all on the
+  arbitrary-JS dynamic lane is not claimed.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

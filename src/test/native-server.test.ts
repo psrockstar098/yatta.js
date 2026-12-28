@@ -354,6 +354,45 @@ describe("native server", () => {
     }
   });
 
+  test("pointer dispatch serves dynamic HTTP, echo, varied heads and WS", async () => {
+    const server = makeServer({ pointerDispatch: true });
+    try {
+      if (isLinuxX64) expect(server.native).toBe(true);
+      const res = await fetch(`http://127.0.0.1:${server.port}/hello`);
+      expect(await res.json()).toEqual({ ok: true, path: "/hello" });
+      const echo = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+        method: "POST",
+        body: "pointer body",
+      });
+      expect(await echo.json()).toEqual({ echo: "pointer body", ip: "127.0.0.1" });
+      // Varied targets/heads exercise non-deduped descriptor slices.
+      for (let i = 0; i < 30; i++) {
+        const r = await fetch(`http://127.0.0.1:${server.port}/p${i}`, {
+          headers: { "x-i": String(i) },
+        });
+        expect((await r.json()).path).toBe(`/p${i}`);
+      }
+      const messages: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+        const timer = setTimeout(() => reject(new Error("pointer ws timeout")), 5000);
+        ws.onmessage = (event) => {
+          messages.push(String(event.data));
+          if (messages.length === 1) ws.send("ptr123");
+          if (messages.length === 2) ws.close();
+        };
+        ws.onclose = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("pointer ws error"));
+      });
+      expect(messages).toEqual(["welcome", "you:ptr123"]);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("handlerWorkers run fetch in parallel worker threads", async () => {
     const server = nativeServe({
       port: 0,

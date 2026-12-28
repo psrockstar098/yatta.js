@@ -98,6 +98,15 @@ export interface NativeServeOptions {
    * Incompatible with handlerWorkers (forced off there).
    */
   singleThread?: boolean;
+  /**
+   * Pointer dispatch (prototype, opt-in): Zig writes fixed-size
+   * descriptors pointing at request slices instead of copying
+   * payloads into a serialized poll buffer; JS views slices in
+   * place via Bun FFI. Same handlers/API. Ignored with
+   * handlerWorkers (multiple pollers would race the WS hold list).
+   * Also enabled by YATTA_NATIVE_POINTER_DISPATCH=1.
+   */
+  pointerDispatch?: boolean;
 }
 
 export interface NativeWebSocket {
@@ -292,6 +301,11 @@ export class NativeServerImpl implements NativeServer {
   private opts: NativeServeOptions;
   private running = true;
   private pollBuf = new Uint8Array(256 * 1024);
+  // Pointer-dispatch descriptors: 512 x 96 bytes, reused per batch.
+  private descBuf = new Uint8Array(512 * 96);
+  private desc32 = new Uint32Array(this.descBuf.buffer);
+  private pointerDispatch = false;
+  private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
   private peers = new WeakMap<Request, string>();
   private upgrades = new WeakMap<Request, PendingUpgrade>();
   private sockets = new Map<number, NativeWebSocketImpl>();
@@ -358,6 +372,16 @@ export class NativeServerImpl implements NativeServer {
     this.rawOk =
       !opts.tls &&
       !Object.values(opts.fastRoutes ?? {}).some((r) => r.cache);
+    this.pointerDispatch =
+      (opts.pointerDispatch ?? process.env.YATTA_NATIVE_POINTER_DISPATCH === "1") &&
+      !opts.handlerWorkers;
+    if (this.pointerDispatch) {
+      try {
+        this.ptrToArrayBuffer = require("bun:ffi").toArrayBuffer;
+      } catch {
+        this.pointerDispatch = false;
+      }
+    }
     this.url = new URL(`${opts.tls ? "https" : "http"}://${hostname}:${port}/`);
     if (startLoop) void this.loop();
   }
@@ -448,14 +472,17 @@ export class NativeServerImpl implements NativeServer {
       // spin-polling a core away under load.
       const pt0 = this.prof ? performance.now() : 0;
       let n = Number(
-        this.lib.yatta_server_poll_wait(this.handle, this.pollBuf, BigInt(this.pollBuf.length), 2),
+        this.pointerDispatch
+          ? this.lib.yatta_server_poll_wait_ptrs(this.handle, this.descBuf, 512n, 2)
+          : this.lib.yatta_server_poll_wait(this.handle, this.pollBuf, BigInt(this.pollBuf.length), 2),
       );
       if (this.prof) this.prof.pollMs += performance.now() - pt0;
       if (n < 0) {
-        this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024));
+        if (!this.pointerDispatch)
+          this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024));
         continue;
       }
-      if (n <= 4) {
+      if (this.pointerDispatch ? n === 0 : n <= 4) {
         // Idle: return JS heap pages after load bursts so RSS
         // tracks live work, not the historical peak. At most
         // once per 5s and only when the heap actually grew.
@@ -477,7 +504,8 @@ export class NativeServerImpl implements NativeServer {
         continue;
       }
       const dt0 = this.prof ? performance.now() : 0;
-      this.dispatch(this.pollBuf, n);
+      if (this.pointerDispatch) this.dispatchPointers(n);
+      else this.dispatch(this.pollBuf, n);
       // Periodic minor GC: request/response churn otherwise grows
       // the JSC heap to a high-water mark RSS never returns from.
       if (++this.dispatchBatches % 4000 === 0) (globalThis as any).Bun?.gc?.(false);
@@ -547,6 +575,64 @@ export class NativeServerImpl implements NativeServer {
       } else {
         const id = view.getBigUint64(aOff - 28, true);
         this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
+      }
+    }
+    for (const r of this.dispatchBodies) {
+      if (!r.bodyUsed) r._body = r._body.slice();
+    }
+    this.dispatchBodies.length = 0;
+    this.inDispatch = false;
+  }
+
+  // Pointer dispatch: descriptors point at Zig-owned slices; view
+  // only what dedupe did not omit (repeated GET batches view
+  // nothing after the first item). Body views follow the same
+  // contract as serialized slices: unread bodies copy at batch end.
+  private dispatchPointers(count: number): void {
+    this.inDispatch = true;
+    const buf = this.descBuf;
+    const d32 = this.desc32;
+    const toArrayBuffer = this.ptrToArrayBuffer!;
+    let prevParsed: { headers: Record<string, string>; headersInst: Headers; host: string; wsKey: string } | null = null;
+    let prevTarget = "";
+    let prevPeer = "";
+    let prevMethod = "";
+    const sliceAt = (off: number, slot: number): Uint8Array => {
+      const w = off / 4 + 4 + slot * 4;
+      const len = d32[w + 2]!;
+      if (len === 0) return EMPTY_BODY;
+      const ptr = d32[w]! + d32[w + 1]! * 4294967296;
+      return new Uint8Array(toArrayBuffer(ptr, 0, len));
+    };
+    for (let i = 0; i < count; i++) {
+      const off = i * 96;
+      const kind = buf[off]!;
+      const flags = buf[off + 1]!;
+      if (kind === 1) {
+        const id = d32[off / 4 + 2]! + d32[off / 4 + 3]! * 4294967296;
+        let method = prevMethod;
+        if (!(flags & 64)) {
+          const a = sliceAt(off, 0);
+          method = internMethod(a, 0, a.length);
+        }
+        prevMethod = method;
+        const target = flags & 8 ? prevTarget : this.decodeCached(sliceAt(off, 1), "target");
+        const peer = flags & 16 ? prevPeer : this.decodeCached(sliceAt(off, 2), "peer");
+        prevTarget = target;
+        prevPeer = peer;
+        prevParsed = this.handleHttp(
+          id,
+          flags,
+          method,
+          target,
+          peer,
+          flags & 4 ? null : sliceAt(off, 3),
+          sliceAt(off, 4),
+          flags & 4 ? prevParsed : null,
+        );
+      } else {
+        const id = BigInt(d32[off / 4 + 2]!) + (BigInt(d32[off / 4 + 3]!) << 32n);
+        this.handleWsEvent(kind, flags, id, sliceAt(off, 4));
       }
     }
     for (const r of this.dispatchBodies) {

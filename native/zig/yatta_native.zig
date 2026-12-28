@@ -1596,6 +1596,10 @@ const Server = struct {
     // Spare list swapped with pending on poll so list capacity is
     // retained instead of freed+regrown every poll (heap churn).
     pending_spare: std.ArrayList(*Item) = .empty,
+    // Pointer-dispatch WS items: descriptors point into item.body,
+    // so release waits until the next pointer poll (JS dispatch is
+    // synchronous; text/binary handlers copy before returning).
+    ptr_ws: std.ArrayList(*Item) = .empty,
     conn_waiting: PaddedAtomic(u32) = .init(0),
     pending_epoch: PaddedAtomic(u32) = .init(0),
     // Accept queue: one acceptor thread feeds workers, instead of
@@ -4203,6 +4207,7 @@ pub export fn yatta_server_start(
     server.pending_mutex = .{};
     server.pending = .empty;
     server.pending_spare = .empty;
+    server.ptr_ws = .empty;
     server.conn_waiting = .init(0);
     server.pending_epoch = .init(0);
     server.conn_mutex = .{};
@@ -4217,6 +4222,8 @@ pub export fn yatta_server_start(
     server.item_pool = .empty;
     server.loops = @splat(null);
     server.loop_count = 0;
+    server.single_thread = false;
+    server.coarse_ms = .init(0);
     server.loop_rr = .init(0);
     var handle: i64 = -5;
     {
@@ -4310,6 +4317,8 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
         registry()[@intCast(handle - 1)] = 0;
     }
     server.stopping.store(true, .release);
+    for (server.ptr_ws.items) |item| server.releaseItem(item);
+    server.ptr_ws.clearRetainingCapacity();
     _ = server.conn_epoch.fetchAdd(1, .release);
     server.io.futexWake(u32, &server.conn_epoch.v.raw, std.math.maxInt(u32));
     if (builtin.os.tag == .linux) {
@@ -4346,18 +4355,10 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
     return 0;
 }
 
-/// Drain pending items into `out`. Format: u32 count, then per item
-/// kind u8, flags u8, id u64, a/b/c/head/body lens u32 each, bytes.
-/// Returns bytes written (4 when empty), or -needed when the first
-/// item does not fit (JS grows its buffer and retries).
-pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
-    const server = getServer(handle) orelse return -1;
-    server.coarse_ms.store(std.Io.Clock.real.now(server.io).toMilliseconds(), .monotonic);
-    const o = out orelse return -1;
-    if (cap < 4) return -1;
-    // Swap the pending list out and serialize without the lock, so
-    // workers enqueueing/responding never wait on our memcpy. The old
-    // orderedRemove(0) loop was O(n^2) under the spinlock.
+/// Swap the pending list out (serialize/describe without the lock,
+/// so workers enqueueing/responding never wait on our work) and
+/// apply the bounded-pass ordering shared by both poll lanes.
+fn takePending(server: *Server) std.ArrayList(*Item) {
     server.pending_mutex.lock();
     var items = server.pending;
     server.pending = server.pending_spare;
@@ -4401,6 +4402,55 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
             items = reordered;
         }
     }
+    return items;
+}
+
+/// Put unconsumed items back in front of anything enqueued
+/// meanwhile, merged outside the lock. Was: insertSlice(0) O(n)
+/// memmove under the pending spinlock.
+fn returnPending(server: *Server, items_in: std.ArrayList(*Item), consumed: usize) void {
+    var items = items_in;
+    const leftover_len = items.items.len - consumed;
+    if (leftover_len > 0) {
+        std.mem.copyForwards(*Item, items.items[0..leftover_len], items.items[consumed..]);
+        items.shrinkRetainingCapacity(leftover_len);
+        while (true) {
+            server.pending_mutex.lock();
+            if (server.pending.items.len == 0) {
+                server.pending_spare = server.pending;
+                server.pending = items;
+                server.pending_mutex.unlock();
+                break;
+            }
+            var newer = server.pending;
+            server.pending = server.pending_spare;
+            server.pending.clearRetainingCapacity();
+            server.pending_spare = .empty;
+            server.pending_mutex.unlock();
+            items.appendSlice(galloc, newer.items) catch {};
+            newer.clearRetainingCapacity();
+            server.pending_mutex.lock();
+            if (server.pending_spare.capacity == 0) server.pending_spare = newer else newer.deinit(galloc);
+            server.pending_mutex.unlock();
+        }
+    } else {
+        items.clearRetainingCapacity();
+        server.pending_mutex.lock();
+        if (server.pending_spare.capacity == 0) server.pending_spare = items else items.deinit(galloc);
+        server.pending_mutex.unlock();
+    }
+}
+
+/// Drain pending items into `out`. Format: u32 count, then per item
+/// kind u8, flags u8, id u64, a/b/c/head/body lens u32 each, bytes.
+/// Returns bytes written (4 when empty), or -needed when the first
+/// item does not fit (JS grows its buffer and retries).
+pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    server.coarse_ms.store(std.Io.Clock.real.now(server.io).toMilliseconds(), .monotonic);
+    const o = out orelse return -1;
+    if (cap < 4) return -1;
+    const items = takePending(server);
     var written: usize = 4;
     var count: u32 = 0;
     var consumed: usize = 0;
@@ -4467,44 +4517,81 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
         if (item.kind != .http) server.releaseItem(item);
         // http items stay alive in inflight until the worker writes.
     }
-    const leftover_len = items.items.len - consumed;
-    const first_leftover = if (leftover_len > 0) items.items[consumed] else null;
-    if (leftover_len > 0) {
-        // Older items go back in front of anything enqueued
-        // meanwhile, merged outside the lock. Was: insertSlice(0)
-        // O(n) memmove under the pending spinlock.
-        std.mem.copyForwards(*Item, items.items[0..leftover_len], items.items[consumed..]);
-        items.shrinkRetainingCapacity(leftover_len);
-        while (true) {
-            server.pending_mutex.lock();
-            if (server.pending.items.len == 0) {
-                server.pending_spare = server.pending;
-                server.pending = items;
-                server.pending_mutex.unlock();
-                break;
-            }
-            var newer = server.pending;
-            server.pending = server.pending_spare;
-            server.pending.clearRetainingCapacity();
-            server.pending_spare = .empty;
-            server.pending_mutex.unlock();
-            items.appendSlice(galloc, newer.items) catch {};
-            newer.clearRetainingCapacity();
-            server.pending_mutex.lock();
-            if (server.pending_spare.capacity == 0) server.pending_spare = newer else newer.deinit(galloc);
-            server.pending_mutex.unlock();
-        }
-    } else {
-        items.clearRetainingCapacity();
-        server.pending_mutex.lock();
-        if (server.pending_spare.capacity == 0) server.pending_spare = items else items.deinit(galloc);
-        server.pending_mutex.unlock();
-    }
+    const first_leftover = if (consumed < items.items.len) items.items[consumed] else null;
+    returnPending(server, items, consumed);
     if (count == 0 and first_leftover != null) {
         return -@as(i64, @intCast(4 + first_leftover.?.serializedLen()));
     }
     std.mem.writeInt(u32, o[0..4], count, .little);
     return @intCast(written);
+}
+
+/// Pointer-dispatch poll (prototype, opt-in): write fixed 96-byte
+/// descriptors instead of copying payloads into a poll buffer.
+/// Layout: kind u8 @0, flags u8 @1, id u64 @8, then five
+/// {ptr u64, len u32, pad u32} slices @16/32/48/64/80 for
+/// method/target/peer/head/body. Dedupe flags match the serialized
+/// lane (bit2 head, bit3 target, bit4 peer, bit6 method; omitted
+/// slices have ptr/len 0). HTTP slices stay valid while the item is
+/// inflight (the loop does not read the conn until the response is
+/// written); JS copies an unread body at batch end, same contract
+/// as the serialized lane. WS items are held in ptr_ws and released
+/// at the next pointer poll. Returns descriptor count.
+pub export fn yatta_server_poll_ptrs(handle: i64, out: ?[*]u8, cap_desc: usize) i64 {
+    const server = getServer(handle) orelse return -1;
+    server.coarse_ms.store(std.Io.Clock.real.now(server.io).toMilliseconds(), .monotonic);
+    const o = out orelse return -1;
+    if (cap_desc == 0) return -1;
+    for (server.ptr_ws.items) |item| server.releaseItem(item);
+    server.ptr_ws.clearRetainingCapacity();
+    const items = takePending(server);
+    const take = @min(@min(items.items.len, cap_desc), 512);
+    // Reserve WS hold space up front: if this fails, nothing was
+    // dispatched and every item goes back untouched.
+    server.ptr_ws.ensureTotalCapacity(galloc, take) catch {
+        returnPending(server, items, 0);
+        return -1;
+    };
+    var prev_a: []u8 = &.{};
+    var prev_b: []u8 = &.{};
+    var prev_c: []u8 = &.{};
+    var prev_head: []u8 = &.{};
+    var have_prev = false;
+    for (items.items[0..take], 0..) |item, i| {
+        const omit_a = have_prev and item.kind == .http and std.mem.eql(u8, item.a, prev_a);
+        const omit_b = have_prev and item.kind == .http and std.mem.eql(u8, item.b, prev_b);
+        const omit_c = have_prev and item.kind == .http and std.mem.eql(u8, item.c, prev_c);
+        const omit_head = have_prev and item.kind == .http and std.mem.eql(u8, item.head, prev_head);
+        const d = o[i * 96 .. i * 96 + 96];
+        // No memset: JS reads only kind/flags/id and non-omitted
+        // slice ptr/len (body len always written, even when 0).
+        d[0] = @intFromEnum(item.kind);
+        d[1] = item.flags | (if (omit_head) @as(u8, 4) else 0) |
+            (if (omit_b) @as(u8, 8) else 0) | (if (omit_c) @as(u8, 16) else 0) |
+            (if (item.kind == .http and item.keep_alive) @as(u8, 32) else 0) |
+            (if (omit_a) @as(u8, 64) else 0);
+        std.mem.writeInt(u64, d[8..16], item.id, .little);
+        const slices = [5][]u8{ item.a, item.b, item.c, item.head, item.body };
+        const omits = [5]bool{ omit_a, omit_b, omit_c, omit_head, false };
+        for (slices, omits, 0..) |part, omit, slot| {
+            if (omit) continue;
+            const base = 16 + slot * 16;
+            std.mem.writeInt(u32, d[base + 8 ..][0..4], @intCast(part.len), .little);
+            if (part.len == 0) continue;
+            std.mem.writeInt(u64, d[base..][0..8], @intFromPtr(part.ptr), .little);
+        }
+        if (item.kind == .http) {
+            prev_a = item.a;
+            prev_b = item.b;
+            prev_c = item.c;
+            prev_head = item.head;
+            have_prev = true;
+        } else {
+            server.ptr_ws.appendAssumeCapacity(item);
+        }
+    }
+    returnPending(server, items, take);
+    return @intCast(take);
 }
 
 /// Like yatta_server_poll, but waits up to timeout_ms for work via
@@ -4530,8 +4617,7 @@ fn batchUs() u32 {
     return clamped;
 }
 
-pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeout_ms: u32) i64 {
-    const server = getServer(handle) orelse return -1;
+fn waitForBatch(server: *Server, timeout_ms: u32) void {
     // Batch accumulation: returning on the first item gave ~4-item
     // batches at c=1000 (37k poll/dispatch/flush cycles per 150k
     // requests). Wait briefly for the batch to fill to 64; the
@@ -4568,7 +4654,7 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
                 if (now_len > 0) waited = 0;
             }
         }
-        return yatta_server_poll(handle, out, cap);
+        return;
     }
     var waited_us: u32 = 0;
     while (!server.stopping.load(.acquire)) {
@@ -4597,7 +4683,19 @@ pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeo
             if (now_len == 0) break; // timeout with no work
         }
     }
+    return;
+}
+
+pub export fn yatta_server_poll_wait(handle: i64, out: ?[*]u8, cap: usize, timeout_ms: u32) i64 {
+    const server = getServer(handle) orelse return -1;
+    waitForBatch(server, timeout_ms);
     return yatta_server_poll(handle, out, cap);
+}
+
+pub export fn yatta_server_poll_wait_ptrs(handle: i64, out: ?[*]u8, cap_desc: usize, timeout_ms: u32) i64 {
+    const server = getServer(handle) orelse return -1;
+    waitForBatch(server, timeout_ms);
+    return yatta_server_poll_ptrs(handle, out, cap_desc);
 }
 
 /// Batch responses: u32 count; per response id u64, status u16,

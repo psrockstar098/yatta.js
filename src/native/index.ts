@@ -126,6 +126,7 @@ interface ZigLib {
   yatta_server_stop(handle: bigint, force: number): number;
   yatta_server_poll(handle: bigint, out: Uint8Array, cap: bigint): bigint;
   yatta_server_poll_wait(handle: bigint, out: Uint8Array, cap: bigint, timeoutMs: number): bigint;
+  yatta_server_poll_wait_ptrs(handle: bigint, out: Uint8Array, capDesc: bigint, timeoutMs: number): bigint;
   yatta_server_respond(handle: bigint, data: Uint8Array, len: bigint): bigint;
   yatta_server_chunk(handle: bigint, id: bigint, data: Uint8Array, len: bigint, final: number): number;
   yatta_server_ws_send(handle: bigint, id: bigint, opcode: number, data: Uint8Array, len: bigint): number;
@@ -220,6 +221,7 @@ function loadZig(): ZigLib | null {
       yatta_server_stop: { args: [FFIType.i64, FFIType.u32], returns: FFIType.i32 },
       yatta_server_poll: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_server_poll_wait: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
+      yatta_server_poll_wait_ptrs: { args: [FFIType.i64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i64 },
       yatta_server_respond: { args: [FFIType.i64, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
       yatta_server_chunk: { args: [FFIType.i64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u32], returns: FFIType.i32 },
       yatta_server_ws_send: { args: [FFIType.i64, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },

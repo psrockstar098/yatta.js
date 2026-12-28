@@ -30,6 +30,6 @@ self.onmessage = async (event: MessageEvent) => {
   const lib = zigSymbols();
   if (!lib) throw new Error("Zig native library unavailable in handler worker");
   // Constructor starts the poll/dispatch loop for this worker.
-  new NativeServerImpl(lib, BigInt(handle), port, hostname, { fetch });
+  new NativeServerImpl(lib, BigInt(handle), port, hostname, { fetch, pointerDispatch: false });
   self.postMessage({ ready: true });
 };

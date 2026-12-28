@@ -6,6 +6,14 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Added — native pointer-dispatch prototype (opt-in)
+- `pointerDispatch: true` / `YATTA_NATIVE_POINTER_DISPATCH=1`:
+  Zig writes 96-byte descriptors pointing at request slices
+  instead of copying payloads into the serialized poll buffer;
+  JS views slices in place. Big bench median of 5: parity on
+  GET, echo/CPU/RSS/p99 lose vs serialized — stays opt-in,
+  serialized remains default. Ignored with `handlerWorkers`.
+
 ### Improved — native dynamic lane: micro-hop removal
 - Sync dispatch batches no longer pay two microtask hops or a
   redundant flush microtask (async-pending tracking); duplicate

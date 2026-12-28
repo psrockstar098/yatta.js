@@ -8,7 +8,7 @@ import { nativeServe } from "../src/native/server";
 const mode = process.argv[2];
 
 if (mode === "server") {
-  const lane = process.argv[3]; // bun | native | fast
+  const lane = process.argv[3]; // bun | native | fast | pointer
   const server = nativeServe({
     port: 0,
     hostname: "127.0.0.1",
@@ -20,6 +20,7 @@ if (mode === "server") {
         }
       : {}),
     workers: Number(process.env.WORKERS ?? 32),
+    ...(lane === "pointer" ? { pointerDispatch: true } : {}),
     ...(lane === "fast"
       ? {
           fastRoutes: {
