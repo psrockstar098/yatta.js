@@ -6,6 +6,23 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: batch 256 + conn shrink
+- Dispatch batch target 128→256 (swept 64/128/256/512
+  alternating on the big bench; 256 best c=1000/echo/CPU,
+  512 hurt echo p50), Conn inline read buffer 512→256B,
+  peer_len/idle/loop indices narrowed, idle (>2s) loop
+  connections drop retained out/head/render/key buffers and
+  grown read buffers (1s scan cadence) so held sockets track
+  live state. Flush/GC/batch-window knob sweeps measured
+  noise; defaults kept. Big bench median of 3 alternating,
+  0 errors, VM shared/noisy: dynamic 36.3k/34.7k rps
+  c=1000/2000, echo 33.1k, p99 69.3/88.9/53.1ms, idle
+  3,000 served 0.15s, CPU 5.02s, RSS 49.3MB; Bun.serve
+  36.8k/36.1k/36.0k, p99 67.6/79.2/45.7ms, idle 0.15s,
+  CPU 5.00s, RSS 41.6MB. Honest score ~0.92-0.99x
+  throughput, CPU/idle parity, RSS/p99 still lose.
+  1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: batch accumulation + solo locks
 - Real batch accumulation after the first epoll wave
   (microsecond `epoll_pwait2` deadline, default 200µs via

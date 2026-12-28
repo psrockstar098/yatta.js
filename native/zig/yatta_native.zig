@@ -1880,8 +1880,8 @@ const Conn = struct {
     rend: usize = 0,
     head_acc: std.ArrayList(u8) = .empty,
     peer_buf: [48]u8 = undefined,
-    peer_len: usize = 0,
-    idle_index: i64 = -1, // position in io thread idle_list (O(1) remove)
+    peer_len: u8 = 0,
+    idle_index: i32 = -1, // position in io thread idle_list (O(1) remove)
     requests: u32 = 0,
     quantum: u32 = 0,
     registered: bool = false,
@@ -1897,14 +1897,14 @@ const Conn = struct {
     close_after: bool = false,
     dead: bool = false, // peer gone / closing; loop destroys
     done_queued: std.atomic.Value(bool) = .init(false),
-    loop_index: i64 = -1,
+    loop_index: i32 = -1,
     fast_route: ?*FastRoute = null, // exact-route cache; pattern == key
     fast_table: usize = 0,
     render_buf: std.ArrayList(u8) = .empty, // template/cache response build
     key_buf: std.ArrayList(u8) = .empty, // cache key build
     // Inline buffer last: untouched tail pages stay out of RSS
     // for idle connections (3000-conn bench).
-    rbuf_storage: [512]u8 = undefined,
+    rbuf_storage: [256]u8 = undefined,
 
     fn retain(self: *Conn) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -2407,7 +2407,7 @@ fn handleConn(server: *Server, conn: *Conn) void {
         server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
         server.streams_mutex.unlock();
         const peer = peerString(conn.stream, &conn.peer_buf);
-        conn.peer_len = peer.len;
+        conn.peer_len = @intCast(peer.len);
         conn.registered = true;
     }
     if (server.tls) |cfg| {
@@ -3002,6 +3002,7 @@ const Loop = struct {
     done_local: std.ArrayList(*Conn) = .empty,
     earliest_ms: i64 = std.math.maxInt(i64),
     last_trim_ms: i64 = 0,
+    last_scan_ms: i64 = 0,
 
     fn wake(self: *Loop) void {
         if (builtin.os.tag != .linux) return;
@@ -3889,7 +3890,7 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                             server.streams_mutex.unlock();
                         }
                         const peer = peerString(conn.stream, &conn.peer_buf);
-                        conn.peer_len = peer.len;
+                        conn.peer_len = @intCast(peer.len);
                         conn.registered = true;
                         conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
                         // TCP_NODELAY set on the listen socket is
@@ -3939,7 +3940,10 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
         // Idle expiry, gated on earliest deadline.
         const now = std.Io.Clock.real.now(server.io).toMilliseconds();
         server.coarse_ms.store(now, .monotonic);
-        if (now - loop.earliest_ms > @as(i64, @intCast(server.idle_ms))) {
+        if ((now - loop.earliest_ms > @as(i64, @intCast(server.idle_ms))) or
+            (now - loop.earliest_ms > 2000 and now - loop.last_scan_ms > 1000))
+        {
+            loop.last_scan_ms = now;
             loop.earliest_ms = std.math.maxInt(i64);
             var i: usize = 0;
             while (i < loop.conns.items.len) {
@@ -3954,6 +3958,26 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                 {
                     loopDestroy(loop, conn); // swap-removes at i
                 } else {
+                    // Idle >2s: drop retained per-conn buffers so
+                    // thousands of held sockets track live state,
+                    // not their historical peak (realloc on reuse).
+                    if (conn.waiting == null and conn.stream_item == null and
+                        now - conn.last_active_ms > 2000)
+                    {
+                        if (conn.out.capacity > 0 and conn.out_off >= conn.out.items.len) {
+                            conn.out.clearAndFree(galloc);
+                            conn.out_off = 0;
+                        }
+                        if (conn.head_acc.capacity > 0) conn.head_acc.clearAndFree(galloc);
+                        if (conn.render_buf.capacity > 0) conn.render_buf.clearAndFree(galloc);
+                        if (conn.key_buf.capacity > 0) conn.key_buf.clearAndFree(galloc);
+                        if (conn.rbuf.ptr != &conn.rbuf_storage and conn.rstart >= conn.rend) {
+                            galloc.free(conn.rbuf);
+                            conn.rbuf = &conn.rbuf_storage;
+                            conn.rstart = 0;
+                            conn.rend = 0;
+                        }
+                    }
                     if (conn.last_active_ms < loop.earliest_ms) loop.earliest_ms = conn.last_active_ms;
                     i += 1;
                 }
@@ -4213,7 +4237,7 @@ fn acceptorMain(server: *Server) void {
                 server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
                 server.streams_mutex.unlock();
                 const peer = peerString(conn.stream, &conn.peer_buf);
-                conn.peer_len = peer.len;
+                conn.peer_len = @intCast(peer.len);
                 conn.registered = true;
                 conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
                 const one_q: c_int = 1;
@@ -4735,7 +4759,7 @@ fn batchTarget() usize {
     const cached = batch_target_cached.load(.monotonic);
     if (cached != 0) return cached;
     const v = std.c.getenv("YATTA_NATIVE_BATCH");
-    const parsed: usize = if (v) |p| std.fmt.parseInt(usize, std.mem.span(p), 10) catch 128 else 128;
+    const parsed: usize = if (v) |p| std.fmt.parseInt(usize, std.mem.span(p), 10) catch 256 else 256;
     const clamped = std.math.clamp(parsed, 1, 512);
     batch_target_cached.store(clamped, .monotonic);
     return clamped;
