@@ -509,6 +509,23 @@ throughput on the big bench, still losing CPU and RSS; the
   Honest score ~0.89-1.03x throughput (VM-noisy), CPU/RSS/p99
   still lose. 1-2x in all is NOT claimed; loop continues.
 
+- **Item-recycle + manual-parse loop wave (2026-12-28).**
+  Loop-local item recycling (slot kept, generation bumped,
+  cached for next acquire: no release-list append, pool mutex,
+  slot free-list or pool pop per request), manual single-pass
+  `parseHead` (split-iterator layers gone, same semantics),
+  direct slot-cell clear on the done path, cached JS dispatch
+  `Uint32Array` view. Swept and kept defaults: flush-every
+  0/8/32/64, batch 32/64/256/512, GC cadence 0/1000, and
+  handlerWorkers 2/3 (29.3k/28.4k c=1000, CPU 7.1/7.5s, RSS
+  69.5/78.5MB — worse on this VM). Big bench median of 3
+  alternating, 0 errors: dynamic 36.2k/35.2k rps c=1000/2000,
+  echo 35.3k, p99 68.0/84.3/51.2ms, idle 3,000 served 0.13s,
+  CPU 5.17s, RSS 51.3MB; Bun.serve 37.8k/35.6k/34.3k, p99
+  65.6/82.6/47.4ms, idle 0.12s, CPU 4.99s, RSS 41.9MB.
+  Honest score ~0.96-1.03x throughput, CPU/RSS/p99 still lose.
+  1-2x in all is NOT claimed; loop continues.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

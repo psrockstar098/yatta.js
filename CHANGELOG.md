@@ -6,6 +6,22 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: item-recycle + manual parse
+- Loop-local item recycling (slot kept, generation bumped,
+  cached for next acquire — no release-list append, pool
+  mutex, slot free-list or pool pop per request), manual
+  single-pass head parse (same semantics, split-iterator
+  layers gone), direct slot-cell clear on the done path,
+  cached JS dispatch `Uint32Array` view. Flush/batch/GC
+  sweeps and handlerWorkers 2/3 measured worse or noise;
+  defaults kept. Big bench median of 3 alternating, 0
+  errors: dynamic 36.2k/35.2k rps c=1000/2000, echo 35.3k,
+  p99 68.0/84.3/51.2ms, idle 3,000 served 0.13s, CPU
+  5.17s, RSS 51.3MB; Bun.serve 37.8k/35.6k/34.3k, p99
+  65.6/82.6/47.4ms, idle 0.12s, CPU 4.99s, RSS 41.9MB.
+  Honest score ~0.96-1.03x throughput, CPU/RSS/p99 still
+  lose. 1-2x in all NOT reached, loop continues.
+
 ### Improved — native dynamic lane: syscall-trim loop
 - `accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)` on Linux (accepted
   sockets born nonblocking; fcntl GETFL+SETFL pair per

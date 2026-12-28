@@ -302,6 +302,10 @@ export class NativeServerImpl implements NativeServer {
   private running = true;
   private pollBuf = new Uint8Array(64 * 1024);
   private pollCap = 65536n;
+  // Cached u32 view over pollBuf for dispatch (rebuilt only when
+  // the buffer is replaced on grow/shrink).
+  private poll32: Uint32Array | null = null;
+  private poll32Buf: Uint8Array | null = null;
   // Mid-batch flush: responses queued early in a dispatch batch
   // otherwise wait for every later handler in the batch. Flushing
   // every N sync responses bounds that tail (queueResponse already
@@ -547,7 +551,12 @@ export class NativeServerImpl implements NativeServer {
 
   private dispatch(buf: Uint8Array, len: number): void {
     this.inDispatch = true;
-    const u32 = new Uint32Array(buf.buffer, buf.byteOffset, len >> 2);
+    if (this.poll32Buf !== buf) {
+      this.poll32 = new Uint32Array(buf.buffer, buf.byteOffset, buf.length >> 2);
+      this.poll32Buf = buf;
+    }
+    const u32 = this.poll32!;
+    const flushEvery = this.flushEvery;
     const count = u32[0]!;
     let off = 4;
     // Batch-local dedupe mirrors the Zig poll serializer: flags
@@ -598,7 +607,7 @@ export class NativeServerImpl implements NativeServer {
       // (which resumes connections in Zig) cannot invalidate the
       // rest of this batch. Pointer descriptors view conn buffers
       // directly, so that lane keeps batch-end flush.
-      if (this.flushEvery > 0 && this.respCount >= this.flushEvery) this.flushResponses();
+      if (flushEvery > 0 && this.respCount >= flushEvery) this.flushResponses();
     }
     for (const r of this.dispatchBodies) {
       if (!r.bodyUsed) r._body = r._body.slice();

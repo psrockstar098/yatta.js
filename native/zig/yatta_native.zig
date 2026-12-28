@@ -1652,6 +1652,12 @@ const Server = struct {
         const item: *Item = @ptrFromInt(raw);
         if (item.id == id) cell.store(0, .release);
     }
+    /// Clear the slot cell for a known item (loop done path):
+    /// skips the id decode + item deref inflightRemove repeats.
+    fn inflightClearItem(self: *Server, item: *Item) void {
+        const cell = self.slotPtr(item.slot) orelse return;
+        if (cell.load(.acquire) == @intFromPtr(item)) cell.store(0, .release);
+    }
     /// Assign slot+gen+id. Caller holds item_pool_mutex.
     fn assignSlotLocked(self: *Server, item: *Item) bool {
         const slot = self.slot_free.pop() orelse blk: {
@@ -2131,12 +2137,21 @@ const HeadResult = struct {
 };
 
 fn parseHead(head: []u8, head_owned: bool) !HeadResult {
+    // Manual single-pass scan (splitScalar/splitSequence iterator
+    // layers cost per request on the loop lane). Semantics match
+    // the iterator version: extra spaces yield empty parts and
+    // fail the checks below, header lines without a colon are
+    // skipped, duplicate content-length keeps the last value.
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
     const line = head[0..line_end];
-    var parts = std.mem.splitScalar(u8, line, ' ');
-    const method = parts.next() orelse return error.BadRequest;
-    const target = parts.next() orelse return error.BadRequest;
-    const version = parts.next() orelse return error.BadRequest;
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return error.BadRequest;
+    const method = line[0..sp1];
+    const rest1 = line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, rest1, ' ') orelse return error.BadRequest;
+    const target = rest1[0..sp2];
+    const rest2 = rest1[sp2 + 1 ..];
+    const sp3 = std.mem.indexOfScalar(u8, rest2, ' ') orelse rest2.len;
+    const version = rest2[0..sp3];
     if (method.len == 0 or method.len > 32 or target.len == 0) return error.BadRequest;
     if (!std.mem.startsWith(u8, version, "HTTP/1.")) return error.BadRequest;
     const minor: u8 = if (version.len > 7) version[7] - '0' else 1;
@@ -2146,9 +2161,11 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     var upgrade_ws = false;
     var has_ws_key = false;
     var expect_continue = false;
-    var lines = std.mem.splitSequence(u8, head[line_end..], "\r\n");
-    _ = lines.next();
-    while (lines.next()) |hline| {
+    var pos: usize = if (line_end < head.len) line_end + 2 else head.len;
+    while (pos < head.len) {
+        const eol = std.mem.indexOfPos(u8, head, pos, "\r\n") orelse head.len;
+        const hline = head[pos..eol];
+        pos = if (eol < head.len) eol + 2 else head.len;
         if (hline.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, hline, ':') orelse continue;
         const name = std.mem.trim(u8, hline[0..colon], " \t");
@@ -3029,6 +3046,20 @@ const Loop = struct {
         return self.item_cache[self.item_cache_len];
     }
     fn releaseDeferred(self: *Loop, item: *Item) void {
+        // Loop-local recycle: keep the slot, bump the generation
+        // (stale ids fail the gen check), and cache for the next
+        // acquire. Skips release-list append + pool mutex + slot
+        // free-list + pool pop on the steady-state path.
+        if (item.slot_owned and self.item_cache_len < self.item_cache.len) {
+            item.reset();
+            item.gen +%= 1;
+            if (item.gen == 0) item.gen = 1;
+            item.id = (@as(u64, item.gen) << 32) | item.slot;
+            if (self.server.slotPtr(item.slot)) |cell| cell.store(@intFromPtr(item), .release);
+            self.item_cache[self.item_cache_len] = item;
+            self.item_cache_len += 1;
+            return;
+        }
         self.release_local.append(galloc, item) catch {
             self.server.releaseItem(item);
             return;
@@ -3313,7 +3344,7 @@ fn loopPumpStream(_: *Loop, conn: *Conn) void {
         if (final) {
             conn.out.appendSlice(galloc, "0\r\n\r\n") catch {};
             conn.stream_item = null;
-            server.inflightRemove(item.id);
+            server.inflightClearItem(item);
             // loopPumpStream has no loop param name; release direct.
             server.releaseItem(item);
         }
@@ -3331,7 +3362,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
     if (state == 0) return; // spurious wake; real respond re-queues
     conn.waiting = null;
     if (state == 2) { // aborted (force stop)
-        server.inflightRemove(item.id);
+        server.inflightClearItem(item);
         loop.releaseDeferred(item);
         conn.dead = true;
         return;
@@ -3391,7 +3422,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
         }
     }
     noteServed(server);
-    server.inflightRemove(item.id);
+    server.inflightClearItem(item);
     loop.releaseDeferred(item);
     if (!ok) conn.dead = true;
     if (close_after) conn.close_after = true;
