@@ -6,6 +6,15 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native lane speed/concurrency/bug-fix wave
+- Jobs are a binary heap (pop-due 20k: ~297ms → ~17ms), events a fixed
+  ring buffer, vector scores SIMD + multi-threaded, per-subsystem
+  locks instead of one global spinlock.
+- SHA-256/HMAC dispatch to the hardware lane; new `sha256Many` batch.
+- Fixes: job lost when output buffer too small, large cache values
+  reported as misses, expired cache entries leaked, borrowed-key map
+  corruption on OOM, negative Content-Length accepted.
+
 ### Added — native Zig + Drak + BEAT lane (`yatta.js/native`)
 - Prebuilt native binaries ship with Yatta — users install no Zig/Drak.
   Zig shared library via Bun FFI (linux/mac/windows, x64+arm64) plus a

@@ -30,6 +30,31 @@ pub export fn yatta_sha256(input: ?[*]const u8, len: usize, out: ?[*]u8) i32 {
     return 0;
 }
 
+/// Batch SHA-256: `count` inputs concatenated in `data`, each length
+/// in `lens` (u32 each), digests written back-to-back to `out`
+/// (count*32 bytes). One FFI call for many small hashes — the case
+/// where per-call overhead otherwise loses to JS.
+pub export fn yatta_sha256_many(
+    data: ?[*]const u8,
+    lens: ?[*]const u32,
+    count: usize,
+    out: ?[*]u8,
+) i32 {
+    const o = out orelse return -1;
+    if (count == 0) return 0;
+    const d = data orelse return -1;
+    const l = lens orelse return -1;
+    var offset: usize = 0;
+    for (0..count) |i| {
+        const len = l[i];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(d[offset .. offset + len], &digest, .{});
+        @memcpy(o[i * 32 .. i * 32 + 32], &digest);
+        offset += len;
+    }
+    return 0;
+}
+
 /// HMAC-SHA256, key + message -> out (32 bytes). JWT HS256 verify path.
 pub export fn yatta_hmac_sha256(
     key: ?[*]const u8,
@@ -55,7 +80,7 @@ pub export fn yatta_hmac_sha256(
 pub export fn yatta_json_count(input: ?[*]const u8, len: usize) i64 {
     if (len > 0 and input == null) return -1;
     const data: []const u8 = if (len == 0) &.{} else input.?[0..len];
-    var scanner = std.json.Scanner.initCompleteInput(std.heap.page_allocator, data);
+    var scanner = std.json.Scanner.initCompleteInput(std.heap.smp_allocator, data);
     defer scanner.deinit();
     var count: i64 = 0;
     var depth: i64 = 0;
@@ -98,21 +123,51 @@ pub export fn yatta_vector_scores(
     qnorm = @sqrt(qnorm);
     if (qnorm == 0) return -1;
     const inv: f32 = @floatCast(1.0 / qnorm);
-    for (0..count) |row| {
-        const vec = v[row * dim .. row * dim + dim];
-        // 4-wide unrolled dot; compiler vectorizes on ReleaseFast.
-        var acc: @Vector(4, f32) = @splat(0);
-        var i: usize = 0;
-        while (i + 4 <= dim) : (i += 4) {
-            const a: @Vector(4, f32) = q[i..][0..4].*;
-            const b: @Vector(4, f32) = vec[i..][0..4].*;
-            acc += a * b;
+    const ctx = VecCtx{ .q = q[0..dim], .v = v, .dim = dim, .out = o, .inv = inv };
+    // Parallelize big searches across cores; small ones stay inline
+    // (thread spawn would eat the win). Each thread writes disjoint
+    // output rows, inputs are read-only: no locks needed.
+    const work = count *| dim;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    if (work >= 1 << 20 and cpus > 1 and count >= 8) {
+        const nthreads = @min(cpus, 8);
+        var threads: [8]?std.Thread = @splat(null);
+        const chunk = (count + nthreads - 1) / nthreads;
+        for (0..nthreads) |t| {
+            const start = t * chunk;
+            if (start >= count) break;
+            const end = @min(count, start + chunk);
+            threads[t] = std.Thread.spawn(.{}, vecRange, .{ ctx, start, end }) catch null;
+            if (threads[t] == null) vecRange(ctx, start, end);
         }
-        var sum: f32 = @reduce(.Add, acc);
-        while (i < dim) : (i += 1) sum += q[i] * vec[i];
-        o[row] = sum * inv;
+        for (threads) |t| if (t) |th| th.join();
+    } else {
+        vecRange(ctx, 0, count);
     }
     return 0;
+}
+
+const VecCtx = struct { q: []const f32, v: [*]const f32, dim: usize, out: [*]f32, inv: f32 };
+
+fn vecRange(ctx: VecCtx, start: usize, end: usize) void {
+    const dim = ctx.dim;
+    for (start..end) |row| {
+        const vec = ctx.v[row * dim .. row * dim + dim];
+        // Two 8-wide accumulators break the FMA dependency chain.
+        var acc0: @Vector(8, f32) = @splat(0);
+        var acc1: @Vector(8, f32) = @splat(0);
+        var i: usize = 0;
+        while (i + 16 <= dim) : (i += 16) {
+            acc0 += @as(@Vector(8, f32), ctx.q[i..][0..8].*) * @as(@Vector(8, f32), vec[i..][0..8].*);
+            acc1 += @as(@Vector(8, f32), ctx.q[i + 8 ..][0..8].*) * @as(@Vector(8, f32), vec[i + 8 ..][0..8].*);
+        }
+        while (i + 8 <= dim) : (i += 8) {
+            acc0 += @as(@Vector(8, f32), ctx.q[i..][0..8].*) * @as(@Vector(8, f32), vec[i..][0..8].*);
+        }
+        var sum: f32 = @reduce(.Add, acc0 + acc1);
+        while (i < dim) : (i += 1) sum += ctx.q[i] * vec[i];
+        ctx.out[row] = sum * ctx.inv;
+    }
 }
 
 /// FNV-1a 64 checksum of a buffer (cache keys, dedupe, integrity tags).
@@ -247,19 +302,52 @@ fn addPemCerts(bundle: *std.crypto.Certificate.Bundle, alloc: std.mem.Allocator,
 const SpinMutex = struct {
     locked: std.atomic.Value(bool) = .init(false),
     fn lock(self: *SpinMutex) void {
-        while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
+        // Bounded spin, then yield: pure spinning starves the holder
+        // on few-core boxes and burns CPU under contention.
+        var spins: u32 = 0;
+        while (self.locked.swap(true, .acquire)) {
+            spins += 1;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+                spins = 0;
+            }
+        }
     }
     fn unlock(self: *SpinMutex) void {
         self.locked.store(false, .release);
     }
 };
-var state_mutex: SpinMutex = .{};
+// One lock per subsystem: cache traffic no longer blocks jobs, events,
+// metrics or reliability. (Was: a single global lock for everything.)
+var cache_mutex: SpinMutex = .{};
+var jobs_mutex: SpinMutex = .{};
+var events_mutex: SpinMutex = .{};
+var reliability_mutex: SpinMutex = .{};
+var metrics_mutex: SpinMutex = .{};
 const galloc = std.heap.smp_allocator;
 
 fn slice(ptr: ?[*]const u8, len: usize) ?[]const u8 {
     if (len == 0) return &.{};
     const p = ptr orelse return null;
     return p[0..len];
+}
+
+/// Get existing value ptr, or insert with an owned key copy.
+/// Single hash lookup. On OOM while duping the key, the just-inserted
+/// borrowed-key entry is removed again (the original code left the
+/// borrowed slice in the map, corrupting it when the caller freed it).
+fn getOrInsert(comptime V: type, map: *std.StringHashMapUnmanaged(V), key: []const u8, init: V) ?*V {
+    const gop = map.getOrPut(galloc, key) catch return null;
+    if (!gop.found_existing) {
+        gop.key_ptr.* = galloc.dupe(u8, key) catch {
+            _ = map.remove(key);
+            return null;
+        };
+        gop.value_ptr.* = init;
+    }
+    return gop.value_ptr;
 }
 
 fn writeOut(out: ?[*]u8, cap: usize, data: []const u8) i64 {
@@ -285,11 +373,14 @@ pub export fn yatta_route_match(
     var route_it = std.mem.splitScalar(u8, routes_s, '\n');
     var index: i64 = 0;
     while (route_it.next()) |pattern| : (index += 1) {
-        if (pattern.len == 0) continue;
         var params_buf: [4096]u8 = undefined;
         var params_len: usize = 0;
         if (matchPattern(pattern, path_s, &params_buf, &params_len)) {
-            _ = writeOut(out, out_cap, params_buf[0..params_len]);
+            // Params + NUL terminator so JS need not zero its buffer.
+            if (params_len + 1 > out_cap or out == null) return -4;
+            const rc = writeOut(out, out_cap, params_buf[0..params_len]);
+            if (rc < 0) return rc;
+            out.?[params_len] = 0;
             return index;
         }
     }
@@ -360,18 +451,17 @@ pub export fn yatta_cache_set(
 ) i32 {
     const k = slice(key, key_len) orelse return -1;
     const v = slice(value, value_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const key_copy = galloc.dupe(u8, k) catch return -2;
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
     const val_copy = galloc.dupe(u8, v) catch return -2;
-    const gop = cache_map.getOrPut(galloc, key_copy) catch return -2;
-    if (gop.found_existing) {
-        galloc.free(gop.value_ptr.value);
-        galloc.free(key_copy);
-    }
-    gop.value_ptr.* = .{
+    const entry = getOrInsert(CacheEntry, &cache_map, k, .{ .value = val_copy, .expires_at_ms = 0 }) orelse {
+        galloc.free(val_copy);
+        return -2;
+    };
+    if (entry.value.ptr != val_copy.ptr) galloc.free(entry.value);
+    entry.* = .{
         .value = val_copy,
-        .expires_at_ms = if (ttl_ms <= 0) std.math.maxInt(i64) else now_ms + ttl_ms,
+        .expires_at_ms = if (ttl_ms <= 0) std.math.maxInt(i64) else now_ms +| ttl_ms,
     };
     return 0;
 }
@@ -385,24 +475,30 @@ pub export fn yatta_cache_get(
     out_cap: usize,
 ) i64 {
     const k = slice(key, key_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
     const entry = cache_map.get(k) orelse {
         cache_misses += 1;
         return -1;
     };
     if (now_ms >= entry.expires_at_ms) {
+        // Evict on access: expired entries used to leak forever.
+        if (cache_map.fetchRemove(k)) |kv| {
+            galloc.free(kv.key);
+            galloc.free(kv.value.value);
+        }
         cache_misses += 1;
         return -1;
     }
+    if (entry.value.len > out_cap or out == null) return -4;
     cache_hits += 1;
     return writeOut(out, out_cap, entry.value);
 }
 
 pub export fn yatta_cache_del(key: ?[*]const u8, key_len: usize) i32 {
     const k = slice(key, key_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
     if (cache_map.fetchRemove(k)) |kv| {
         galloc.free(kv.key);
         galloc.free(kv.value.value);
@@ -413,57 +509,136 @@ pub export fn yatta_cache_del(key: ?[*]const u8, key_len: usize) i32 {
 
 /// Writes "hits misses size" text. Observability snapshot.
 pub export fn yatta_cache_stats(out: ?[*]u8, out_cap: usize) i64 {
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
+    // Sweep expired so reported size is live entries, not corpses.
+    const now_ms = std.Io.Clock.real.now(globalIo()).toMilliseconds();
+    var it = cache_map.iterator();
+    var dead: [256][]const u8 = undefined;
+    var dead_len: usize = 0;
+    while (it.next()) |e| {
+        if (now_ms >= e.value_ptr.expires_at_ms and dead_len < dead.len) {
+            dead[dead_len] = e.key_ptr.*;
+            dead_len += 1;
+        }
+    }
+    for (dead[0..dead_len]) |key| {
+        if (cache_map.fetchRemove(key)) |kv| {
+            galloc.free(kv.key);
+            galloc.free(kv.value.value);
+        }
+    }
     var buf: [128]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{d} {d} {d}", .{ cache_hits, cache_misses, cache_map.count() }) catch return -2;
     return writeOut(out, out_cap, text);
 }
 
-// --- Jobs: delay queue (min-heap by run_at) ---
+// --- Jobs: binary min-heap by (run_at, id) ---
+// Was: linear scan + orderedRemove per pop = O(n^2) drain.
+// Heap push/pop are O(log n); ties break by id (FIFO among equals).
 const Job = struct { id: u64, run_at_ms: i64, payload: []u8 };
 var jobs: std.ArrayList(Job) = .empty;
 var next_job_id: u64 = 1;
 
-pub export fn yatta_job_push(run_at_ms: i64, payload: ?[*]const u8, payload_len: usize) i64 {
-    const p = slice(payload, payload_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const copy = galloc.dupe(u8, p) catch return -2;
+fn jobLess(a: Job, b: Job) bool {
+    if (a.run_at_ms != b.run_at_ms) return a.run_at_ms < b.run_at_ms;
+    return a.id < b.id;
+}
+fn jobSiftUp(idx_in: usize) void {
+    var idx = idx_in;
+    while (idx > 0) {
+        const parent = (idx - 1) / 2;
+        if (!jobLess(jobs.items[idx], jobs.items[parent])) break;
+        std.mem.swap(Job, &jobs.items[idx], &jobs.items[parent]);
+        idx = parent;
+    }
+}
+fn jobSiftDown(idx_in: usize) void {
+    var idx = idx_in;
+    while (true) {
+        var smallest = idx;
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        if (left < jobs.items.len and jobLess(jobs.items[left], jobs.items[smallest])) smallest = left;
+        if (right < jobs.items.len and jobLess(jobs.items[right], jobs.items[smallest])) smallest = right;
+        if (smallest == idx) break;
+        std.mem.swap(Job, &jobs.items[idx], &jobs.items[smallest]);
+        idx = smallest;
+    }
+}
+fn jobPushLocked(run_at_ms: i64, payload: []const u8) i64 {
+    const copy = galloc.dupe(u8, payload) catch return -2;
     const id = next_job_id;
+    jobs.append(galloc, .{ .id = id, .run_at_ms = run_at_ms, .payload = copy }) catch {
+        galloc.free(copy);
+        return -2;
+    };
     next_job_id += 1;
-    jobs.append(galloc, .{ .id = id, .run_at_ms = run_at_ms, .payload = copy }) catch return -2;
+    jobSiftUp(jobs.items.len - 1);
     return @intCast(id);
 }
 
+pub export fn yatta_job_push(run_at_ms: i64, payload: ?[*]const u8, payload_len: usize) i64 {
+    const p = slice(payload, payload_len) orelse return -1;
+    jobs_mutex.lock();
+    defer jobs_mutex.unlock();
+    return jobPushLocked(run_at_ms, p);
+}
+
 /// Pop the earliest due job (run_at <= now). Writes payload, returns
-/// its length; -1 when nothing due. Job id written to id_out.
+/// its length; -1 when nothing due, -4 when out is too small (the
+/// job stays queued then — it used to be removed and lost).
+/// Job id written to id_out.
 pub export fn yatta_job_pop_due(now_ms: i64, out: ?[*]u8, out_cap: usize, id_out: ?*u64) i64 {
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    var best: ?usize = null;
-    for (jobs.items, 0..) |job, i| {
-        if (job.run_at_ms <= now_ms and (best == null or job.run_at_ms < jobs.items[best.?].run_at_ms))
-            best = i;
+    jobs_mutex.lock();
+    defer jobs_mutex.unlock();
+    if (jobs.items.len == 0) return -1;
+    const top = jobs.items[0];
+    if (top.run_at_ms > now_ms) return -1;
+    if (top.payload.len > out_cap or out == null) return -4;
+    const last = jobs.pop().?;
+    if (jobs.items.len > 0) {
+        jobs.items[0] = last;
+        jobSiftDown(0);
     }
-    const idx = best orelse return -1;
-    const job = jobs.orderedRemove(idx);
-    defer galloc.free(job.payload);
-    if (id_out) |p| p.* = job.id;
-    return writeOut(out, out_cap, job.payload);
+    defer galloc.free(top.payload);
+    if (id_out) |p| p.* = top.id;
+    return writeOut(out, out_cap, top.payload);
 }
 
 pub export fn yatta_job_count() i64 {
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    jobs_mutex.lock();
+    defer jobs_mutex.unlock();
     return @intCast(jobs.items.len);
 }
 
-// --- Events: ring buffer with sequence numbers ---
+// --- Events: fixed ring buffer with sequence numbers ---
+// Was: ArrayList + orderedRemove(0) per overflow = O(n) memmove on
+// every emit once full. Ring emit/poll are O(1)/O(returned).
 const Event = struct { seq: u64, topic: []u8, payload: []u8 };
-var events: std.ArrayList(Event) = .empty;
-var next_seq: u64 = 1;
 const max_events = 1024;
+var event_ring: [max_events]?Event = @splat(null);
+var event_head: usize = 0; // next write slot
+var event_len: usize = 0;
+var next_seq: u64 = 1;
+
+fn eventEmitLocked(topic: []const u8, payload: []const u8) i64 {
+    const topic_copy = galloc.dupe(u8, topic) catch return -2;
+    const payload_copy = galloc.dupe(u8, payload) catch {
+        galloc.free(topic_copy);
+        return -2;
+    };
+    if (event_ring[event_head]) |old| {
+        galloc.free(old.topic);
+        galloc.free(old.payload);
+    }
+    const seq = next_seq;
+    next_seq += 1;
+    event_ring[event_head] = .{ .seq = seq, .topic = topic_copy, .payload = payload_copy };
+    event_head = (event_head + 1) % max_events;
+    if (event_len < max_events) event_len += 1;
+    return @intCast(seq);
+}
 
 pub export fn yatta_event_emit(
     topic: ?[*]const u8,
@@ -473,40 +648,29 @@ pub export fn yatta_event_emit(
 ) i64 {
     const t = slice(topic, topic_len) orelse return -1;
     const p = slice(payload, payload_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const seq = next_seq;
-    next_seq += 1;
-    events.append(galloc, .{
-        .seq = seq,
-        .topic = galloc.dupe(u8, t) catch return -2,
-        .payload = galloc.dupe(u8, p) catch return -2,
-    }) catch return -2;
-    while (events.items.len > max_events) {
-        const old = events.orderedRemove(0);
-        galloc.free(old.topic);
-        galloc.free(old.payload);
-    }
-    return @intCast(seq);
+    events_mutex.lock();
+    defer events_mutex.unlock();
+    return eventEmitLocked(t, p);
 }
 
-/// Poll events with seq > since_seq. Writes "seq topic payload\n"
-/// lines, returns next cursor (last seq seen, or since_seq).
+/// Poll events with seq > since_seq, oldest first. Writes
+/// "seq topic payload\n" lines, returns bytes written. Lines that
+/// do not fit are left for the next poll (caller tracks last seq).
 pub export fn yatta_event_poll(since_seq: u64, out: ?[*]u8, out_cap: usize) i64 {
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    const o = out orelse return -1;
+    events_mutex.lock();
+    defer events_mutex.unlock();
     var written: usize = 0;
-    for (events.items) |event| {
+    const start = (event_head + max_events - event_len) % max_events;
+    for (0..event_len) |i| {
+        const event = event_ring[(start + i) % max_events].?;
         if (event.seq <= since_seq) continue;
         var line_buf: [8192]u8 = undefined;
         const line = std.fmt.bufPrint(&line_buf, "{d} {s} {s}\n", .{ event.seq, event.topic, event.payload }) catch continue;
         if (written + line.len > out_cap) break;
-        const o = out orelse return -1;
         @memcpy(o[written .. written + line.len], line);
         written += line.len;
     }
-    // Encode: cursor in high bits is fragile; caller reads lines and
-    // tracks last seq. Return bytes written; cursor via last line.
     return @intCast(written);
 }
 
@@ -522,14 +686,10 @@ pub export fn yatta_rate_allow(
     now_ms: i64,
 ) i32 {
     const k = slice(key, key_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const gop = buckets.getOrPut(galloc, k) catch return -2;
-    if (!gop.found_existing) {
-        gop.key_ptr.* = galloc.dupe(u8, k) catch return -2;
-        gop.value_ptr.* = .{ .tokens = capacity, .updated_ms = now_ms };
-    }
-    const bucket = gop.value_ptr;
+    if (!(capacity >= 0) or !(refill_per_sec >= 0)) return -1; // rejects NaN too
+    reliability_mutex.lock();
+    defer reliability_mutex.unlock();
+    const bucket = getOrInsert(Bucket, &buckets, k, .{ .tokens = capacity, .updated_ms = now_ms }) orelse return -2;
     const elapsed_sec = @as(f64, @floatFromInt(@max(now_ms - bucket.updated_ms, 0))) / 1000.0;
     bucket.tokens = @min(capacity, bucket.tokens + elapsed_sec * refill_per_sec);
     bucket.updated_ms = now_ms;
@@ -552,8 +712,8 @@ pub export fn yatta_breaker_allow(
     now_ms: i64,
 ) i32 {
     const n = slice(name, name_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    reliability_mutex.lock();
+    defer reliability_mutex.unlock();
     const breaker = breakers.get(n) orelse return 1;
     if (breaker.failures < threshold) return 1;
     return if (now_ms - breaker.opened_at_ms >= cooldown_ms) 1 else 0;
@@ -567,29 +727,25 @@ pub export fn yatta_breaker_record(
     now_ms: i64,
 ) i32 {
     const n = slice(name, name_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const gop = breakers.getOrPut(galloc, n) catch return -2;
-    if (!gop.found_existing) {
-        gop.key_ptr.* = galloc.dupe(u8, n) catch return -2;
-        gop.value_ptr.* = .{ .failures = 0, .opened_at_ms = 0 };
-    }
+    reliability_mutex.lock();
+    defer reliability_mutex.unlock();
+    const breaker = getOrInsert(Breaker, &breakers, n, .{ .failures = 0, .opened_at_ms = 0 }) orelse return -2;
     if (success != 0) {
-        gop.value_ptr.failures = 0;
+        breaker.failures = 0;
     } else {
-        gop.value_ptr.failures += 1;
-        if (gop.value_ptr.failures >= threshold)
-            gop.value_ptr.opened_at_ms = now_ms;
+        breaker.failures += 1;
+        if (breaker.failures >= threshold)
+            breaker.opened_at_ms = now_ms;
     }
-    return @intCast(gop.value_ptr.failures);
+    return @intCast(breaker.failures);
 }
 
 /// Exponential backoff with deterministic jitter (seeded, testable).
 pub export fn yatta_backoff_ms(attempt: u32, base_ms: i64, cap_ms: i64, seed: u64) i64 {
-    var delay: i64 = base_ms;
+    if (base_ms <= 0 or cap_ms <= 0) return 0;
+    var delay: i64 = @min(base_ms, cap_ms);
     var i: u32 = 0;
-    while (i < attempt and delay < cap_ms) : (i += 1) delay *= 2;
-    delay = @min(delay, cap_ms);
+    while (i < attempt and delay < cap_ms) : (i += 1) delay = @min(delay *| 2, cap_ms);
     var x = seed ^ (@as(u64, attempt) *% 0x9e3779b97f4a7c15);
     x ^= x >> 33;
     x *%= 0xff51afd7ed558ccd;
@@ -605,34 +761,25 @@ var histograms: std.StringHashMapUnmanaged(Histogram) = .empty;
 
 pub export fn yatta_metric_inc(name: ?[*]const u8, name_len: usize, delta: i64) i64 {
     const n = slice(name, name_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const gop = counters.getOrPut(galloc, n) catch return -2;
-    if (!gop.found_existing) {
-        gop.key_ptr.* = galloc.dupe(u8, n) catch return -2;
-        gop.value_ptr.* = 0;
-    }
-    gop.value_ptr.* += delta;
-    return gop.value_ptr.*;
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
+    const counter = getOrInsert(i64, &counters, n, 0) orelse return -2;
+    counter.* += delta;
+    return counter.*;
 }
 
 pub export fn yatta_metric_get(name: ?[*]const u8, name_len: usize) i64 {
     const n = slice(name, name_len) orelse return 0;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
     return counters.get(n) orelse 0;
 }
 
 pub export fn yatta_histogram_observe(name: ?[*]const u8, name_len: usize, value: f64) i32 {
     const n = slice(name, name_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
-    const gop = histograms.getOrPut(galloc, n) catch return -2;
-    if (!gop.found_existing) {
-        gop.key_ptr.* = galloc.dupe(u8, n) catch return -2;
-        gop.value_ptr.* = .{ .count = 0, .sum = 0, .min = value, .max = value };
-    }
-    const h = gop.value_ptr;
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
+    const h = getOrInsert(Histogram, &histograms, n, .{ .count = 0, .sum = 0, .min = value, .max = value }) orelse return -2;
     h.count += 1;
     h.sum += value;
     h.min = @min(h.min, value);
@@ -648,8 +795,8 @@ pub export fn yatta_histogram_snapshot(
     out_cap: usize,
 ) i64 {
     const n = slice(name, name_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
     const h = histograms.get(n) orelse return -1;
     var buf: [256]u8 = undefined;
     const avg = if (h.count > 0) h.sum / @as(f64, @floatFromInt(h.count)) else 0;
@@ -684,10 +831,12 @@ pub export fn yatta_http_parse(
         var line = rest[0..end];
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len == 0) break;
+        if (std.mem.indexOfScalar(u8, line, ':') == null) return -1;
         header_count += 1;
         if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
             const value = std.mem.trim(u8, line["content-length:".len..], " \t");
             content_length = std.fmt.parseInt(i64, value, 10) catch return -1;
+            if (content_length < 0) return -1;
         }
         if (end >= rest.len) break;
     }
@@ -709,8 +858,8 @@ pub export fn yatta_cache_get_many(
 ) i64 {
     const ks = slice(keys, keys_len) orelse return -1;
     const o = out orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
     var written: usize = 0;
     var it = std.mem.splitScalar(u8, ks, '\n');
     while (it.next()) |key| {
@@ -740,8 +889,8 @@ pub export fn yatta_cache_set_many(
     now_ms: i64,
 ) i64 {
     const ps = slice(pairs, pairs_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    cache_mutex.lock();
+    defer cache_mutex.unlock();
     var count: i64 = 0;
     var it = std.mem.splitScalar(u8, ps, '\n');
     while (it.next()) |line| {
@@ -749,16 +898,15 @@ pub export fn yatta_cache_set_many(
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
         const key = line[0..tab];
         const value = line[tab + 1 ..];
-        const key_copy = galloc.dupe(u8, key) catch return -2;
         const val_copy = galloc.dupe(u8, value) catch return -2;
-        const gop = cache_map.getOrPut(galloc, key_copy) catch return -2;
-        if (gop.found_existing) {
-            galloc.free(gop.value_ptr.value);
-            galloc.free(key_copy);
-        }
-        gop.value_ptr.* = .{
+        const entry = getOrInsert(CacheEntry, &cache_map, key, .{ .value = val_copy, .expires_at_ms = 0 }) orelse {
+            galloc.free(val_copy);
+            return -2;
+        };
+        if (entry.value.ptr != val_copy.ptr) galloc.free(entry.value);
+        entry.* = .{
             .value = val_copy,
-            .expires_at_ms = if (ttl_ms <= 0) std.math.maxInt(i64) else now_ms + ttl_ms,
+            .expires_at_ms = if (ttl_ms <= 0) std.math.maxInt(i64) else now_ms +| ttl_ms,
         };
         count += 1;
     }
@@ -772,18 +920,14 @@ pub export fn yatta_metric_inc_many(
     delta: i64,
 ) i64 {
     const ns = slice(names, names_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    metrics_mutex.lock();
+    defer metrics_mutex.unlock();
     var count: i64 = 0;
     var it = std.mem.splitScalar(u8, ns, '\n');
     while (it.next()) |name| {
         if (name.len == 0) continue;
-        const gop = counters.getOrPut(galloc, name) catch return -2;
-        if (!gop.found_existing) {
-            gop.key_ptr.* = galloc.dupe(u8, name) catch return -2;
-            gop.value_ptr.* = 0;
-        }
-        gop.value_ptr.* += delta;
+        const counter = getOrInsert(i64, &counters, name, 0) orelse return -2;
+        counter.* += delta;
         count += 1;
     }
     return count;
@@ -796,16 +940,15 @@ pub export fn yatta_job_push_many(
     payloads_len: usize,
 ) i64 {
     const ps = slice(payloads, payloads_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    jobs_mutex.lock();
+    defer jobs_mutex.unlock();
+    // Reserve once: batch push used to grow the list repeatedly.
+    jobs.ensureUnusedCapacity(galloc, std.mem.count(u8, ps, "\n") + 1) catch return -2;
     var count: i64 = 0;
     var it = std.mem.splitScalar(u8, ps, '\n');
     while (it.next()) |payload| {
         if (payload.len == 0) continue;
-        const copy = galloc.dupe(u8, payload) catch return -2;
-        const id = next_job_id;
-        next_job_id += 1;
-        jobs.append(galloc, .{ .id = id, .run_at_ms = run_at_ms, .payload = copy }) catch return -2;
+        if (jobPushLocked(run_at_ms, payload) < 0) return -2;
         count += 1;
     }
     return count;
@@ -817,26 +960,16 @@ pub export fn yatta_event_emit_many(
     lines_len: usize,
 ) i64 {
     const ls = slice(lines, lines_len) orelse return -1;
-    state_mutex.lock();
-    defer state_mutex.unlock();
+    events_mutex.lock();
+    defer events_mutex.unlock();
     var last: i64 = -1;
     var it = std.mem.splitScalar(u8, ls, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
         const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
-        const seq = next_seq;
-        next_seq += 1;
-        events.append(galloc, .{
-            .seq = seq,
-            .topic = galloc.dupe(u8, line[0..tab]) catch return -2,
-            .payload = galloc.dupe(u8, line[tab + 1 ..]) catch return -2,
-        }) catch return -2;
-        last = @intCast(seq);
-    }
-    while (events.items.len > max_events) {
-        const old = events.orderedRemove(0);
-        galloc.free(old.topic);
-        galloc.free(old.payload);
+        const seq = eventEmitLocked(line[0..tab], line[tab + 1 ..]);
+        if (seq < 0) return seq;
+        last = seq;
     }
     return last;
 }

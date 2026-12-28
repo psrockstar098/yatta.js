@@ -17,6 +17,8 @@ import {
   jsonCount,
   nativeStatus,
   sha256,
+  sha256Many,
+  nativeBatch,
   vectorScores,
 } from "../native/index";
 
@@ -244,5 +246,48 @@ describe("yatta native", () => {
     } finally {
       proc.kill();
     }
+  });
+
+  test("sha256Many matches single hashes", () => {
+    const items = ["a", "hello world", "x".repeat(5000), ""];
+    expect(sha256Many(items)).toEqual(items.map((i) => sha256(i)));
+  });
+
+  test("jobs pop in run-at order at scale (heap)", () => {
+    const base = Date.now() - 100_000;
+    for (let i = 0; i < 2000; i++) nativeJobs.push(base + (2000 - i), `heap-${2000 - i}`);
+    let last = 0;
+    for (let i = 0; i < 2000; i++) {
+      const job = nativeJobs.popDue(base + 10_000);
+      expect(job).not.toBeNull();
+      const n = Number(job!.payload.slice(5));
+      expect(n).toBeGreaterThan(last);
+      last = n;
+    }
+  });
+
+  test("large cache value and job payload survive (buffer grow)", () => {
+    const big = "y".repeat(200_000);
+    nativeCache.set("big-value", big, 60_000);
+    expect(nativeCache.get("big-value")).toBe(big);
+    nativeJobs.push(Date.now() - 1, big);
+    expect(nativeJobs.popDue()?.payload).toBe(big);
+    const many = nativeBatch.cacheGetMany(["big-value", "missing-key"]);
+    expect(many[0]).toBe(big);
+    expect(many[1]).toBeNull();
+  });
+
+  test("events ring keeps newest, poll ordered", () => {
+    let seq = 0;
+    for (let i = 0; i < 1100; i++) seq = nativeEvents.emit("ring.test", `e${i}`);
+    const events = nativeEvents.poll(seq - 10);
+    expect(events.length).toBe(10);
+    expect(events[9]!.payload).toBe("e1099");
+    for (let i = 1; i < events.length; i++) expect(events[i]!.seq).toBe(events[i - 1]!.seq + 1);
+  });
+
+  test("httpParse rejects negative content-length and colon-less header", () => {
+    expect(httpParse("POST /x HTTP/1.1\r\nContent-Length: -5\r\n\r\n")).toBeNull();
+    expect(httpParse("GET /x HTTP/1.1\r\nBadHeader\r\n\r\n")).toBeNull();
   });
 });

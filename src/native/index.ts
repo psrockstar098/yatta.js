@@ -57,6 +57,7 @@ interface ZigLib {
   yatta_abi_version(): number;
   yatta_noop(x: bigint): bigint;
   yatta_sha256(input: Uint8Array, len: bigint, out: Uint8Array): number;
+  yatta_sha256_many(data: Uint8Array, lens: Uint32Array, count: bigint, out: Uint8Array): number;
   yatta_hmac_sha256(
     key: Uint8Array,
     keyLen: bigint,
@@ -149,6 +150,7 @@ function loadZig(): ZigLib | null {
       yatta_abi_version: { args: [], returns: FFIType.u32 },
       yatta_noop: { args: [FFIType.i64], returns: FFIType.i64 },
       yatta_sha256: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+      yatta_sha256_many: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       yatta_hmac_sha256: {
         args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
         returns: FFIType.i32,
@@ -236,31 +238,47 @@ export function nativeAvailable(): boolean {
 }
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 function bytes(data: Uint8Array | string): Uint8Array {
   return typeof data === "string" ? encoder.encode(data) : data;
 }
 
-/** SHA-256 digest (32 bytes). Native when available, JS otherwise. */
+/**
+ * SHA-256 digest (32 bytes). Dispatches to the fastest lane:
+ * node:crypto uses hardware SHA extensions and beats the Zig FFI
+ * call for single hashes (measured); `sha256Many` is the native
+ * batch lane for many small hashes in one FFI call.
+ */
 export function sha256(data: Uint8Array | string): Uint8Array {
-  const input = bytes(data);
+  return new Uint8Array(createHash("sha256").update(bytes(data)).digest());
+}
+
+/** Batch SHA-256: one native FFI call for many inputs. */
+export function sha256Many(items: (Uint8Array | string)[]): Uint8Array[] {
   const lib = loadZig();
-  if (lib) {
-    const out = new Uint8Array(32);
-    if (lib.yatta_sha256(input, BigInt(input.length), out) === 0) return out;
+  if (lib && items.length > 1) {
+    const parts = items.map(bytes);
+    const total = parts.reduce((n, part) => n + part.length, 0);
+    const data = new Uint8Array(total);
+    const lens = new Uint32Array(parts.length);
+    let offset = 0;
+    parts.forEach((part, i) => {
+      data.set(part, offset);
+      lens[i] = part.length;
+      offset += part.length;
+    });
+    const out = new Uint8Array(parts.length * 32);
+    if (lib.yatta_sha256_many(data, lens, BigInt(parts.length), out) === 0) {
+      return parts.map((_, i) => out.slice(i * 32, i * 32 + 32));
+    }
   }
-  return new Uint8Array(createHash("sha256").update(input).digest());
+  return items.map((item) => sha256(item));
 }
 
 /** HMAC-SHA256 (32 bytes) — JWT HS256 verify path. */
 export function hmacSha256(key: Uint8Array | string, msg: Uint8Array | string): Uint8Array {
-  const k = bytes(key);
-  const m = bytes(msg);
-  const lib = loadZig();
-  if (lib) {
-    const out = new Uint8Array(32);
-    if (lib.yatta_hmac_sha256(k, BigInt(k.length), m, BigInt(m.length), out) === 0) return out;
-  }
-  return new Uint8Array(createHmac("sha256", k).update(m).digest());
+  // Same dispatch as sha256: hardware lane wins single calls.
+  return new Uint8Array(createHmac("sha256", bytes(key)).update(bytes(msg)).digest());
 }
 
 /**
@@ -273,7 +291,7 @@ export function jsonCount(data: Uint8Array | string): number {
   const lib = loadZig();
   if (lib) return Number(lib.yatta_json_count(input, BigInt(input.length)));
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(input));
+    const parsed = JSON.parse(decoder.decode(input));
     let count = 0;
     const walk = (v: unknown): void => {
       count += 1;
@@ -390,7 +408,7 @@ export async function beatPipeline(
       BigInt(out.length),
     );
     if (written >= 0n) {
-      return new TextDecoder().decode(out.subarray(0, Number(written))).trimEnd().split("\n");
+      return decoder.decode(out.subarray(0, Number(written))).trimEnd().split("\n");
     }
     if (mode() === "required") throw new Error(`beatPipeline native failed: ${written}`);
   }
@@ -406,7 +424,7 @@ export async function beatPipeline(
           socket.write(payload);
         },
         data(socket, data) {
-          buffer += new TextDecoder().decode(data);
+          buffer += decoder.decode(data);
           let idx: number;
           while ((idx = buffer.indexOf("\n")) >= 0) {
             lines.push(buffer.slice(0, idx).replace(/\r$/, ""));
@@ -460,7 +478,7 @@ export async function httpsGet(url: string, options?: { caPem?: string }): Promi
     if (rc >= 0n) {
       return {
         status: statusOut[0]!,
-        body: new TextDecoder().decode(out.subarray(0, Number(rc))),
+        body: decoder.decode(out.subarray(0, Number(rc))),
         native: true,
       };
     }
@@ -477,24 +495,46 @@ export async function httpsGet(url: string, options?: { caPem?: string }): Promi
 // BEAT-backed variants (beat*) give the shared multi-process version.
 // ---------------------------------------------------------------------
 
-const nowMs = () => BigInt(Date.now());
-const encCache = new Map<string, Uint8Array>();
+let lastMs = 0;
+let lastMsBig = 0n;
+const nowMs = (): bigint => {
+  const now = Date.now();
+  if (now !== lastMs) {
+    lastMs = now;
+    lastMsBig = BigInt(now);
+  }
+  return lastMsBig;
+};
+const encCache = new Map<string, [Uint8Array, bigint]>();
 function enc(s: string): Uint8Array {
-  // Hot names/keys repeat constantly; encoding them per call eats the
-  // native win. Bounded cache, cleared when full.
+  return encPair(s)[0];
+}
+/** Encoded bytes + cached BigInt length (BigInt() per FFI call adds up). */
+function encPair(s: string): [Uint8Array, bigint] {
   let hit = encCache.get(s);
   if (!hit) {
     if (encCache.size > 4096) encCache.clear();
-    hit = encoder.encode(s);
+    const encoded = encoder.encode(s);
+    hit = [encoded, BigInt(encoded.length)];
     if (s.length <= 256) encCache.set(s, hit);
   }
   return hit;
 }
+const smallBigints = new Map<number, bigint>();
+function big(n: number): bigint {
+  let hit = smallBigints.get(n);
+  if (hit === undefined) {
+    hit = BigInt(n);
+    if (smallBigints.size < 1024) smallBigints.set(n, hit);
+  }
+  return hit;
+}
+const routeBytesCache = new WeakMap<string[], Uint8Array>();
 const out64k = new Uint8Array(64 * 1024);
 const out256k = new Uint8Array(256 * 1024);
 const out4k = new Uint8Array(4096);
 function dec(buf: Uint8Array, len: number): string {
-  return new TextDecoder().decode(buf.subarray(0, len));
+  return decoder.decode(buf.subarray(0, len));
 }
 
 /** Match path against route patterns (":param", "*"). First match wins. */
@@ -504,14 +544,17 @@ export function routeMatch(
 ): { index: number; params: Record<string, string> } | null {
   const lib = loadZig();
   if (lib) {
-    const routesBytes = enc(routes.join("\n"));
-    const pathBytes = enc(path);
+    let routesBytes = routeBytesCache.get(routes);
+    if (!routesBytes) {
+      routesBytes = encoder.encode(routes.join("\n"));
+      routeBytesCache.set(routes, routesBytes);
+    }
+    const [pathBytes, pathLen] = encPair(path);
     const out = out4k;
-    out.fill(0);
     const index = lib.yatta_route_match(
-      routesBytes, BigInt(routesBytes.length),
-      pathBytes, BigInt(pathBytes.length),
-      out, BigInt(out.length),
+      routesBytes, big(routesBytes.length),
+      pathBytes, pathLen,
+      out, big(out.length),
     );
     if (index < 0n) return null;
     const params: Record<string, string> = {};
@@ -570,9 +613,15 @@ export const nativeCache = {
   get(key: string): string | null {
     const lib = loadZig();
     if (lib) {
-      const k = enc(key);
-      const out = out64k;
-      const len = lib.yatta_cache_get(k, BigInt(k.length), nowMs(), out, BigInt(out.length));
+      const [k, kLen] = encPair(key);
+      let out: Uint8Array = out64k;
+      let len = lib.yatta_cache_get(k, kLen, nowMs(), out, big(out.length));
+      if (len === -4n) {
+        // Value bigger than the shared buffer: grow and retry
+        // (used to silently report a miss).
+        out = new Uint8Array(4 * 1024 * 1024);
+        len = lib.yatta_cache_get(k, kLen, nowMs(), out, big(out.length));
+      }
       return len < 0n ? null : dec(out, Number(len));
     }
     const entry = jsCache.get(key);
@@ -614,9 +663,13 @@ export const nativeJobs = {
   popDue(now = Date.now()): { id: number; payload: string } | null {
     const lib = loadZig();
     if (lib) {
-      const out = out64k;
       const idOut = new BigUint64Array(1);
-      const len = lib.yatta_job_pop_due(BigInt(now), out, BigInt(out.length), idOut);
+      let out: Uint8Array = out64k;
+      let len = lib.yatta_job_pop_due(big(now), out, big(out.length), idOut);
+      if (len === -4n) {
+        out = new Uint8Array(4 * 1024 * 1024);
+        len = lib.yatta_job_pop_due(big(now), out, big(out.length), idOut);
+      }
       return len < 0n ? null : { id: Number(idOut[0]), payload: dec(out, Number(len)) };
     }
     let best = -1;
@@ -670,8 +723,8 @@ export const reliability = {
   rateAllow(key: string, capacity: number, refillPerSec: number): boolean {
     const lib = loadZig();
     if (lib) {
-      const k = enc(key);
-      return lib.yatta_rate_allow(k, BigInt(k.length), capacity, refillPerSec, nowMs()) === 1;
+      const [k, kLen] = encPair(key);
+      return lib.yatta_rate_allow(k, kLen, capacity, refillPerSec, nowMs()) === 1;
     }
     const now = Date.now();
     const bucket = jsBuckets.get(key) ?? { tokens: capacity, updated: now };
@@ -719,8 +772,8 @@ export const observability = {
   inc(name: string, delta = 1): number {
     const lib = loadZig();
     if (lib) {
-      const n = enc(name);
-      return Number(lib.yatta_metric_inc(n, BigInt(n.length), BigInt(delta)));
+      const [n, nLen] = encPair(name);
+      return Number(lib.yatta_metric_inc(n, nLen, big(delta)));
     }
     const value = (jsCounters.get(name) ?? 0) + delta;
     jsCounters.set(name, value);
@@ -737,8 +790,8 @@ export const observability = {
   observe(name: string, value: number): void {
     const lib = loadZig();
     if (lib) {
-      const n = enc(name);
-      lib.yatta_histogram_observe(n, BigInt(n.length), value);
+      const [n, nLen] = encPair(name);
+      lib.yatta_histogram_observe(n, nLen, value);
       return;
     }
     const h = jsHistograms.get(name) ?? { count: 0, sum: 0, min: value, max: value };
@@ -779,9 +832,12 @@ export function httpParse(head: string): {
   let headerCount = 0, contentLength = 0;
   for (const line of lines.slice(1)) {
     if (!line) break;
+    if (!line.includes(":")) return null;
     headerCount++;
-    if (line.toLowerCase().startsWith("content-length:"))
-      contentLength = Number(line.slice(15).trim()) || 0;
+    if (line.toLowerCase().startsWith("content-length:")) {
+      contentLength = Number(line.slice(15).trim());
+      if (!Number.isInteger(contentLength) || contentLength < 0) return null;
+    }
   }
   return { method, path, headerCount, contentLength };
 }
@@ -839,8 +895,12 @@ export const nativeBatch = {
     const lib = loadZig();
     if (lib) {
       const k = enc(keys.join("\n"));
-      const out = out256k;
-      const len = lib.yatta_cache_get_many(k, BigInt(k.length), nowMs(), out, BigInt(out.length));
+      let out: Uint8Array = out256k;
+      let len = lib.yatta_cache_get_many(k, big(k.length), nowMs(), out, big(out.length));
+      if (len === -4n) {
+        out = new Uint8Array(8 * 1024 * 1024);
+        len = lib.yatta_cache_get_many(k, big(k.length), nowMs(), out, big(out.length));
+      }
       if (len >= 0n) {
         const lines = dec(out, Number(len)).split("\n");
         return keys.map((_, i) => (lines[i] ? lines[i]! : null));

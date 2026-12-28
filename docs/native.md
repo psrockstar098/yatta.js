@@ -105,7 +105,8 @@ one path at a time with benchmarks. Claiming otherwise would be fake.
 
 | Function | Native | JS twin |
 |---|---|---|
-| `sha256`, `hmacSha256` | Zig std crypto | node:crypto |
+| `sha256`, `hmacSha256` | node:crypto hardware lane (fastest single call, measured) | same |
+| `sha256Many` | Zig batch, one FFI call for many hashes | per-item node:crypto |
 | `jsonCount` | Zig JSON scanner (no allocation of objects) | JSON.parse + walk |
 | `vectorScores` | Zig SIMD dot products | JS loop |
 | `checksum` | Zig FNV-1a; Drak helper proves the Drak lane | JS loop |
@@ -126,19 +127,24 @@ Native wins heavy/scale work; JS wins single tiny in-process ops
 (FFI overhead) — that is why batch APIs exist and core paths migrate
 only where measured:
 
-- Route match 20k (100 routes): 622ms → 371ms (1.7x)
-- Jobs pop-due 20k: 841ms → 277ms (3.0x)
-- JSON validate+count 2k×76KiB: 2000ms → 730ms (2.7x)
-- Vector scores 20×(100k×384): 1405ms → 435ms (3.2x)
-- Checksum 200×1MiB: 24464ms → 339ms (72x)
-- Parallel workers (vectors+checksum): 1 worker 5358ms → 561ms (9.5x);
-  4 workers 4853ms → 835ms (5.8x; VM CPU caps scaling)
-- Memory RSS after suite: 423MB → 243MB. CPU total: 32.0s → 5.3s.
+- Route match 20k (100 routes): 588ms → ~165ms (3.6x)
+- Jobs pop-due 20k: 829ms → ~17ms (binary heap; was O(n²) scan)
+- Events emit 20k: 54ms native v1 → ~20ms (fixed ring buffer)
+- JSON validate+count 2k×76KiB: 2334ms → ~590ms (4.0x)
+- Vector scores 20×(100k×384): 1467ms → ~360ms (SIMD + threads)
+- Checksum 200×1MiB: 23439ms → ~350ms (67x)
+- SHA-256 2k×64KiB: 788ms native v1 → ~490ms (hardware dispatch)
+- Parallel workers (vectors+checksum): 1 worker 5767ms → ~505ms;
+  4 workers 5494ms → ~927ms (VM CPU caps scaling)
+- Memory RSS after suite: 423MB → ~245MB. CPU total: 31.1s → ~4.0s.
 - BEAT pipeline: 1000 SETs in 11.5ms via native client (BEAT-shaped
   server; real beat-zig binary SIGILLs on this VM's current CPU).
-- Loses honestly: single cache/metric/event/rate ops (JS Map ~2-5x
-  faster than one FFI call), SHA-256 (node:crypto hardware path),
-  batch string-join overhead eats batch wins for tiny values.
+- Loses honestly: single tiny cache/metric/event/rate ops — a JS Map
+  in-process still beats one FFI call (~2-5x). Use the batch APIs
+  (`nativeBatch.*`, `nativeBatch.*`) for many small ops; that is where
+  native wins. (`sha256Many` exists too, but on hardware-SHA CPUs
+  the per-item hardware lane still wins — measured 21ms vs 33ms/10k.) Per-subsystem locks mean cache traffic no longer
+  blocks jobs/events/metrics under concurrency.
 
 ## Roadmap
 
