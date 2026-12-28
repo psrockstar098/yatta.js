@@ -217,13 +217,13 @@ Object.defineProperties(LightRequest.prototype, {
   text: {
     value(this: any): Promise<string> {
       this.bodyUsed = true;
-      return Promise.resolve(Buffer.from(this._body.buffer, this._body.byteOffset, this._body.byteLength).toString());
+      return Promise.resolve(decoder.decode(this._body));
     },
   },
   json: {
     value(this: any): Promise<any> {
       this.bodyUsed = true;
-      return Promise.resolve(JSON.parse(Buffer.from(this._body.buffer, this._body.byteOffset, this._body.byteLength).toString()));
+      return Promise.resolve(JSON.parse(decoder.decode(this._body)));
     },
   },
   arrayBuffer: {
@@ -874,9 +874,10 @@ export class NativeServerImpl implements NativeServer {
   // the same lane as sync handlers.
   private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean): boolean {
     if (!this.rawOk) return false;
-    const hcount = (res.headers as any).count as number | undefined;
+    const hdrs = res.headers;
+    const hcount = (hdrs as any).count as number | undefined;
     if (hcount !== 0 && hcount !== 1) return false;
-    const ct = hcount === 1 ? res.headers.get("content-type") : null;
+    const ct = hcount === 1 ? hdrs.get("content-type") : null;
     if (hcount === 1 && !ct) return false;
     let head = "";
     if (ct) {

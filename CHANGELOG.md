@@ -6,6 +6,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: body decode + headers getter
+- LightRequest `text()`/`json()` decode via the shared
+  TextDecoder instead of a Buffer view + toString (measured
+  faster on 1KB bodies), and inline finish reads `res.headers`
+  once for count + content-type. Big bench under heavy shared
+  VM load (absolutes are a floor, ratios are the signal),
+  alternating rounds, 0 errors: dynamic 13.3k/12.7k rps
+  c=1000, 12.5k/13.5k c=2000, echo 12.2k/12.2k, CPU
+  5.59/5.66s, RSS 47.6/48.0MB, idle 3,000 served 0.30/0.42s;
+  Bun.serve 13.9k/13.2k, 13.2k/11.9k, echo 12.0k/10.7k, CPU
+  5.88/5.83s, RSS 41.4/40.5MB, idle 0.42/0.48s. Native wins
+  echo/CPU/idle, c=1000 slightly behind, RSS still loses
+  ~6-7MB. 1-2x in all NOT reached; loop continues.
+
 ### Improved — native dynamic lane: id-word dispatch + content-type shortcut
 - Request ids now travel as the two u32 words Zig already
   serializes, end to end (dispatch -> handler -> response
