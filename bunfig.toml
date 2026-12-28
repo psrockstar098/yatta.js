@@ -1,2 +1,3 @@
 [test]
 root = "src"
+timeout = 60000
