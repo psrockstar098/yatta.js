@@ -6,6 +6,34 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: single-thread loop, light Request, raw responses
+- Single-thread mode (default on Linux plain HTTP,
+  `singleThread: false` / `YATTA_NATIVE_SINGLE=0` restores loop
+  threads; forced off with `handlerWorkers`): the JS thread
+  drives the Zig epoll loop itself, Bun-style — no loop thread,
+  eventfd or futex hops; responses write inline from the JS
+  response buffer with no copy.
+- Light Request: prototype-chained twin (`instanceof Request`
+  holds) with plain url/method fields, private Headers copy
+  materialized only on first access, body reads from buffered
+  bytes (copy deferred until batch end if still unread);
+  `clone()` returns a real Request for forwarding (`fetch(req)`
+  needs internal slots — documented in code).
+- Raw prebuilt responses: JS builds head+body contiguous
+  (single-entry cache for repeated identical responses), Zig
+  does one `write()`; TLS and cache-route lanes keep the
+  classic split head/body path. `Bun.peek` synchronous body
+  extraction, numeric HTTP ids (no BigInt on the hot path),
+  adaptive batch accumulation, TCP_NODELAY per accepted
+  socket, kernel socket-buffer autotuning restored.
+- Big bench (100k c=1000, 100k c=2000, echo 50k c=500, 3,000
+  idle; median of 3 alternating, 0 errors, noisy VM): dynamic
+  32.5k/30.5k/28.8k rps vs Bun.serve 35.2k/33.1k/30.1k
+  (~0.92-0.96x, up from ~0.84-0.91x), CPU 5.96s vs 5.32s,
+  RSS ~58MB vs ~42MB, p99 and idle-serve still lose. Dynamic
+  lane improved, 1-2x in all is NOT reached and not claimed;
+  iteration continues.
+
 ### Added — native template + response-cache routes (handler execution in Zig, opt-in)
 - `fastRoutes` keys may be patterns (`GET /users/:id`,
   `GET /files/*`). `template:` renders in Zig per hit

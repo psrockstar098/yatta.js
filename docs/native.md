@@ -389,6 +389,24 @@ Yatta's generic shape:
   in Zig shipped as opt-in template/cache routes (above,
   ~0.98-1.27x of Bun on the big bench).
 
+- **Single-thread + light Request + raw response wave
+  (2026-12-28).** The JS thread now drives the Zig epoll loop
+  itself on Linux plain HTTP (default; `singleThread: false`
+  restores loop threads, `handlerWorkers` forces loop threads),
+  so there is no loop thread/eventfd/futex hop and responses
+  write inline from the JS buffer. Handlers receive a light
+  Request twin (`instanceof Request` holds; Headers copy only
+  on first access; body copy deferred if unread at batch end;
+  `clone()` for `fetch()` forwarding). JS prebuilds raw
+  head+body responses (repeated identical responses copy cached
+  bytes) and Zig does one `write()`; TLS/cache lanes keep the
+  split path. Big bench median-of-3 alternating, 0 errors:
+  dynamic 32.5k/30.5k rps c=1000/2000, echo 28.8k, CPU 5.96s,
+  RSS ~58MB; Bun.serve 35.2k/33.1k/30.1k, CPU 5.32s, RSS
+  ~42MB. Honest score: ~0.92-0.96x throughput (up from
+  ~0.84-0.91x), still losing CPU/RSS/p99/idle-serve. 1-2x in
+  all on the arbitrary-JS dynamic lane is not claimed.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
