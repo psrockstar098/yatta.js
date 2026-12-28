@@ -411,6 +411,14 @@ async function bootstrap() {
        * fully into memory, an endpoint that accepts an upload turns a large request
        * into an out-of-memory crash instead of a rejected one.
        */
+      // Liveness probe served from prebuilt Zig bytes (never
+      // touches JS/runtime); readiness stays dynamic in fetch.
+      fastRoutes: {
+        "GET /healthz": {
+          body: HEALTHZ_BODY,
+          headers: HEALTHZ_HEADERS,
+        },
+      },
       idleTimeout: env.IDLE_TIMEOUT_SEC ?? 255,
       maxRequestBodySize: env.MAX_REQUEST_BODY_BYTES ?? 10 * 1024 * 1024,
 

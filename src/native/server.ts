@@ -311,7 +311,7 @@ class NativeServerImpl implements NativeServer {
       // synchronously by the event handler.
       const body = buf.subarray(off, off + bodyLen); off += bodyLen;
       if (kind === 1) {
-        void this.handleHttp(id, flags!, internMethod(a), this.decodeCached(b, "target"), this.decodeCached(c, "peer"), head, body);
+        this.handleHttp(id, flags!, internMethod(a), this.decodeCached(b, "target"), this.decodeCached(c, "peer"), head, body);
       } else {
         this.handleWsEvent(kind!, flags!, id, body);
       }
@@ -351,7 +351,10 @@ class NativeServerImpl implements NativeServer {
     }
   }
 
-  private async handleHttp(
+  // Not async: async-function layers allocate a promise per request
+  // on the hot path. Sync handlers complete synchronously; async
+  // handlers chain with .then exactly once.
+  private handleHttp(
     id: bigint,
     flags: number,
     method: string,
@@ -359,7 +362,7 @@ class NativeServerImpl implements NativeServer {
     peer: string,
     headBytes: Uint8Array,
     body: Uint8Array,
-  ): Promise<void> {
+  ): void {
     const isTls = (flags & 1) !== 0;
     const isUpgrade = (flags & 2) !== 0;
     let cached =
@@ -417,19 +420,39 @@ class NativeServerImpl implements NativeServer {
     if (isUpgrade) {
       (req as any).__yattaUpgrade = { id, data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
     }
-    let res: Response | undefined;
+    let maybe: Response | Promise<Response> | undefined;
     try {
-      const maybe = this.opts.fetch(req, this);
-      // Sync fast path: a handler that returns a Response directly
-      // skips a microtask turn per request.
-      res = maybe instanceof Response || maybe === undefined ? maybe : await maybe;
+      maybe = this.opts.fetch(req, this);
     } catch (err) {
-      res = this.opts.error
+      maybe = this.opts.error
         ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
         : Response.json({ error: "Internal Server Error" }, { status: 500 });
       if (!this.opts.error) logError("[native-server:error]", err);
     }
-    const upgrade = this.upgrades.get(req);
+    if (maybe !== undefined && !(maybe instanceof Response)) {
+      maybe.then(
+        (res) => this.finishHttp(id, isUpgrade, req, peer, res),
+        (err) => {
+          const res = this.opts.error
+            ? this.opts.error(err instanceof Error ? err : new Error(String(err)))
+            : Response.json({ error: "Internal Server Error" }, { status: 500 });
+          if (!this.opts.error) logError("[native-server:error]", err);
+          this.finishHttp(id, isUpgrade, req, peer, res);
+        },
+      );
+      return;
+    }
+    this.finishHttp(id, isUpgrade, req, peer, maybe);
+  }
+
+  private finishHttp(
+    id: bigint,
+    isUpgrade: boolean,
+    req: Request,
+    peer: string,
+    res: Response | undefined,
+  ): void {
+    const upgrade = isUpgrade ? this.upgrades.get(req) : undefined;
     if (upgrade) {
       const accept = createHash("sha1").update(upgrade.key + WS_GUID).digest("base64");
       let head = `upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}`;
@@ -455,15 +478,19 @@ class NativeServerImpl implements NativeServer {
       this.queueResponse(id, 404, "content-type: text/plain", encoder.encode("not found"), 0);
       return;
     }
-    await this.sendResponse(id, res);
+    this.sendResponse(id, res);
   }
 
-  private async sendResponse(id: bigint, res: Response): Promise<void> {
+  private singleHeadCache = new Map<string, string>();
+
+  private sendResponse(id: bigint, res: Response): void {
     const headLines: string[] = [];
     let contentType = "";
     let declared = 0;
     let hasSetCookie = false;
+    let headerCount = 0;
     res.headers.forEach((value, name) => {
+      headerCount++;
       if (name === "content-type") contentType = value;
       else if (name === "content-length") declared = Number(value) || 0;
       else if (name === "set-cookie") hasSetCookie = true;
@@ -482,7 +509,18 @@ class NativeServerImpl implements NativeServer {
       headLines.push(...filtered);
       for (const cookie of setCookies) headLines.push(`set-cookie: ${cookie}`);
     }
-    const head = headLines.join("\r\n");
+    let head: string;
+    if (headerCount === 1 && contentType && headLines.length === 1) {
+      // The overwhelmingly common shape (Response.json / text):
+      // one content-type header, cached head string.
+      head = this.singleHeadCache.get(contentType) ?? "";
+      if (!head) {
+        head = `content-type: ${contentType}`;
+        if (this.singleHeadCache.size < 64) this.singleHeadCache.set(contentType, head);
+      }
+    } else {
+      head = headLines.join("\r\n");
+    }
     const wantStream =
       res.body !== null &&
       (contentType.includes("text/event-stream") ||
@@ -493,12 +531,30 @@ class NativeServerImpl implements NativeServer {
       return;
     }
     if (!wantStream) {
-      const body = new Uint8Array(await res.arrayBuffer());
-      this.queueResponse(id, res.status, head, body, 0);
+      // Text bodies: res.text() + encodeInto the response buffer
+      // beats arrayBuffer()+copy on Bun (measured ~1.75x).
+      if (
+        contentType.startsWith("text/") ||
+        contentType.startsWith("application/json")
+      ) {
+        const status = res.status;
+        void res.text().then((text) => this.queueResponseText(id, status, head, text));
+      } else {
+        const status = res.status;
+        void res.arrayBuffer().then((ab) =>
+          this.queueResponse(id, status, head, new Uint8Array(ab), 0),
+        );
+      }
       return;
     }
     this.queueResponse(id, res.status, head, new Uint8Array(0), 1);
-    const reader = res.body.getReader();
+    void this.pumpStream(id, res.body.getReader());
+  }
+
+  private async pumpStream(
+    id: bigint,
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+  ): Promise<void> {
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -556,6 +612,48 @@ class NativeServerImpl implements NativeServer {
     this.respBuf.set(headBytes, off + 20);
     this.respBuf.set(body, off + 20 + headBytes.length);
     this.respLen += recLen;
+    this.respCount += 1;
+    if (!this.flushScheduled) {
+      this.flushScheduled = true;
+      queueMicrotask(() => this.flushResponses());
+    }
+  }
+
+  private queueResponseText(id: bigint, status: number, head: string, text: string): void {
+    // Worst-case UTF-8 is 3 bytes per UTF-16 unit for BMP text
+    // (surrogate pairs: 4 bytes per 2 units), so reserve 3x and
+    // encode straight into the response buffer: no intermediate.
+    let headBytes = this.respHeadCache.get(head);
+    if (!headBytes) {
+      headBytes = encoder.encode(head);
+      if (head.length < 1024 && this.respHeadCache.size < 256)
+        this.respHeadCache.set(head, headBytes);
+    }
+    const maxBody = text.length * 3;
+    const recMax = 20 + headBytes.length + maxBody;
+    if (this.respLen + recMax > this.respBuf.length) {
+      if (this.respCount > 0) this.flushResponses();
+      if (4 + recMax > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
+        grown.set(this.respBuf.subarray(0, this.respLen));
+        this.respBuf = grown;
+        this.respView = new DataView(grown.buffer);
+      }
+    }
+    const off = this.respLen;
+    const bodyOff = off + 20 + headBytes.length;
+    const { written } = encoder.encodeInto(
+      text,
+      this.respBuf.subarray(bodyOff, bodyOff + maxBody),
+    );
+    const view = this.respView;
+    view.setBigUint64(off, id, true);
+    view.setUint16(off + 8, status, true);
+    this.respBuf[off + 10] = 0;
+    view.setUint32(off + 12, headBytes.length, true);
+    view.setUint32(off + 16, written, true);
+    this.respBuf.set(headBytes, off + 20);
+    this.respLen = bodyOff + written;
     this.respCount += 1;
     if (!this.flushScheduled) {
       this.flushScheduled = true;

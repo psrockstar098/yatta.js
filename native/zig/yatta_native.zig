@@ -1229,6 +1229,10 @@ const FastRoute = struct {
     head_keep: []u8,
     head_close: []u8,
     body: []u8,
+    // Contiguous head+body for one plain write() on the loop lane
+    // (writev iov processing per hit was measurable kernel time).
+    full_keep: []u8 = &.{},
+    full_close: []u8 = &.{},
 };
 
 const FastTable = struct {
@@ -1760,19 +1764,30 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         const colon = std.mem.indexOfScalar(u8, hline, ':') orelse continue;
         const name = std.mem.trim(u8, hline[0..colon], " \t");
         const value = std.mem.trim(u8, hline[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "connection")) {
-            if (containsIgnoreCase(value, "close")) keep_alive = false;
-            if (containsIgnoreCase(value, "keep-alive")) keep_alive = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            content_length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            chunked = containsIgnoreCase(value, "chunked");
-        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
-            upgrade_ws = std.ascii.eqlIgnoreCase(value, "websocket");
-        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
-            has_ws_key = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
-            expect_continue = std.ascii.eqlIgnoreCase(value, "100-continue");
+        // Length dispatch first: most headers (host, user-agent,
+        // accept...) match nothing and skip every comparison.
+        switch (name.len) {
+            10 => if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                if (containsIgnoreCase(value, "close")) keep_alive = false;
+                if (containsIgnoreCase(value, "keep-alive")) keep_alive = true;
+            },
+            14 => if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                content_length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
+            },
+            17 => {
+                if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                    chunked = containsIgnoreCase(value, "chunked");
+                } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+                    has_ws_key = true;
+                }
+            },
+            7 => if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+                upgrade_ws = std.ascii.eqlIgnoreCase(value, "websocket");
+            },
+            6 => if (std.ascii.eqlIgnoreCase(name, "expect")) {
+                expect_continue = std.ascii.eqlIgnoreCase(value, "100-continue");
+            },
+            else => {},
         }
     }
     return .{
@@ -2882,12 +2897,13 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     }
                 }
                 if (route) |r| {
-                    const head_bytes = if (hr.keep_alive) r.head_keep else r.head_close;
                     const is_head = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
-                    const ok = if (is_head or r.body.len == 0)
-                        loopWrite(loop, conn, head_bytes, &.{})
+                    const ok = if (is_head)
+                        loopWrite(loop, conn, if (hr.keep_alive) r.head_keep else r.head_close, &.{})
+                    else if (hr.keep_alive)
+                        loopWrite(loop, conn, r.full_keep, &.{})
                     else
-                        loopWrite(loop, conn, head_bytes, r.body);
+                        loopWrite(loop, conn, r.full_close, &.{});
                     noteServed(server);
                     conn.rstart += total;
                     if (conn.rstart >= conn.rend) {
@@ -3990,6 +4006,8 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
             .head_close = build.headBytes(status, head, body.len, true),
             .body = galloc.dupe(u8, body) catch &.{},
         };
+        route.full_keep = std.mem.concat(galloc, u8, &.{ route.head_keep, route.body }) catch &.{};
+        route.full_close = std.mem.concat(galloc, u8, &.{ route.head_close, route.body }) catch &.{};
         const key_copy = galloc.dupe(u8, key) catch break;
         table.map.put(galloc, key_copy, route) catch break;
         installed += 1;
