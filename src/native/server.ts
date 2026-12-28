@@ -300,7 +300,8 @@ export class NativeServerImpl implements NativeServer {
   private handle: bigint;
   private opts: NativeServeOptions;
   private running = true;
-  private pollBuf = new Uint8Array(256 * 1024);
+  private pollBuf = new Uint8Array(128 * 1024);
+  private pollCap = 131072n;
   // Pointer-dispatch descriptors: 512 x 96 bytes, reused per batch.
   private descBuf = new Uint8Array(512 * 96);
   private desc32 = new Uint32Array(this.descBuf.buffer);
@@ -316,6 +317,7 @@ export class NativeServerImpl implements NativeServer {
   // reset; async completions append between flushes.
   private respBuf = new Uint8Array(64 * 1024);
   private respView = new DataView(this.respBuf.buffer);
+  private resp32 = new Uint32Array(this.respBuf.buffer);
   private respLen = 4;
   private respCount = 0;
   private flushScheduled = false;
@@ -474,12 +476,12 @@ export class NativeServerImpl implements NativeServer {
       let n = Number(
         this.pointerDispatch
           ? this.lib.yatta_server_poll_wait_ptrs(this.handle, this.descBuf, 512n, 2)
-          : this.lib.yatta_server_poll_wait(this.handle, this.pollBuf, BigInt(this.pollBuf.length), 2),
+          : this.lib.yatta_server_poll_wait(this.handle, this.pollBuf, this.pollCap, 2),
       );
       if (this.prof) this.prof.pollMs += performance.now() - pt0;
       if (n < 0) {
         if (!this.pointerDispatch)
-          this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024));
+          this.pollBuf = new Uint8Array(Math.min(-n + 1024, 64 * 1024 * 1024)); this.pollCap = BigInt(this.pollBuf.length);
         continue;
       }
       if (this.pointerDispatch ? n === 0 : n <= 4) {
@@ -493,10 +495,10 @@ export class NativeServerImpl implements NativeServer {
           if (mem.heapUsed > 4 * 1024 * 1024 || mem.heapTotal > 8 * 1024 * 1024) {
             (globalThis as any).Bun?.gc?.(true);
           }
-          if (this.pollBuf.length > 65536) this.pollBuf = new Uint8Array(65536);
+          if (this.pollBuf.length > 65536) { this.pollBuf = new Uint8Array(65536); this.pollCap = 65536n; }
           if (this.respBuf.length > 65536 && this.respCount === 0) {
             this.respBuf = new Uint8Array(65536);
-            this.respView = new DataView(this.respBuf.buffer);
+            this.respView = new DataView(this.respBuf.buffer); this.resp32 = new Uint32Array(this.respBuf.buffer);
             this.respLen = 4;
           }
         }
@@ -530,8 +532,8 @@ export class NativeServerImpl implements NativeServer {
 
   private dispatch(buf: Uint8Array, len: number): void {
     this.inDispatch = true;
-    const view = new DataView(buf.buffer, buf.byteOffset, len);
-    const count = view.getUint32(0, true);
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset, len >> 2);
+    const count = u32[0]!;
     let off = 4;
     // Batch-local dedupe mirrors the Zig poll serializer: flags
     // bit2/3/4 mean head/target/peer identical to the previous
@@ -543,19 +545,20 @@ export class NativeServerImpl implements NativeServer {
     for (let i = 0; i < count; i++) {
       const kind = buf[off]!;
       const flags = buf[off + 1]!;
-      const aLen = view.getUint32(off + 10, true);
-      const bLen = view.getUint32(off + 14, true);
-      const cLen = view.getUint32(off + 18, true);
-      const headLen = view.getUint32(off + 22, true);
-      const bodyLen = view.getUint32(off + 26, true);
-      const aOff = off + 30;
+      const w = off >> 2;
+      const aLen = u32[w + 3]!;
+      const bLen = u32[w + 4]!;
+      const cLen = u32[w + 5]!;
+      const headLen = u32[w + 6]!;
+      const bodyLen = u32[w + 7]!;
+      const aOff = off + 32;
       const bOff = aOff + aLen;
       const cOff = bOff + bLen;
       const headOff = cOff + cLen;
       const bodyOff = headOff + headLen;
-      off = bodyOff + bodyLen;
+      off = (bodyOff + bodyLen + 3) & ~3;
       if (kind === 1) {
-        const id = view.getUint32(aOff - 28, true) + view.getUint32(aOff - 24, true) * 4294967296;
+        const id = u32[w + 1]! + u32[w + 2]! * 4294967296;
         const method = flags & 64 ? prevMethod : internMethod(buf, aOff, aLen);
         prevMethod = method;
         const target = flags & 8 ? prevTarget : this.decodeCached(buf.subarray(bOff, bOff + bLen), "target");
@@ -573,7 +576,7 @@ export class NativeServerImpl implements NativeServer {
           flags & 4 ? prevParsed : null,
         );
       } else {
-        const id = view.getBigUint64(aOff - 28, true);
+        const id = BigInt(u32[w + 1]!) + (BigInt(u32[w + 2]!) << 32n);
         this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
       }
     }
@@ -789,7 +792,8 @@ export class NativeServerImpl implements NativeServer {
       if (this.prof) this.prof.finishMs += performance.now() - profT2;
       return cached!;
     }
-    this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
+    if (!isUpgrade && maybe) this.sendResponse(id, maybe, (flags & 32) !== 0);
+    else this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
   }
@@ -984,26 +988,22 @@ export class NativeServerImpl implements NativeServer {
   private queueResponse(id: number, status: number, head: string, body: Uint8Array, flags: number): void {
     const headBytes = this.respHeadBytes(head);
     const recLen = 20 + headBytes.length + body.length;
-    if (this.respLen + recLen > this.respBuf.length) {
+    if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recLen > this.respBuf.length) {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
-        this.respView = new DataView(grown.buffer);
+        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
       }
     }
     const off = this.respLen;
-    const view = this.respView;
-    view.setUint32(off, id % 4294967296, true);
-    view.setUint32(off + 4, Math.floor(id / 4294967296), true);
-    view.setUint16(off + 8, status, true);
-    this.respBuf[off + 10] = flags;
-    view.setUint32(off + 12, headBytes.length, true);
-    view.setUint32(off + 16, body.length, true);
+    const r32 = this.resp32; const w = off >> 2;
+    r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+    r32[w + 2] = status | (flags << 16); r32[w + 3] = headBytes.length; r32[w + 4] = body.length;
     this.respBuf.set(headBytes, off + 20);
     this.respBuf.set(body, off + 20 + headBytes.length);
-    this.respLen += recLen;
+    this.respLen = (off + recLen + 3) & ~3;
     this.respCount += 1;
     if (!this.inDispatch && !this.flushScheduled) {
       this.flushScheduled = true;
@@ -1028,21 +1028,17 @@ export class NativeServerImpl implements NativeServer {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
-          this.respView = new DataView(grown.buffer);
+          this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
         }
       }
       const off = this.respLen;
       const bodyOff = off + 20 + headBytes.length;
       const { written } = encoder.encodeInto(text, this.respBuf.subarray(bodyOff, bodyOff + maxBody));
-      const view = this.respView;
-      view.setUint32(off, id % 4294967296, true);
-      view.setUint32(off + 4, Math.floor(id / 4294967296), true);
-      view.setUint16(off + 8, status, true);
-      this.respBuf[off + 10] = 0;
-      view.setUint32(off + 12, headBytes.length, true);
-      view.setUint32(off + 16, written, true);
+      const r32 = this.resp32; const w = off >> 2;
+      r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+      r32[w + 2] = status; r32[w + 3] = headBytes.length; r32[w + 4] = written;
       this.respBuf.set(headBytes, off + 20);
-      this.respLen = bodyOff + written;
+      this.respLen = (bodyOff + written + 3) & ~3;
       this.respCount += 1;
       if (!this.inDispatch && !this.flushScheduled) {
         this.flushScheduled = true;
@@ -1061,19 +1057,15 @@ export class NativeServerImpl implements NativeServer {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
-          this.respView = new DataView(grown.buffer);
+          this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
         }
       }
       const off2 = this.respLen;
-      const view2 = this.respView;
-      view2.setUint32(off2, id % 4294967296, true);
-      view2.setUint32(off2 + 4, Math.floor(id / 4294967296), true);
-      view2.setUint16(off2 + 8, status, true);
-      this.respBuf[off2 + 10] = 16;
-      view2.setUint32(off2 + 12, 0, true);
-      view2.setUint32(off2 + 16, last.bytes.length, true);
+      const r32 = this.resp32; const w = off2 >> 2;
+      r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+      r32[w + 2] = status | (16 << 16); r32[w + 3] = 0; r32[w + 4] = last.bytes.length;
       this.respBuf.set(last.bytes, off2 + 20);
-      this.respLen = off2 + 20 + last.bytes.length;
+      this.respLen = (off2 + 20 + last.bytes.length + 3) & ~3;
       this.respCount += 1;
       if (!this.inDispatch && !this.flushScheduled) {
         this.flushScheduled = true;
@@ -1093,7 +1085,7 @@ export class NativeServerImpl implements NativeServer {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
-        this.respView = new DataView(grown.buffer);
+        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
       }
     }
     const off = this.respLen;
@@ -1122,11 +1114,9 @@ export class NativeServerImpl implements NativeServer {
     const headStart = bodyOff - headLen;
     encoder.encodeInto(headText, this.respBuf.subarray(headStart, bodyOff));
     const view = this.respView;
-    view.setUint32(off, id % 4294967296, true);
-    view.setUint32(off + 4, Math.floor(id / 4294967296), true);
-    view.setUint16(off + 8, status, true);
-    this.respBuf[off + 10] = 16; // raw full response in body
-    view.setUint32(off + 12, 0, true);
+    const r32 = this.resp32; const w = off >> 2;
+    r32[w] = id % 4294967296; r32[w + 1] = Math.floor(id / 4294967296);
+    r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
     // Body record starts at headStart: shift record fields by
     // pointing body_len over head+body and moving the 20-byte
     // record header to just before headStart.
@@ -1135,10 +1125,10 @@ export class NativeServerImpl implements NativeServer {
     view.setUint32(recOff + 16, headLen + written, true);
     // Compact the reserved head room gap: records stay contiguous.
     this.respBuf.copyWithin(off, recOff, bodyOff + written);
-    this.respLen = off + 20 + headLen + written;
+    this.respLen = (off + 20 + headLen + written + 3) & ~3;
     this.lastRaw = {
       status, head, text, keepAlive,
-      bytes: this.respBuf.slice(off + 20, this.respLen),
+      bytes: this.respBuf.slice(off + 20, off + 20 + headLen + written),
     };
     this.respCount += 1;
     if (!this.inDispatch && !this.flushScheduled) {
@@ -1150,7 +1140,7 @@ export class NativeServerImpl implements NativeServer {
   private flushResponses(): void {
     this.flushScheduled = false;
     if (this.respCount === 0) return;
-    this.respView.setUint32(0, this.respCount, true);
+    this.resp32[0] = this.respCount;
     const ft0 = this.prof ? performance.now() : 0;
     this.lib.yatta_server_respond(this.handle, this.respBuf, BigInt(this.respLen));
     if (this.prof) this.prof.flushMs += performance.now() - ft0;

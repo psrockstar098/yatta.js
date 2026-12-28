@@ -6,6 +6,19 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: aligned batch records
+- Poll/respond batch records are now 4-byte aligned (32-byte
+  poll header, padded response records) so JS reads/writes them
+  through `Uint32Array` instead of per-field `DataView` calls;
+  poll buffer halved to 128KiB, FFI length cached, sync
+  non-upgrade responses skip one dispatch layer. Big bench
+  (100k c=1000, 100k c=2000, echo 50k c=500, 3,000 idle;
+  VM heavily loaded, medians of 3): dynamic 24.3k/21.7k/20.6k
+  rps vs Bun.serve 24.0k/23.3k/21.8k (~0.93-1.01x), CPU
+  5.64s vs 5.22s, RSS ~55MB vs ~42MB — 1-2x in all NOT
+  reached, loop continues; template/cache/fast Zig lanes
+  remain the lanes that beat Bun.
+
 ### Added — native pointer-dispatch prototype (opt-in)
 - `pointerDispatch: true` / `YATTA_NATIVE_POINTER_DISPATCH=1`:
   Zig writes 96-byte descriptors pointing at request slices

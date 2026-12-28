@@ -436,6 +436,14 @@ Yatta's generic shape:
   serialized lane remains default. 1-2x in all on the
   arbitrary-JS dynamic lane is not claimed.
 
+Aligned batch records (2026-12-28 loop): poll records carry a
+32-byte header and response records are padded to 4-byte
+alignment, so the JS dispatch/finish path uses `Uint32Array`
+slots instead of `DataView` field calls. Under a heavily
+loaded VM the dynamic lane measured ~0.93-1.01x of Bun.serve
+throughput on the big bench, still losing CPU and RSS; the
+1-2x-in-all dynamic goal is not claimed.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →

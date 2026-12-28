@@ -1236,7 +1236,7 @@ const Item = struct {
         galloc.destroy(self);
     }
     fn serializedLen(self: *const Item) usize {
-        return 1 + 1 + 8 + 4 * 5 + self.a.len + self.b.len + self.c.len + self.head.len + self.body.len;
+        return (32 + self.a.len + self.b.len + self.c.len + self.head.len + self.body.len + 3) & ~@as(usize, 3);
     }
 };
 
@@ -4470,8 +4470,8 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
         const omit_b = have_prev and item.kind == .http and std.mem.eql(u8, item.b, prev_b);
         const omit_c = have_prev and item.kind == .http and std.mem.eql(u8, item.c, prev_c);
         const omit_head = have_prev and item.kind == .http and std.mem.eql(u8, item.head, prev_head);
-        const need = 30 + (if (omit_a) 0 else item.a.len) + (if (omit_b) 0 else item.b.len) +
-            (if (omit_c) 0 else item.c.len) + (if (omit_head) 0 else item.head.len) + item.body.len;
+        const need = (32 + (if (omit_a) 0 else item.a.len) + (if (omit_b) 0 else item.b.len) +
+            (if (omit_c) 0 else item.c.len) + (if (omit_head) 0 else item.head.len) + item.body.len + 3) & ~@as(usize, 3);
         if (written + need > cap or count >= 512) break;
         consumed += 1;
         var p = o[written..];
@@ -4480,13 +4480,14 @@ pub export fn yatta_server_poll(handle: i64, out: ?[*]u8, cap: usize) i64 {
             (if (omit_b) @as(u8, 8) else 0) | (if (omit_c) @as(u8, 16) else 0) |
             (if (item.kind == .http and item.keep_alive) @as(u8, 32) else 0) |
             (if (omit_a) @as(u8, 64) else 0);
-        std.mem.writeInt(u64, p[2..10], item.id, .little);
-        std.mem.writeInt(u32, p[10..14], @intCast(if (omit_a) 0 else item.a.len), .little);
-        std.mem.writeInt(u32, p[14..18], @intCast(if (omit_b) 0 else item.b.len), .little);
-        std.mem.writeInt(u32, p[18..22], @intCast(if (omit_c) 0 else item.c.len), .little);
-        std.mem.writeInt(u32, p[22..26], @intCast(if (omit_head) 0 else item.head.len), .little);
-        std.mem.writeInt(u32, p[26..30], @intCast(item.body.len), .little);
-        var off: usize = 30;
+        std.mem.writeInt(u32, p[4..8], @truncate(item.id), .little);
+        std.mem.writeInt(u32, p[8..12], @truncate(item.id >> 32), .little);
+        std.mem.writeInt(u32, p[12..16], @intCast(if (omit_a) 0 else item.a.len), .little);
+        std.mem.writeInt(u32, p[16..20], @intCast(if (omit_b) 0 else item.b.len), .little);
+        std.mem.writeInt(u32, p[20..24], @intCast(if (omit_c) 0 else item.c.len), .little);
+        std.mem.writeInt(u32, p[24..28], @intCast(if (omit_head) 0 else item.head.len), .little);
+        std.mem.writeInt(u32, p[28..32], @intCast(item.body.len), .little);
+        var off: usize = 32;
         if (!omit_a) {
             @memcpy(p[off .. off + item.a.len], item.a);
             off += item.a.len;
@@ -4854,7 +4855,7 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
                 .body = d[off + head_len .. off + head_len + body_len],
             };
             n_entries += 1;
-            off += head_len + body_len;
+            off += ((20 + head_len + body_len + 3) & ~@as(usize, 3)) - 20;
         }
         if (n_entries == 0) break;
         var done_conns: [128]*Conn = undefined;
