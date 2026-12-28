@@ -6,6 +6,43 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — native audit hardening (2026-12-28)
+- Full audit of `native/zig/yatta_native.zig` verified claim by
+  claim; real bugs fixed, wrong claims rejected with evidence.
+  Concurrency/lifetime: request items and WebSocket conns are
+  now refcounted (retained inflight lookup, claim state on
+  respond, per-slot generations, item structs never destroyed
+  under a stale pointer), done-batch staging can no longer
+  overflow its stack buffer, TLS KeyUpdate rotates write keys
+  under the write mutex, stop is idempotent and force-stop
+  aborts pending/streaming work and wakes chunk pumps, and
+  stale epoll connection pointers are retained across the batch.
+- Correctness/security: strict HTTP version and digits-only
+  agreeing Content-Length (chunked + Content-Length rejected),
+  chunked-size overflow rejected, wildcard capture bound fixed,
+  fast-route echo/template heads no longer silently empty past
+  ~950B of custom headers, mid-path wildcards no longer swallow
+  the rest of the pattern, event poll returns large payloads
+  instead of dropping them, cache stats sweep on the caller's
+  clock, httpsGet is bounded by the caller buffer, ALPN is
+  parsed per RFC 7301, body preallocation is capped so a small
+  header cannot force a huge alloc, and SO_REUSEADDR /
+  SO_REUSEPORT are set separately (REUSEPORT only when asked).
+  `YATTA_NATIVE_MALLOPT=0` opts out of the malloc trim tuning.
+- Optimizations: TTAS spin mutex, incremental head scan,
+  coarse clock on accept, real batch-wait deadline, fast-route
+  install branches before building unused static responses.
+  Rejected: growing the per-connection read buffer 256B ->
+  1024B (idle RSS matters more; the heap buffer is retained
+  after the first request anyway).
+- Big bench only (100k c=1000, 100k c=2000, echo 1KB 50k
+  c=500, 3,000 idle; 2 alternating rounds, 0 errors): native
+  13.3k/14.9k rps c=1000, 13.5k/15.2k c=2000, echo
+  12.1k/12.5k, CPU 5.54/5.33s, RSS 47.0/45.9MB, idle served
+  0.41/0.53s; Bun.serve 15.4k/13.9k, 13.6k/13.4k, echo
+  10.9k/11.4k, CPU 5.75/6.00s, RSS 41.7/41.1MB, idle
+  0.33/0.44s. No audit-fix regression; RSS still loses ~5MB.
+
 ### Improved — native dynamic lane: bytes finish
 - Inline finish extracts response bodies with `res.bytes()` +
   `Bun.peek` instead of `res.text()` + peek + UTF-8 encode

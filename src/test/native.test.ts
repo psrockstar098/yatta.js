@@ -290,4 +290,25 @@ describe("yatta native", () => {
     expect(httpParse("POST /x HTTP/1.1\r\nContent-Length: -5\r\n\r\n")).toBeNull();
     expect(httpParse("GET /x HTTP/1.1\r\nBadHeader\r\n\r\n")).toBeNull();
   });
+
+  test("audit regressions: wildcard bound, strict head, backoff, big event", () => {
+    // Wildcard rest at/over the 2048 capture bound: no OOB, no match.
+    expect(routeMatch(["/files/*"], "/files/" + "a".repeat(2048))?.params["*"]?.length).toBe(2048);
+    expect(routeMatch(["/files/*"], "/files/" + "a".repeat(2049))).toBeNull();
+    expect(routeMatch(["/files/*"], "/files/" + "a".repeat(3000))).toBeNull();
+    expect(routeMatch(["/files/*"], "/files/" + "a".repeat(100))?.params["*"]?.length).toBe(100);
+    // Strict HTTP version + digits-only, agreeing Content-Length.
+    expect(httpParse("GET /x HTTP/1.!\r\nHost: x\r\n\r\n")).toBeNull();
+    expect(httpParse("POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\n")).toBeNull();
+    expect(httpParse("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")).toBeNull();
+    expect(httpParse("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")?.contentLength).toBe(5);
+    // Huge cap/attempt must saturate, never overflow negative.
+    const huge = reliability.backoffMs(60, 100, 9_000_000_000_000_000, 7n);
+    expect(huge).toBeGreaterThan(0);
+    // Event payloads past the old 8192 drop and past 256KiB poll buffer.
+    const big = "e".repeat(300_000);
+    const seq = nativeEvents.emit("audit.big", big);
+    const events = nativeEvents.poll(seq - 1);
+    expect(events.some((e) => e.seq === seq && e.payload === big)).toBe(true);
+  });
 });

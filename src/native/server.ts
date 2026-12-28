@@ -1544,6 +1544,7 @@ function matchFastPattern(
     for (let i = 0; i < patSegs.length; i++) {
       const seg = patSegs[i]!;
       if (seg === "*") {
+        if (i !== patSegs.length - 1) { ok = false; break; } // trailing only
         params.rest = actSegs.slice(i).join("/");
         return { route, params };
       }

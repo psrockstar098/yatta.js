@@ -232,6 +232,16 @@ server.native; // true = Zig server, false = Bun.serve fallback
   arbitrary-JS dynamic lane is unchanged and still loses to
   Bun (~0.84-0.91x); template/cache routes are how a hot
   dynamic route moves past it without leaving Yatta's API.
+- Audit hardening (2026-12-28): request items/WebSocket conns
+  are refcounted end to end, respond/stop are claim-based and
+  idempotent, HTTP heads are strict (version, digits-only
+  agreeing Content-Length, no chunked + Content-Length),
+  declared body lengths cannot force huge preallocations,
+  fast-route echo/template support large custom headers,
+  wildcards are trailing-only in fast routes, and
+  SO_REUSEPORT is set only when reuse is requested
+  (SO_REUSEADDR always). `YATTA_NATIVE_MALLOPT=0` disables
+  the native malloc trim tuning if your process sets its own.
 - Honest speed (this VM, external client process,
   `benchmarks/native-server-external.ts`, JSON response, 0 errors):
   sequential keep-alive — Bun.serve 13.6k/28.4k/29.1k/28.0k rps at

@@ -648,7 +648,9 @@ export function routeMatch(
     for (let i = 0; i < patternSegs.length; i++) {
       const seg = patternSegs[i]!;
       if (seg === "*") {
-        params["*"] = pathSegs.slice(i).join("/");
+        const rest = pathSegs.slice(i).join("/");
+        if (rest.length > 2048) return null; // native capture bound
+        params["*"] = rest;
         return { index, params };
       }
       const actual = pathSegs[i];
@@ -776,8 +778,13 @@ export const nativeEvents = {
   poll(sinceSeq = 0): { seq: number; topic: string; payload: string }[] {
     const lib = loadZig(false);
     if (lib) {
-      const out = out256k;
-      const len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+      let out = out256k;
+      let len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+      if (len < 0n) {
+        // First event bigger than the buffer: native reports -needed.
+        out = new Uint8Array(Number(-len));
+        len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+      }
       if (len <= 0n) return [];
       return dec(out, Number(len)).trimEnd().split("\n").map((line) => {
         const first = line.indexOf(" ");
@@ -903,15 +910,19 @@ export function httpParse(head: string): {
   }
   const lines = head.split(/\r?\n/);
   const [method, path, version] = (lines[0] ?? "").split(" ");
-  if (!method || !path || !version?.startsWith("HTTP/")) return null;
+  if (!method || !path || !/^HTTP\/1\.[0-9]$/.test(version ?? "")) return null;
   let headerCount = 0, contentLength = 0;
   for (const line of lines.slice(1)) {
     if (!line) break;
     if (!line.includes(":")) return null;
     headerCount++;
     if (line.toLowerCase().startsWith("content-length:")) {
-      contentLength = Number(line.slice(15).trim());
-      if (!Number.isInteger(contentLength) || contentLength < 0) return null;
+      const value = line.slice(15).trim();
+      if (!/^[0-9]+$/.test(value)) return null;
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed)) return null;
+      if (contentLength !== 0 && parsed !== contentLength) return null;
+      contentLength = parsed;
     }
   }
   return { method, path, headerCount, contentLength };

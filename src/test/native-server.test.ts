@@ -592,4 +592,63 @@ describe("native server", () => {
       await server.stop(true);
     }
   });
+
+  test("audit regressions: bad heads rejected, big fast headers, mid wildcard", async () => {
+    let handlerHits = 0;
+    const bigHeader = "h".repeat(2000);
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: {
+        "POST /fast-echo": { echo: true, headers: { "x-big": bigHeader } },
+        "GET /fast-tpl": { template: "tpl-ok", headers: { "x-big": bigHeader } },
+        "GET /files/*/info": { template: "mid-wildcard" },
+      },
+      fetch(req: Request) {
+        handlerHits++;
+        return Response.json({ ok: true, path: new URL(req.url).pathname });
+      },
+    } as any);
+    const rawReq = (text: string) =>
+      new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => sock.write(text));
+        let data = "";
+        const timer = setTimeout(() => { sock.destroy(); resolve(data); }, 3000);
+        sock.on("data", (c) => (data += c.toString()));
+        sock.on("end", () => { clearTimeout(timer); resolve(data); });
+        sock.on("error", () => { clearTimeout(timer); resolve(data); });
+      });
+    try {
+      if (server.native) {
+        const badVersion = await rawReq("GET / HTTP/1.!\r\nHost: x\r\nConnection: close\r\n\r\n");
+        expect(badVersion).toContain("400");
+        const dupCl = await rawReq(
+          "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello",
+        );
+        expect(dupCl).toContain("400");
+        const plusCl = await rawReq(
+          "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello",
+        );
+        expect(plusCl).toContain("400");
+        const hugeChunk = await rawReq(
+          "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffffffffff\r\n",
+        );
+        expect(hugeChunk).toMatch(/400|413/);
+      }
+      const echo = await fetch(`http://127.0.0.1:${server.port}/fast-echo`, {
+        method: "POST",
+        body: "reflect-big-head",
+      });
+      expect(echo.headers.get("x-big")).toBe(bigHeader);
+      expect(await echo.text()).toBe("reflect-big-head");
+      const tpl = await fetch(`http://127.0.0.1:${server.port}/fast-tpl`);
+      expect(tpl.headers.get("x-big")).toBe(bigHeader);
+      expect(await tpl.text()).toBe("tpl-ok");
+      const mid = await fetch(`http://127.0.0.1:${server.port}/files/a/info`);
+      expect(await mid.json()).toEqual({ ok: true, path: "/files/a/info" });
+      expect(handlerHits).toBe(1); // only mid-wildcard fell through to JS
+    } finally {
+      await server.stop(true);
+    }
+  });
 });
