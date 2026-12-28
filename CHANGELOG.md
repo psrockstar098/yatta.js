@@ -6,6 +6,25 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native fairness + zero-copy wave (big tests only)
+- Worker fairness: bounded 4-response quantum per pick, then the
+  connection yields to the back of the accept queue (pipelined
+  data served first; data-less picks park on epoll). Fixes the
+  c=1000 p99 disaster where 32 workers hogged 32 sockets while
+  ~968 connections sat unread.
+- Zero-copy request-head parse in the connection read buffer
+  (head duped only when a body read would overwrite it), split
+  pending/inflight locks, wake-on-empty enqueue, nonblocking
+  accept drain on Linux, 128-answer poll passes, reusable JS
+  response buffer (no per-response allocation/copy), single-pass
+  response-header scan.
+- Big bench (`benchmarks/native-big.ts`, 100k req c=1000/2000,
+  echo 50k c=500, 3,000 idle, 0 errors): fast route 30.6k→~27-33k
+  rps with p99 860→~108-168ms, echo 16.5k→~21-24k; native JS lane
+  22.1k→~23-24k rps, p99 1058→~185ms, CPU 11.4→~10.5s, RSS
+  87→~77MB. Bun.serve still wins throughput/CPU/RSS/p99 —
+  full honest numbers in docs/native.md.
+
 ### Improved — $12-challenge top-5 + top-Zig study applied to native
 - Studied FicshScript/Rust/F#/Mojo/HolyPHP leaders and Zig #14
   (280k users); re-implemented the transferable ideas, no code

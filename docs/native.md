@@ -257,16 +257,27 @@ Yatta's generic shape:
 - **Big-number bench** (`benchmarks/native-big.ts`, external
   client, 0 errors everywhere; this VM caps processes at 4096
   fds vs the challenge box's 65535, so connection counts are a
-  floor): 100k requests c=1000 — fast route ~22-31k rps, native
-  JS lane ~18-22k, Bun.serve ~26-40k across runs (VM noisy);
-  c=2000 similar; echo 1KB 50k c=500 fast ~15-22k vs Bun
-  ~22-39k; 3,000 idle keep-alive held 2s then all served
-  (fast 0.18-0.31s, Bun 0.10-0.17s). Bun still wins raw
-  many-connection throughput, CPU and RSS; native p50 latency
-  is far lower (0.5ms vs 23ms at c=1000) but its p99 tail under
-  connection flood is worse — worker-per-connection handoffs
-  vs Bun's single event loop. That loop is the next architecture
-  step, not a claim made today.
+  floor). Fairness/zero-copy wave (bounded 4-response quantum
+  per worker pick so 32 workers cannot hog 32 sockets while
+  ~1,000 wait unread, zero-copy head parse in the read buffer,
+  split pending/inflight locks, wake-on-empty enqueue,
+  nonblocking accept drain, 128-answer poll passes, reusable
+  JS response buffer): 100k requests c=1000 — fast route
+  ~27-33k rps p99 ~107-168ms (was 30.6k, p99 860ms), native
+  JS lane ~23-24k p99 ~184-190ms (was 22.1k, p99 1058ms),
+  Bun.serve ~38-40k p99 ~55-70ms; c=2000 fast ~30-31k,
+  native ~23-25k, Bun ~33-35k; echo 1KB 50k c=500 fast
+  ~21-24k (was 16.5k), native ~21-22k, Bun ~34.5k; 3,000
+  idle keep-alive held 2s then all served (fast/native
+  0.17-0.32s, Bun 0.14-0.15s). Suite CPU/RSS: fast ~7.5s/
+  69MB, native ~10.3-11.0s/75-79MB, Bun ~4.9s/39MB. Bun
+  still wins many-connection throughput, CPU, RSS and p99;
+  native p50 is far lower (~0.6ms vs ~18ms at c=1000).
+  WORKERS=16 measured faster for fast routes (33k rps,
+  63MB) with worse p99; default stays 32 for async-handler
+  concurrency. A full epoll/io_uring event loop for the
+  plain-HTTP lane is the next architecture step, not a claim
+  made today.
 
 ## Roadmap
 

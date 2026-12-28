@@ -126,7 +126,13 @@ class NativeServerImpl implements NativeServer {
   private upgrades = new WeakMap<Request, PendingUpgrade>();
   private sockets = new Map<bigint, NativeWebSocketImpl>();
   private topics = new Map<string, Set<NativeWebSocketImpl>>();
-  private readyResponses: Uint8Array[] = [];
+  // Responses serialize straight into one reusable buffer (u32
+  // count at [0..4], records after): no per-response allocation
+  // and no copy on flush. Flushed synchronously over FFI, then
+  // reset; async completions append between flushes.
+  private respBuf = new Uint8Array(64 * 1024);
+  private respLen = 4;
+  private respCount = 0;
   private flushScheduled = false;
   // Repeated request heads (keep-alive clients) parse once. Key is the
   // raw head; credential-bearing heads are never cached.
@@ -234,7 +240,7 @@ class NativeServerImpl implements NativeServer {
       // synchronously before polling again.
       await Promise.resolve();
       await Promise.resolve();
-      if (this.readyResponses.length > 0) this.flushResponses();
+      if (this.respCount > 0) this.flushResponses();
     }
   }
 
@@ -387,12 +393,18 @@ class NativeServerImpl implements NativeServer {
 
   private async sendResponse(id: bigint, res: Response): Promise<void> {
     const headLines: string[] = [];
+    let contentType = "";
+    let declared = 0;
+    let hasSetCookie = false;
     res.headers.forEach((value, name) => {
+      if (name === "content-type") contentType = value;
+      else if (name === "content-length") declared = Number(value) || 0;
+      else if (name === "set-cookie") hasSetCookie = true;
       if (name === "content-length" || name === "transfer-encoding" || name === "connection") return;
       if (name === "x-yatta-stream") return;
       headLines.push(`${name}: ${value}`);
     });
-    const setCookies = headLines.some((l) => l.startsWith("set-cookie:"))
+    const setCookies = hasSetCookie
       ? ((res.headers as any).getSetCookie?.() as string[] | undefined)
       : undefined;
     if (setCookies && setCookies.length > 0) {
@@ -404,8 +416,6 @@ class NativeServerImpl implements NativeServer {
       for (const cookie of setCookies) headLines.push(`set-cookie: ${cookie}`);
     }
     const head = headLines.join("\r\n");
-    const contentType = res.headers.get("content-type") ?? "";
-    const declared = Number(res.headers.get("content-length") ?? 0);
     const wantStream =
       res.body !== null &&
       (contentType.includes("text/event-stream") ||
@@ -447,18 +457,26 @@ class NativeServerImpl implements NativeServer {
         this.respHeadCache.set(head, headBytes);
       }
     }
-    // 4-byte prefix space: a lone record flushes in place with the
-    // batch count written into the prefix, no second copy.
-    const rec = new Uint8Array(24 + headBytes.length + body.length);
-    const view = new DataView(rec.buffer);
-    view.setBigUint64(4, id, true);
-    view.setUint16(12, status, true);
-    rec[14] = flags;
-    view.setUint32(16, headBytes.length, true);
-    view.setUint32(20, body.length, true);
-    rec.set(headBytes, 24);
-    rec.set(body, 24 + headBytes.length);
-    this.readyResponses.push(rec);
+    const recLen = 20 + headBytes.length + body.length;
+    if (this.respLen + recLen > this.respBuf.length) {
+      if (this.respCount > 0) this.flushResponses();
+      if (4 + recLen > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+        grown.set(this.respBuf.subarray(0, this.respLen));
+        this.respBuf = grown;
+      }
+    }
+    const off = this.respLen;
+    const view = new DataView(this.respBuf.buffer, this.respBuf.byteOffset, this.respBuf.byteLength);
+    view.setBigUint64(off, id, true);
+    view.setUint16(off + 8, status, true);
+    this.respBuf[off + 10] = flags;
+    view.setUint32(off + 12, headBytes.length, true);
+    view.setUint32(off + 16, body.length, true);
+    this.respBuf.set(headBytes, off + 20);
+    this.respBuf.set(body, off + 20 + headBytes.length);
+    this.respLen += recLen;
+    this.respCount += 1;
     if (!this.flushScheduled) {
       this.flushScheduled = true;
       queueMicrotask(() => this.flushResponses());
@@ -467,25 +485,13 @@ class NativeServerImpl implements NativeServer {
 
   private flushResponses(): void {
     this.flushScheduled = false;
-    if (this.readyResponses.length === 0) return;
-    const recs = this.readyResponses;
-    this.readyResponses = [];
-    if (recs.length === 1) {
-      const rec = recs[0]!;
-      new DataView(rec.buffer).setUint32(0, 1, true);
-      this.lib.yatta_server_respond(this.handle, rec, BigInt(rec.length));
-      return;
-    }
-    const total = recs.reduce((n, r) => n + r.length - 4, 4);
-    const buf = new Uint8Array(total);
-    new DataView(buf.buffer).setUint32(0, recs.length, true);
-    let off = 4;
-    for (const rec of recs) {
-      buf.set(rec.subarray(4), off);
-      off += rec.length - 4;
-    }
-    this.lib.yatta_server_respond(this.handle, buf, BigInt(buf.length));
+    if (this.respCount === 0) return;
+    new DataView(this.respBuf.buffer, this.respBuf.byteOffset, 4).setUint32(0, this.respCount, true);
+    this.lib.yatta_server_respond(this.handle, this.respBuf.subarray(0, this.respLen), BigInt(this.respLen));
+    this.respLen = 4;
+    this.respCount = 0;
   }
+
 }
 
 class NativeWebSocketImpl implements NativeWebSocket {
