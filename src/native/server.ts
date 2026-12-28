@@ -176,13 +176,13 @@ function LightRequest(
   body: Uint8Array,
   peer: string,
 ): void {
+  // Only fields every handler path needs; _headers/_signal/
+  // bodyUsed materialize on first access (prototype defaults),
+  // so the common url/method-only handler pays 5 stores.
   this.url = url;
   this.method = method;
   this._headersCached = headersCached;
-  this._headers = null;
   this._body = body;
-  this.bodyUsed = false;
-  this._signal = null;
   this.__yattaPeer = peer;
 }
 LightRequest.prototype = Object.create(Request.prototype);
@@ -821,8 +821,50 @@ export class NativeServerImpl implements NativeServer {
       if (this.prof) this.prof.finishMs += performance.now() - profT2;
       return cached!;
     }
-    if (!isUpgrade && maybe) this.sendResponse(id, maybe, (flags & 32) !== 0);
-    else this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
+    if (!isUpgrade && maybe) {
+      // Inline finish for the common shape (raw lane, 0-1 headers,
+      // text/json body already resolved): skips sendResponse +
+      // sendResponseBody layers, res.body getter and content-type
+      // classification per request. Anything else falls through
+      // to the full path untouched (peek promise still queues
+      // here, matching sendResponseBody's non-stream handling).
+      const hcount = (maybe.headers as any).count as number | undefined;
+      let inlined = false;
+      if (this.rawOk && (hcount === 0 || hcount === 1)) {
+        const ct = hcount === 1 ? maybe.headers.get("content-type") : null;
+        if (
+          (hcount === 0 || ct) &&
+          !(ct && ct.includes("text/event-stream")) &&
+          (!ct || ct.startsWith("text/") || ct.startsWith("application/json"))
+        ) {
+          let head = "";
+          if (ct) {
+            if (ct === this.lastSingleCt) head = this.lastSingleHead;
+            else {
+              head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
+              if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
+                this.singleHeadCache.set(ct, head);
+              this.lastSingleCt = ct;
+              this.lastSingleHead = head;
+            }
+          }
+          const status = maybe.status;
+          const keepAlive = (flags & 32) !== 0;
+          const peeked = (globalThis as any).Bun?.peek?.(maybe.text());
+          if (typeof peeked === "string") {
+            this.queueResponseText(id, status, head, peeked, keepAlive);
+          } else if (peeked && typeof peeked.then === "function") {
+            void (peeked as Promise<string>).then((text) =>
+              this.queueResponseText(id, status, head, text, keepAlive),
+            );
+          } else {
+            this.queueResponseText(id, status, head, "", keepAlive);
+          }
+          inlined = true;
+        }
+      }
+      if (!inlined) this.sendResponse(id, maybe, (flags & 32) !== 0);
+    } else this.finishHttp(id, isUpgrade, req, peer, maybe, (flags & 32) !== 0);
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
   }

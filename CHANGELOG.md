@@ -6,6 +6,26 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — native dynamic lane: batch accumulation + solo locks
+- Real batch accumulation after the first epoll wave
+  (microsecond `epoll_pwait2` deadline, default 200µs via
+  `YATTA_NATIVE_BATCH_US`, gated on load so low-load latency
+  is unchanged; average dispatch batch ~13→~57), solo lock
+  elision in single-thread mode, lock-free registry read,
+  lazy io thread, inherited TCP_NODELAY (per-accept
+  setsockopt removed), single-thread accept hashmap skip,
+  respond pipelined-check skip, inlined JS finish for the
+  common raw text/json shape, LightRequest field trim.
+  Big bench median of 6 alternating rounds, 0 errors:
+  dynamic 34.1k/34.4k rps c=1000/2000, echo 32.5k, p99
+  76.0/91.1/54.2ms, idle 3,000 served 0.16s, CPU 5.15s,
+  RSS 50.2MB; Bun.serve 36.4k/36.2k/32.5k, p99
+  62.7/81.8/51.8ms, idle 0.13s, CPU 5.06s, RSS 41.8MB
+  (VM noisy; an earlier same-session set measured parity).
+  Honest score ~0.94-1.00x throughput, CPU/RSS gaps
+  narrowed, p99/RSS still lose. 1-2x in all NOT reached,
+  loop continues.
+
 ### Improved — native dynamic lane: item-recycle + manual parse
 - Loop-local item recycling (slot kept, generation bumped,
   cached for next acquire — no release-list append, pool

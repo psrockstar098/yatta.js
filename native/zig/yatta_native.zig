@@ -1625,6 +1625,16 @@ const Server = struct {
     workers_spawned: PaddedAtomic(u32) = .init(0),
     workers_max: u32 = 32,
     coarse_ms: std.atomic.Value(i64) = .init(0),
+    io_started: PaddedAtomic(u32) = .init(0),
+
+    /// Single-thread loop with no worker threads yet: the JS
+    /// thread is the only thread touching pending/loop queues
+    /// (io thread owns only the idle queue), so their spinlocks
+    /// are pure overhead. workers_spawned is bumped before the
+    /// first worker spawns, so locks resume before any race.
+    fn solo(self: *Server) bool {
+        return self.single_thread and self.workers_spawned.load(.monotonic) == 0;
+    }
 
     fn slotPtr(self: *Server, slot: u32) ?*std.atomic.Value(usize) {
         const raw = self.slot_blocks[slot >> 10].load(.acquire);
@@ -1851,9 +1861,10 @@ fn registry() *[16]usize {
 
 fn getServer(handle: i64) ?*Server {
     if (handle < 1 or handle > 16) return null;
-    registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const raw = registry()[@intCast(handle - 1)];
+    // Lock-free slot read (poll/respond call this per batch):
+    // registry() publishes the array once; stop() zeroes a slot
+    // under the mutex, an atomic load sees old or new, never torn.
+    const raw = @atomicLoad(usize, &registry()[@intCast(handle - 1)], .acquire);
     if (raw == 0) return null;
     return @ptrFromInt(raw);
 }
@@ -3447,7 +3458,8 @@ fn flushLoopPending(loop: *Loop) void {
     const coarse = server.coarse_ms.load(.monotonic);
     const now_ms = if (coarse != 0) coarse else std.Io.Clock.real.now(server.io).toMilliseconds();
     for (loop.pending_local.items) |item| item.enqueued_ms = now_ms;
-    server.pending_mutex.lock();
+    const solo = server.solo();
+    if (!solo) server.pending_mutex.lock();
     const room = if (server.pending.items.len >= max_pending_items)
         0
     else
@@ -3455,7 +3467,7 @@ fn flushLoopPending(loop: *Loop) void {
     const take = @min(room, loop.pending_local.items.len);
     server.pending.appendSlice(galloc, loop.pending_local.items[0..take]) catch {};
     const qlen = server.pending.items.len;
-    server.pending_mutex.unlock();
+    if (!solo) server.pending_mutex.unlock();
     if (take > 0 and !server.single_thread) {
         _ = server.pending_epoch.fetchAdd(1, .release);
         server.io.futexWake(u32, &server.pending_epoch.v.raw, 1);
@@ -3768,20 +3780,51 @@ fn loopInit(loop: *Loop) bool {
 /// One epoll iteration: wait, accept/read/parse, JS completions,
 /// idle expiry. Runs on the loop thread, or on the JS thread in
 /// single-thread mode (poll_wait drives it, Bun-style one loop).
-fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
-    if (builtin.os.tag != .linux) return;
+const Timespec = extern struct { sec: i64, nsec: i64 };
+extern "c" fn epoll_pwait2(epfd: c_int, events: [*]std.c.epoll_event, maxevents: c_int, timeout: ?*const Timespec, sigmask: ?*const anyopaque) c_int;
+extern "c" fn clock_gettime(clk: c_int, tp: *Timespec) c_int;
+var pwait2_ok: std.atomic.Value(u32) = .init(1); // cleared on ENOSYS
+
+fn monoUs() i64 {
+    var ts: Timespec = undefined;
+    _ = clock_gettime(1, &ts); // CLOCK_MONOTONIC
+    return ts.sec * 1_000_000 + @divTrunc(ts.nsec, 1000);
+}
+
+/// epoll_wait with microsecond timeout (epoll_pwait2): the 1ms
+/// granularity of epoll_wait is too coarse for batch
+/// accumulation windows. Falls back to epoll_wait on ENOSYS.
+fn epollWaitUs(epfd: i32, events: []std.c.epoll_event, timeout_us: u32) c_int {
+    if (pwait2_ok.load(.monotonic) != 0) {
+        const ts = Timespec{ .sec = @intCast(timeout_us / 1_000_000), .nsec = @intCast((timeout_us % 1_000_000) * 1000) };
+        const n = epoll_pwait2(epfd, events.ptr, @intCast(events.len), &ts, null);
+        if (n >= 0) return n;
+        const err = std.c._errno().*;
+        if (err == @intFromEnum(std.c.E.INTR)) return 0;
+        if (err != 38) return -1; // not ENOSYS: real error
+        pwait2_ok.store(0, .monotonic);
+    }
+    return std.c.epoll_wait(epfd, events.ptr, @intCast(events.len), @intCast((timeout_us + 999) / 1000));
+}
+
+/// full=false: accumulation pass — epoll events only, skipping
+/// fresh/done queue swaps, idle expiry and trim (next full pass
+/// does them). Returns events seen (for accumulation growth).
+fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
+    if (builtin.os.tag != .linux) return 0;
     const server = loop.server;
     var events: [512]std.c.epoll_event = undefined;
     const fresh = &loop.fresh_local;
     const done = &loop.done_local;
     var epoll_n: c_int = 0;
     {
-        const n = std.c.epoll_wait(loop.epfd, &events, events.len, timeout_ms);
+        const n = epollWaitUs(loop.epfd, &events, timeout_us);
         epoll_n = n;
+        if (full) {
         // Register accepted connections.
-        loop.mutex.lock();
+        if (!server.solo()) loop.mutex.lock();
         std.mem.swap(std.ArrayList(*Conn), fresh, &loop.fresh);
-        loop.mutex.unlock();
+        if (!server.solo()) loop.mutex.unlock();
         for (fresh.items) |conn| {
             var ev: std.c.epoll_event = .{ .events = EPOLLIN, .data = .{ .ptr = @intFromPtr(conn) } };
             if (std.c.epoll_ctl(loop.epfd, 1, conn.stream.socket.handle, &ev) == 0) {
@@ -3802,9 +3845,9 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
         }
         fresh.clearRetainingCapacity();
         // JS completions.
-        loop.mutex.lock();
+        if (!server.solo()) loop.mutex.lock();
         std.mem.swap(std.ArrayList(*Conn), done, &loop.done);
-        loop.mutex.unlock();
+        if (!server.solo()) loop.mutex.unlock();
         for (done.items) |conn| {
             conn.done_queued.store(false, .release);
             if (conn.loop == loop) {
@@ -3816,6 +3859,7 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
             conn.releaseRef(); // queue ref
         }
         done.clearRetainingCapacity();
+        }
         if (n > 0) {
             for (events[0..@intCast(n)]) |ev| {
                 if (ev.data.ptr == 0) {
@@ -3835,15 +3879,22 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
                         conn.* = .{ .server = server, .stream = stream };
                         conn.rbuf = &conn.rbuf_storage;
                         _ = server.active_conns.fetchAdd(1, .monotonic);
-                        server.streams_mutex.lock();
-                        server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
-                        server.streams_mutex.unlock();
+                        // Single-thread: force-stop walks loop.conns
+                        // directly, so the fd->stream hashmap (lock +
+                        // put per accept, remove per destroy) is only
+                        // for the multi-thread lanes.
+                        if (!server.single_thread) {
+                            server.streams_mutex.lock();
+                            server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
+                            server.streams_mutex.unlock();
+                        }
                         const peer = peerString(conn.stream, &conn.peer_buf);
                         conn.peer_len = peer.len;
                         conn.registered = true;
                         conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
-                        const one_q: c_int = 1;
-                        _ = std.c.setsockopt(conn.stream.socket.handle, 6, 1, &one_q, @sizeOf(c_int)); // TCP_NODELAY (not inherited)
+                        // TCP_NODELAY set on the listen socket is
+                        // inherited by accepts on Linux (verified);
+                        // no per-accept setsockopt.
                         conn.loop = loop;
                         var cev: std.c.epoll_event = .{ .events = EPOLLIN, .data = .{ .ptr = @intFromPtr(conn) } };
                         if (std.c.epoll_ctl(loop.epfd, 1, conn.stream.socket.handle, &cev) == 0) {
@@ -3883,6 +3934,7 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
                 }
             }
         }
+        if (!full) return epoll_n;
         flushLoopPending(loop);
         // Idle expiry, gated on earliest deadline.
         const now = std.Io.Clock.real.now(server.io).toMilliseconds();
@@ -3920,13 +3972,14 @@ fn loopIteration(loop: *Loop, timeout_ms: c_int) void {
             _ = malloc_trim(0);
         }
     }
+    return epoll_n;
 }
 
 fn loopMain(loop: *Loop) void {
     if (!loopInit(loop)) return;
     const server = loop.server;
     while (!server.stopping.load(.acquire)) {
-        loopIteration(loop, 250);
+        _ = loopIteration(loop, 250_000, true);
     }
     // Stopping: destroy everything we own; drain queues.
     while (loop.conns.items.len > 0) {
@@ -3947,7 +4000,25 @@ fn loopMain(loop: *Loop) void {
 
 fn registerIdle(server: *Server, conn: *Conn) bool {
     if (builtin.os.tag != .linux) return false;
-    if (server.epoll_fd.load(.acquire) < 0) return false;
+    if (server.epoll_fd.load(.acquire) < 0) {
+        // Lazy io thread: pure loop-lane servers never register
+        // idle conns, so spawning it at start was a wasted thread.
+        // First worker-lane idle registration starts it; wait
+        // briefly for its epoll fd, else close instead of idle.
+        if (server.io_started.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
+            if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, ioMain, .{server})) |t| {
+                t.detach();
+            } else |_| {
+                server.io_started.store(0, .release);
+                return false;
+            }
+        }
+        var spins: u32 = 0;
+        while (server.epoll_fd.load(.acquire) < 0 and spins < 10000) : (spins += 1) {
+            std.Thread.yield() catch {};
+        }
+        if (server.epoll_fd.load(.acquire) < 0) return false;
+    }
     // Bounded idle set: past the cap the connection closes instead
     // of growing epoll/RAM without limit (backpressure).
     if (server.idle_total.load(.monotonic) >= max_idle_conns) {
@@ -4303,6 +4374,7 @@ pub export fn yatta_server_start(
     server.loop_count = 0;
     server.single_thread = false;
     server.coarse_ms = .init(0);
+    server.io_started = .init(0);
     server.loop_rr = .init(0);
     var handle: i64 = -5;
     {
@@ -4378,7 +4450,8 @@ pub export fn yatta_server_start(
     if (server.loop_count == 0) {
         if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptorMain, .{server})) |t| t.detach() else |_| {}
     }
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag == .linux and !server.single_thread) {
+        server.io_started.store(1, .release);
         if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, ioMain, .{server})) |t| t.detach() else |_| {}
     }
     if (out_port) |p| p.* = server.port;
@@ -4430,6 +4503,13 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
             st.shutdown(server.io, .both) catch {};
         }
         server.streams_mutex.unlock();
+        if (server.single_thread) {
+            if (server.loops[0]) |loop| {
+                for (loop.conns.items) |conn| {
+                    conn.stream.shutdown(server.io, .both) catch {};
+                }
+            }
+        }
     }
     return 0;
 }
@@ -4438,12 +4518,13 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
 /// so workers enqueueing/responding never wait on our work) and
 /// apply the bounded-pass ordering shared by both poll lanes.
 fn takePending(server: *Server) std.ArrayList(*Item) {
-    server.pending_mutex.lock();
+    const solo = server.solo();
+    if (!solo) server.pending_mutex.lock();
     const items = server.pending;
     server.pending = server.pending_spare;
     server.pending.clearRetainingCapacity();
     server.pending_spare = .empty;
-    server.pending_mutex.unlock();
+    if (!solo) server.pending_mutex.unlock();
     // FIFO order, bounded by the poll cap (batchTarget). A
     // newest-first reorder under deep backlog was measured and
     // removed: with a bounded poll it starves the oldest items
@@ -4457,34 +4538,35 @@ fn takePending(server: *Server) std.ArrayList(*Item) {
 /// memmove under the pending spinlock.
 fn returnPending(server: *Server, items_in: std.ArrayList(*Item), consumed: usize) void {
     var items = items_in;
+    const solo = server.solo();
     const leftover_len = items.items.len - consumed;
     if (leftover_len > 0) {
         std.mem.copyForwards(*Item, items.items[0..leftover_len], items.items[consumed..]);
         items.shrinkRetainingCapacity(leftover_len);
         while (true) {
-            server.pending_mutex.lock();
+            if (!solo) server.pending_mutex.lock();
             if (server.pending.items.len == 0) {
                 server.pending_spare = server.pending;
                 server.pending = items;
-                server.pending_mutex.unlock();
+                if (!solo) server.pending_mutex.unlock();
                 break;
             }
             var newer = server.pending;
             server.pending = server.pending_spare;
             server.pending.clearRetainingCapacity();
             server.pending_spare = .empty;
-            server.pending_mutex.unlock();
+            if (!solo) server.pending_mutex.unlock();
             items.appendSlice(galloc, newer.items) catch {};
             newer.clearRetainingCapacity();
-            server.pending_mutex.lock();
+            if (!solo) server.pending_mutex.lock();
             if (server.pending_spare.capacity == 0) server.pending_spare = newer else newer.deinit(galloc);
-            server.pending_mutex.unlock();
+            if (!solo) server.pending_mutex.unlock();
         }
     } else {
         items.clearRetainingCapacity();
-        server.pending_mutex.lock();
+        if (!solo) server.pending_mutex.lock();
         if (server.pending_spare.capacity == 0) server.pending_spare = items else items.deinit(galloc);
-        server.pending_mutex.unlock();
+        if (!solo) server.pending_mutex.unlock();
     }
 }
 
@@ -4662,7 +4744,7 @@ fn batchUs() u32 {
     const cached = batch_us_cached.load(.monotonic);
     if (cached != 0) return cached;
     const v = std.c.getenv("YATTA_NATIVE_BATCH_US");
-    const parsed: u32 = if (v) |p| std.fmt.parseInt(u32, std.mem.span(p), 10) catch 100 else 100;
+    const parsed: u32 = if (v) |p| std.fmt.parseInt(u32, std.mem.span(p), 10) catch 200 else 200;
     const clamped = std.math.clamp(parsed, 1, 5000);
     batch_us_cached.store(clamped, .monotonic);
     return clamped;
@@ -4681,29 +4763,49 @@ fn waitForBatch(server: *Server, timeout_ms: u32) void {
     if (builtin.os.tag == .linux and server.single_thread) {
         // Drive epoll on this (JS) thread until a batch is ready
         // or the timeout slice ends; respond() writes inline.
+        // Accumulation: the first epoll wave at c=1000 is only
+        // ~13 ready sockets; clients keep arriving while we read
+        // that wave, so extra nonblocking passes collect the rest
+        // of the wave into one JS dispatch batch instead of
+        // paying poll/dispatch/flush cycles per ~13 requests.
+        // No waiting/spinning: a pass that sees no events ends
+        // accumulation (latency at low load unchanged).
         const loop = server.loops[0].?;
-        var waited: u32 = 0;
+        var waited_ms: u32 = 0;
         while (!server.stopping.load(.acquire)) {
-            server.pending_mutex.lock();
-            const qlen0 = server.pending.items.len;
-            server.pending_mutex.unlock();
-            if (qlen0 >= batch_target) break;
-            if (qlen0 >= 32 and waited > 0) break;
-            if (qlen0 > 0 and waited >= batch_us) break;
-            if (qlen0 == 0 and waited >= timeout_ms * 1000) break;
-            if (qlen0 >= 8 and batch_us < 150) batch_us = 150;
-            const slice_ms: c_int = if (qlen0 == 0)
-                @intCast(@min(timeout_ms, 2))
-            else
-                1;
-            loopIteration(loop, slice_ms);
-            waited += if (qlen0 == 0) @as(u32, @intCast(slice_ms)) * 1000 else 250;
-            if (qlen0 == 0) {
-                server.pending_mutex.lock();
-                const now_len = server.pending.items.len;
-                server.pending_mutex.unlock();
-                if (now_len > 0) waited = 0;
+            const qlen = server.pending.items.len + loop.pending_local.items.len;
+            if (qlen >= batch_target) break;
+            if (qlen == 0) {
+                if (waited_ms >= timeout_ms) break;
+                const slice_ms: u32 = @min(timeout_ms - waited_ms, 2);
+                _ = loopIteration(loop, slice_ms * 1000, true);
+                flushLoopPending(loop);
+                if (server.pending.items.len == 0) waited_ms += slice_ms;
+                continue;
             }
+            // Have work: collect the rest of the arrival wave
+            // for up to batch_us (microsecond epoll timeout;
+            // sleeping, not spinning) until the batch fills or
+            // a pass times out with nothing new.
+            // Low load (tiny first wave): dispatch now, do not
+            // add the accumulation window to request latency.
+            if (server.pending.items.len + loop.pending_local.items.len < 4) {
+                flushLoopPending(loop);
+                break;
+            }
+            const deadline = monoUs() + @as(i64, @intCast(batch_us_env));
+            var passes: u32 = 0;
+            while (passes < 32) : (passes += 1) {
+                const before = server.pending.items.len + loop.pending_local.items.len;
+                if (before >= batch_target) break;
+                const remain = deadline - monoUs();
+                if (remain <= 0) break;
+                const ev = loopIteration(loop, @intCast(remain), false);
+                const after = server.pending.items.len + loop.pending_local.items.len;
+                if (ev <= 0 or after == before) break;
+            }
+            flushLoopPending(loop);
+            break;
         }
         return;
     }
@@ -4957,7 +5059,14 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
             for (done_conns[0..n_done], done_loops[0..n_done]) |conn, loop| {
                 if (conn.loop == loop) {
                     loopHandleDone(loop, conn);
-                    if (conn.loop == loop and !conn.dead) loopProcess(loop, conn);
+                    // Pipelined bytes are the only reason to re-enter
+                    // loopProcess here; the common keep-alive case
+                    // has an empty rbuf and epoll will fire on the
+                    // next request.
+                    if (conn.loop == loop and !conn.dead and
+                        (conn.rstart < conn.rend or conn.close_after or
+                            conn.out_off < conn.out.items.len))
+                        loopProcess(loop, conn);
                     if (conn.loop == loop and conn.dead and conn.out_off >= conn.out.items.len)
                         loopDestroy(loop, conn);
                 }

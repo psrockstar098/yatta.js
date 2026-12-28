@@ -526,6 +526,43 @@ throughput on the big bench, still losing CPU and RSS; the
   Honest score ~0.96-1.03x throughput, CPU/RSS/p99 still lose.
   1-2x in all is NOT claimed; loop continues.
 
+- **Batch-accumulation + solo-lock loop wave (2026-12-28).**
+  Profile first: flush/respond ~3.25s and poll ~2.5s of the
+  suite, handler ~0.5s, finish ~0.49s; average dispatch batch
+  was only ~13 requests, so poll/dispatch/flush cycles ran
+  ~19k times per suite. Changes: real batch accumulation —
+  after the first epoll wave, nonblocking/fast epoll passes
+  with a microsecond `epoll_pwait2` deadline (default 200µs,
+  `YATTA_NATIVE_BATCH_US`; gated on a >=4 first wave so
+  low-load latency does not pay the window; batch grew to
+  ~57 avg in profile), solo lock elision (single-thread loop
+  with no workers yet skips pending/loop-queue spinlocks;
+  locks resume before the first worker spawns), lock-free
+  registry read, lazy io thread (pure loop-lane servers no
+  longer spawn it), per-accept TCP_NODELAY setsockopt removed
+  (inherited from the listen socket on Linux, verified) and
+  fd->stream hashmap put skipped in single-thread mode
+  (force-stop walks the loop conn list), respond skips
+  loopProcess when nothing is pipelined, JS finish inlined
+  for the common raw text/json shape, LightRequest field
+  trim. Swept and kept defaults: accumulation 30/100/200µs
+  (200 best median), flush-every 8/16/32 (16 kept). Big bench
+  median of 6 alternating rounds, 0 errors (VM drifted
+  slower mid-session; an earlier 3-round set same code minus
+  accept trims measured parity 39.0k/34.8k/35.6k, CPU 4.89s):
+  dynamic 34.1k/34.4k rps c=1000/2000, echo 32.5k, p50
+  19.9/58.2/10.3ms, p99 76.0/91.1/54.2ms, idle 3,000 served
+  0.16s, CPU 5.15s, RSS 50.2MB; Bun.serve 36.4k/36.2k/32.5k,
+  p50 19.0/54.9/9.9ms, p99 62.7/81.8/51.8ms, idle 0.13s,
+  CPU 5.06s, RSS 41.8MB. Honest score ~0.94-1.00x throughput,
+  CPU gap narrowed, RSS gap ~10MB→~8.4MB, p50/p99/idle still
+  lose. 1-2x in all is NOT claimed; loop continues. Next
+  step: RSS (JSC arena/code-cache vs Bun native objects) and
+  c=2000 queueing are the measured ceilings; handlerWorkers
+  on a bigger host or moving handler execution into Zig
+  (template/cache lanes, already winning) remain the paths
+  past parity.
+
 ## Roadmap
 
 Phase 1 native core pack (crypto/compression/JSON in core paths) →
