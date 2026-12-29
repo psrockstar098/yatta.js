@@ -75,39 +75,45 @@ async function runBenchmark() {
     rawResolvers.delete(e.data.id);
   };
 
-  // Warmup both paths so JIT/GC state doesn't pollute the split.
-  for (let i = 0; i < 500; i++) {
-    const id = ++rawReqId;
-    await new Promise<void>((r) => {
-      rawResolvers.set(id, r);
-      rawWorker.postMessage({ id, action: "PING" });
-    });
+  // Interleaved AB/BA chunks: measuring raw fully before e2e
+  // let JIT/thermal drift produce a negative overhead
+  // (-0.0011 ms/op on the laptop). Alternating 100-call chunks
+  // and flipping order each round cancels drift; both paths
+  // also warm up interleaved.
+  async function rawChunk(n: number) {
+    for (let i = 0; i < n; i++) {
+      const id = ++rawReqId;
+      await new Promise<void>((r) => {
+        rawResolvers.set(id, r);
+        rawWorker.postMessage({ id, action: "PING" });
+      });
+    }
   }
-  for (let i = 0; i < 500; i++) await runtime.execute(ioGraph, "fastPing", null);
+  async function e2eChunk(n: number) {
+    for (let i = 0; i < n; i++) await runtime.execute(ioGraph, "fastPing", null);
+  }
+  for (let round = 0; round < 5; round++) {
+    if (round % 2 === 0) { await rawChunk(100); await e2eChunk(100); }
+    else { await e2eChunk(100); await rawChunk(100); }
+  }
   Bun.gc(true);
-
-  const t0Raw = performance.now();
-  for (let i = 0; i < 2000; i++) {
-    const id = ++rawReqId;
-    await new Promise<void>((r) => {
-      rawResolvers.set(id, r);
-      rawWorker.postMessage({ id, action: "PING" });
-    });
+  let rawMs = 0;
+  let e2eMs = 0;
+  for (let round = 0; round < 20; round++) {
+    const runRaw = async () => { const t = performance.now(); await rawChunk(100); rawMs += performance.now() - t; };
+    const runE2e = async () => { const t = performance.now(); await e2eChunk(100); e2eMs += performance.now() - t; };
+    if (round % 2 === 0) { await runRaw(); await runE2e(); }
+    else { await runE2e(); await runRaw(); }
   }
-  const rawIpcCost = ((performance.now() - t0Raw) / 2000).toFixed(4);
   rawWorker.terminate();
-
-  // B. End-to-End Runtime Execution (Scheduler + IPC + ModuleGraph + FastPing)
-  const t0E2E = performance.now();
-  for (let i = 0; i < 2000; i++) {
-    await runtime.execute(ioGraph, "fastPing", null);
-  }
-  const e2eCost = ((performance.now() - t0E2E) / 2000).toFixed(4);
+  const rawIpcCost = (rawMs / 2000).toFixed(4);
+  const e2eCost = (e2eMs / 2000).toFixed(4);
+  const overhead = Number(e2eCost) - Number(rawIpcCost);
 
   console.log(`  • Raw Worker IPC Round-Trip      : ${rawIpcCost} ms/op`);
   console.log(`  • End-to-End Runtime Task Cost    : ${e2eCost} ms/op`);
   console.log(
-    `  • Scheduler + Graph Overhead     : ${(Number(e2eCost) - Number(rawIpcCost)).toFixed(4)} ms/op\n`,
+    `  • Scheduler + Graph Overhead     : ${overhead.toFixed(4)} ms/op${overhead <= 0 ? " (noise floor — at/below raw IPC)" : ""}\n`,
   );
 
   // ─────────────────────────────────────────────────────────────

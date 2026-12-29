@@ -6,6 +6,27 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Changed — safe-default auto-promotion + bench methodology (2026-12-29)
+- **Native Fast/Auto:** explicit `fastRoutes` unchanged.
+  Auto-promotion is now on by default in safe mode only:
+  responses declared cacheable (`Cache-Control: public`
+  and/or positive `max-age`/`s-maxage`, no Vary/Set-Cookie/
+  private/no-store) promote to Zig after 3 identical GET
+  200s for at most min(max-age, 60s). Aggressive promotion
+  of any identical public GET stays opt-in
+  (`autoFastRoutes: true`/object); `false` disables.
+  Identical-but-undeclared responses are not safe to promote
+  silently (tenant/IP/custom-header dependence, logging).
+- `tbenchmark`: 1 discarded warmup round + 3 rotated rounds,
+  true median (median-of-2 picked the max; round 1 had up to
+  3.6x cold-start bias on the laptop).
+- `benchmark` layer decomposition interleaves raw IPC and
+  end-to-end in AB/BA chunks (sequential measurement produced
+  negative overhead from drift).
+- `bench:workloads` big JSON tiers (25k/50k) run 3x, median
+  reported — laptop 25k>50k dip did not reproduce in VM
+  repeats (25k always ~half of 50k); one-off GC/thermal.
+
 ### Changed — worker runtime tuning from laptop benchmarks (2026-12-29)
 - **Low-core default topology is now 2 CPU + 1 IO** on exactly
   2-core hosts (1+1 on 1 core). Two laptop sweeps bracketed it:

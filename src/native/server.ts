@@ -137,18 +137,26 @@ export interface NativeServeOptions {
    */
   fastRoutes?: Record<string, FastRouteResponse>;
   /**
-   * Auto-promote hot exact routes to Zig fast routes: after
-   * `after` identical (status + head + body) sync/async GET 200
-   * responses with no query string, no auth/cookie request
-   * headers, and no Set-Cookie/private/no-store response, the
-   * exact route is served from Zig (zero JS) until `ttlMs`
-   * expires, then your handler runs again and can re-promote.
+   * Auto-promote hot exact routes to Zig fast routes (zero JS
+   * per hit until TTL expiry, then the handler runs again).
+   *
+   * Default ("safe"): only responses the handler explicitly
+   * declared cacheable — `Cache-Control: public` and/or a
+   * positive `max-age`/`s-maxage`, no Vary/Set-Cookie/private/
+   * no-store/no-cache — promote after 3 identical GET 200s,
+   * for at most min(max-age, 60s). Identical-but-undeclared
+   * responses never promote by default: they can still depend
+   * on tenant/IP/custom headers, logging, or time.
+   *
+   * `true` or an options object is the aggressive opt-in:
+   * any identical public GET 200 (no query, no auth/cookie
+   * request headers, no Set-Cookie/private/no-store response)
+   * promotes for `ttlMs` (default 60s). `false` disables.
    * Bodies over 64KiB, streaming, credentialed, and
-   * pattern-shaped paths are never promoted. `true` =
-   * `{ after: 3, ttlMs: 60_000, maxRoutes: 128 }`. Native lane
+   * pattern-shaped paths are never promoted. Native lane
    * only (no-op on Bun fallback and with handlerWorkers).
    */
-  autoFastRoutes?: boolean | { after?: number; ttlMs?: number; maxRoutes?: number };
+  autoFastRoutes?: boolean | "safe" | { after?: number; ttlMs?: number; maxRoutes?: number };
   port?: number;
   hostname?: string;
   fetch: (req: Request, server: NativeServer) => Response | Promise<Response> | undefined;
@@ -540,7 +548,7 @@ export class NativeServerImpl implements NativeServer {
   // autoFastRoutes state (null config = off). Candidates hold
   // only a hash + repeat count; the promoting response itself
   // supplies the stored head/body copy.
-  private autoCfg: { after: number; ttlMs: number; maxRoutes: number } | null = null;
+  private autoCfg: { after: number; ttlMs: number; maxRoutes: number; safe: boolean } | null = null;
   private autoCandidates = new Map<string, { hash: string; count: number }>();
   private autoPromoted = new Map<
     string,
@@ -2021,6 +2029,18 @@ export class NativeServerImpl implements NativeServer {
       /(?:^|\r\n)vary:/.test(lower)
     )
       return;
+    // Safe default: the handler must have declared the response
+    // cacheable. Promotion TTL never exceeds the declared
+    // max-age/s-maxage (capped at cfg.ttlMs).
+    let ttlMs = cfg.ttlMs;
+    if (cfg.safe) {
+      const cc = /(?:^|\r\n)cache-control:[^\r\n]*/.exec(lower)?.[0] ?? "";
+      const age = /(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(cc);
+      const declaredSec = age ? Number(age[1]) : 0;
+      if (!cc.includes("public") && declaredSec <= 0) return;
+      if (declaredSec > 0) ttlMs = Math.min(ttlMs, declaredSec * 1000);
+      if (ttlMs <= 0) return;
+    }
     if (this.autoPromoted.has(ctx.key)) return;
     const hash = createHash("sha256")
       .update(`${status}\0${head}\0`)
@@ -2048,7 +2068,7 @@ export class NativeServerImpl implements NativeServer {
       const value = line.slice(i + 1).trim();
       headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
     }
-    const timer = setTimeout(() => this.expireAuto(ctx.key), cfg.ttlMs);
+    const timer = setTimeout(() => this.expireAuto(ctx.key), ttlMs);
     (timer as any).unref?.();
     this.autoPromoted.set(ctx.key, {
       route: { status, headers, body: body.slice() },
@@ -2500,9 +2520,10 @@ function compileJsonShape(value: unknown, seen: Set<object>, depth: number): str
 
 function normalizeAutoFastRoutes(
   v: NativeServeOptions["autoFastRoutes"],
-): { after: number; ttlMs: number; maxRoutes: number } | null {
-  if (!v) return null;
-  const o = v === true ? {} : v;
+): { after: number; ttlMs: number; maxRoutes: number; safe: boolean } | null {
+  if (v === false) return null;
+  const safe = v === undefined || v === "safe";
+  const o = v === true || safe ? {} : v;
   const clamp = (n: number | undefined, dflt: number, lo: number, hi: number) =>
     n === undefined || !Number.isFinite(n)
       ? dflt
@@ -2513,6 +2534,7 @@ function normalizeAutoFastRoutes(
     after: clamp(o.after, 3, 1, 1000),
     ttlMs: clamp(o.ttlMs, 60_000, 1, 2_147_483_647),
     maxRoutes,
+    safe,
   };
 }
 

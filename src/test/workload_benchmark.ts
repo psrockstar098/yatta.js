@@ -169,13 +169,23 @@ async function runSuite() {
   );
 
   for (const c of concurrencyTiers) {
-    const res = await runWorkloadTest(
-      runtime,
-      ioGraph,
-      "jsonPayload",
-      (idx) => ({ ...SAMPLE_PAYLOAD, id: idx }),
-      c,
-    );
+    // Laptop run 3: 25k JSON took longer than 50k (one-off GC/
+    // thermal pause in a single-run tier). Big JSON tiers run
+    // 3x and report the median duration; VM repeats showed no
+    // structural dip (25k always ~half of 50k).
+    const reps = c >= 25_000 ? 3 : 1;
+    const results = [];
+    for (let r = 0; r < reps; r++) {
+      results.push(await runWorkloadTest(
+        runtime,
+        ioGraph,
+        "jsonPayload",
+        (idx) => ({ ...SAMPLE_PAYLOAD, id: idx }),
+        c,
+      ));
+    }
+    results.sort((a, b) => parseFloat(a.duration) - parseFloat(b.duration));
+    const res = results[Math.floor(results.length / 2)]!;
     console.log(
       `| ${res.concurrency.toString().padStart(11)} | ${res.duration.padStart(9)} | ${res.ops.padStart(18)} | ${res.p50.padStart(8)} | ${res.p90.padStart(8)} | ${res.p99.padStart(8)} | ${res.p999.padStart(10)} | ${res.max.padStart(8)} |`,
     );

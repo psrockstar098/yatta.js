@@ -249,11 +249,17 @@ server.native; // true = Zig server, false = Bun.serve fallback
   `jsonShape` compiles a JSON object with typed placeholders
   (`"{{params.id:number}}"`, `"{{query.q}}"`) to a Zig-rendered
   template — numbers/booleans unquoted, strings escaped, invalid
-  typed values render `null`. `autoFastRoutes: true` (or
-  `{ after, ttlMs, maxRoutes }`) promotes a GET route to Zig
-  after N identical public 200 responses (no credentials, no
-  Set-Cookie/private/no-store, no query) and expires it back to
-  JS after the TTL. Complex handlers stay JS, unchanged.
+  typed values render `null`. Auto-promotion is on by default
+  in safe mode: a GET route whose handler declares the response
+  cacheable (`Cache-Control: public` and/or positive
+  `max-age`/`s-maxage`, no Vary/Set-Cookie/private/no-store)
+  promotes to Zig after 3 identical 200s, for at most
+  min(max-age, 60s), then expires back to JS. Identical but
+  undeclared responses never promote by default — they can
+  still depend on tenant/IP/custom headers or logging.
+  `autoFastRoutes: true` (or `{ after, ttlMs, maxRoutes }`) is
+  the aggressive opt-in for any identical public GET 200;
+  `false` disables. Complex handlers stay JS, unchanged.
   Events/jobs/cache/rate/circuit state already lives in Zig
   (`nativeEvents`, `nativeJobs`, `nativeCache`, `reliability`);
   durable jobs stay on SQLite — BEAT is the shared multi-process

@@ -107,18 +107,20 @@ async function startYattaNativeFast(port: number): Promise<Server> {
 }
 
 /**
- * Native dynamic handler + autoFastRoutes: the identical public
- * GET 200 promotes to Zig after 3 hits, so this measures the
- * zero-JS lane a real app gets by opting in — labeled, because
- * it is not the pure dynamic workload above.
+ * Native dynamic handler with the safe-default autoFastRoutes:
+ * the handler declares the response cacheable
+ * (Cache-Control: public, max-age=60), so after 3 identical
+ * hits Zig serves it zero-JS — the lane a real app gets by
+ * default for declared-cacheable routes. Labeled, because it
+ * is not the pure dynamic workload above.
  */
 async function startYattaNativeAuto(port: number): Promise<Server> {
   const { nativeServe } = await import("../native/server");
   const server = nativeServe({
     port,
     hostname: "127.0.0.1",
-    autoFastRoutes: true,
-    fetch: () => Response.json(PAYLOAD),
+    fetch: () =>
+      Response.json(PAYLOAD, { headers: { "cache-control": "public, max-age=60" } }),
   } as any);
   return {
     name: "Yatta Native Auto",

@@ -64,7 +64,7 @@ async function runTuningSuite() {
 
   // 1. TOPOLOGY MATRIX (10,000 Tasks)
   console.log(
-    `[1] Hardware Topology Matrix Sweep (10,000 tasks, ${navigator.hardwareConcurrency} cores, 2 rounds rotated order, median):`,
+    `[1] Hardware Topology Matrix Sweep (10,000 tasks, ${navigator.hardwareConcurrency} cores, 1 discarded warmup round + 3 rotated rounds, true median):`,
   );
   console.log(
     "| Configuration | Threads | Duration  | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |",
@@ -81,15 +81,23 @@ async function runTuningSuite() {
   ];
 
   // Fixed order measures warmup/thermal state, not topology
-  // (the first sweep's ranking inverted after a scheduler fix).
-  // Two rounds, second reversed; report the median ops/s.
+  // (the first sweep's ranking inverted after a scheduler fix,
+  // and laptop run 3 showed round 1 cold-start bias up to 3.6x).
+  // One discarded warmup round, then 3 measured rounds rotated
+  // by one position each; odd count so the median is a real
+  // middle run (median-of-2 silently picked the max).
   const runs = new Map<string, Awaited<ReturnType<typeof testTopology>>[]>();
-  for (const order of [configs, [...configs].reverse()]) {
+  for (let round = 0; round < 4; round++) {
+    const order = configs.map((_, i) => configs[(i + round) % configs.length]!);
     for (const c of order) {
       const res = await testTopology(c.cpu, c.io, 10_000);
       const key = `${c.cpu}+${c.io}`;
-      runs.set(key, [...(runs.get(key) ?? []), res]);
-      console.log(`  round ${key}: ${res.ops} ops/s`);
+      if (round === 0) {
+        console.log(`  warmup ${key}: ${res.ops} ops/s (discarded)`);
+      } else {
+        runs.set(key, [...(runs.get(key) ?? []), res]);
+        console.log(`  round ${round} ${key}: ${res.ops} ops/s`);
+      }
     }
   }
   for (const c of configs) {

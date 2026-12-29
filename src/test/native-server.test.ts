@@ -1015,4 +1015,40 @@ describe("native server", () => {
       expect(hits).toBe(before + 3);
     } finally { await server.stop(true); }
   });
+
+  test("autoFastRoutes safe default: only declared-cacheable promotes", async () => {
+    let hits = 0;
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1", // no autoFastRoutes: safe default
+      fetch(req: Request) {
+        hits++;
+        const path = new URL(req.url).pathname;
+        if (path === "/cacheable")
+          return Response.json({ ok: true }, { headers: { "cache-control": "public, max-age=60" } });
+        return Response.json({ ok: true, path });
+      },
+    } as any);
+    try {
+      // Identical but undeclared: never promotes by default.
+      for (let i = 0; i < 5; i++) await (await fetch(`http://127.0.0.1:${server.port}/plain`)).json();
+      expect(hits).toBe(5);
+      // Declared cacheable: promotes after 3, then Zig serves.
+      for (let i = 0; i < 3; i++) await (await fetch(`http://127.0.0.1:${server.port}/cacheable`)).json();
+      const before = hits;
+      const promoted = await fetch(`http://127.0.0.1:${server.port}/cacheable`);
+      expect(await promoted.json()).toEqual({ ok: true });
+      if (server.native) expect(hits).toBe(before);
+    } finally { await server.stop(true); }
+
+    // false disables even declared-cacheable promotion.
+    let hits2 = 0;
+    const off = nativeServe({
+      port: 0, hostname: "127.0.0.1", autoFastRoutes: false,
+      fetch() { hits2++; return Response.json({ ok: true }, { headers: { "cache-control": "public, max-age=60" } }); },
+    } as any);
+    try {
+      for (let i = 0; i < 5; i++) await (await fetch(`http://127.0.0.1:${off.port}/cacheable`)).json();
+      expect(hits2).toBe(5);
+    } finally { await off.stop(true); }
+  });
 });
