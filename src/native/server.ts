@@ -1305,8 +1305,8 @@ export class NativeServerImpl implements NativeServer {
         const recLen = 20 + lr.raw.length;
         if (this.respLen + recLen + 3 > this.respBuf.length) {
           if (this.respCount > 0) this.flushResponses();
-          if (4 + recLen > this.respBuf.length) {
-            const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+          if (4 + recLen + 3 > this.respBuf.length) {
+            const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
             grown.set(this.respBuf.subarray(0, this.respLen));
             this.respBuf = grown;
             this.resp32 = new Uint32Array(grown.buffer);
@@ -1337,8 +1337,8 @@ export class NativeServerImpl implements NativeServer {
     const recLen = 20 + headBytes.length + wireBody.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
-      if (4 + recLen > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+      if (4 + recLen + 3 > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
@@ -1516,8 +1516,8 @@ export class NativeServerImpl implements NativeServer {
       const recLen = 20 + headBytes.length;
       if (this.respLen + recLen + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
-        if (4 + recLen > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+        if (4 + recLen + 3 > this.respBuf.length) {
+          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1702,8 +1702,8 @@ export class NativeServerImpl implements NativeServer {
     const recLen = 20 + headBytes.length + body.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
-      if (4 + recLen > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+      if (4 + recLen + 3 > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
@@ -1740,8 +1740,8 @@ export class NativeServerImpl implements NativeServer {
       const recMax = 20 + headBytes.length + maxBody;
       if (this.respLen + recMax + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
-        if (4 + recMax > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
+        if (4 + recMax + 3 > this.respBuf.length) {
+          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax + 3));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1768,8 +1768,8 @@ export class NativeServerImpl implements NativeServer {
       const recMax2 = 20 + last.bytes.length;
       if (this.respLen + recMax2 + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
-        if (4 + recMax2 > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2));
+        if (4 + recMax2 + 3 > this.respBuf.length) {
+          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2 + 3));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1799,8 +1799,8 @@ export class NativeServerImpl implements NativeServer {
     const recMax = 20 + guessHeadLen + 8 + maxBody;
     if (this.respLen + recMax + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
-      if (4 + recMax > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
+      if (4 + recMax + 3 > this.respBuf.length) {
+        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax + 3));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
