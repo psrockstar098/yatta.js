@@ -23,8 +23,12 @@
  * load generator competes with the servers for the same cores, and the JIT state
  * depends on what ran before. A fixed order therefore measures the order.
  *
- * So each framework is started in a separate process, the runs are repeated, and the
- * median is reported with the observed spread. If the spread overlaps another
+ * So each framework is started in a separate process, the load client runs in
+ * its own process too (Run4: in-process client shared the native server's JS
+ * thread on a 2-core laptop — Native/Fast swung -26%/-33% with 67% spread
+ * while Bun.serve baselines stayed steady, a bench-topology artifact), the
+ * runs are repeated in balanced rotated order, and the median is reported
+ * with the observed spread. If the spread overlaps another
  * framework, the honest answer is that they are the same, and this now says so instead
  * of printing whichever number came out first.
  *
@@ -64,7 +68,7 @@ async function startYatta(port: number): Promise<Server> {
   const api = createAPI();
   api.get("/json", () => API.json(PAYLOAD));
   const server = Bun.serve({ port, fetch: (req) => api.handle(req, {}) });
-  return { name: "Yatta", url: `http://127.0.0.1:${port}/json`, close: () => server.stop(true) };
+  return { name: "Yatta", url: `http://127.0.0.1:${server.port}/json`, close: () => server.stop(true) };
 }
 
 /**
@@ -81,7 +85,7 @@ async function startYattaNative(port: number): Promise<Server> {
   } as any);
   return {
     name: "Yatta Native",
-    url: `http://127.0.0.1:${port}/json`,
+    url: `http://127.0.0.1:${server.port}/json`,
     close: () => server.stop(true),
   };
 }
@@ -101,7 +105,7 @@ async function startYattaNativeFast(port: number): Promise<Server> {
   } as any);
   return {
     name: "Yatta Native Fast",
-    url: `http://127.0.0.1:${port}/json`,
+    url: `http://127.0.0.1:${server.port}/json`,
     close: () => server.stop(true),
   };
 }
@@ -124,7 +128,7 @@ async function startYattaNativeAuto(port: number): Promise<Server> {
   } as any);
   return {
     name: "Yatta Native Auto",
-    url: `http://127.0.0.1:${port}/json`,
+    url: `http://127.0.0.1:${server.port}/json`,
     close: () => server.stop(true),
   };
 }
@@ -137,7 +141,7 @@ async function startExpress(port: number): Promise<Server> {
   await new Promise((r) => server.once("listening", r));
   return {
     name: "Express",
-    url: `http://127.0.0.1:${port}/json`,
+    url: `http://127.0.0.1:${(server.address() as any).port}/json`,
     close: () => new Promise((r, j) => server.close((e: any) => (e ? j(e) : r()))),
   };
 }
@@ -147,7 +151,7 @@ async function startFastify(port: number): Promise<Server> {
   const app = Fastify();
   app.get("/json", async () => PAYLOAD);
   await app.listen({ port, host: "127.0.0.1" });
-  return { name: "Fastify", url: `http://127.0.0.1:${port}/json`, close: () => app.close() };
+  return { name: "Fastify", url: `http://127.0.0.1:${(app.server.address() as any).port}/json`, close: () => app.close() };
 }
 
 async function startHono(port: number): Promise<Server> {
@@ -155,14 +159,14 @@ async function startHono(port: number): Promise<Server> {
   const app = new Hono();
   app.get("/json", (c) => c.json(PAYLOAD));
   const server = Bun.serve({ port, fetch: app.fetch });
-  return { name: "Hono", url: `http://127.0.0.1:${port}/json`, close: () => server.stop(true) };
+  return { name: "Hono", url: `http://127.0.0.1:${server.port}/json`, close: () => server.stop(true) };
 }
 
 async function startElysia(port: number): Promise<Server> {
   const { Elysia } = await import("elysia");
   const app = new Elysia().get("/json", () => PAYLOAD);
   app.listen(port);
-  return { name: "Elysia", url: `http://127.0.0.1:${port}/json`, close: () => { void app.stop(); } };
+  return { name: "Elysia", url: `http://127.0.0.1:${app.server!.port}/json`, close: () => { void app.stop(); } };
 }
 
 async function startKoa(port: number): Promise<Server> {
@@ -176,7 +180,7 @@ async function startKoa(port: number): Promise<Server> {
   await new Promise((r) => server.once("listening", r));
   return {
     name: "Koa",
-    url: `http://127.0.0.1:${port}/json`,
+    url: `http://127.0.0.1:${(server.address() as any).port}/json`,
     close: () => new Promise((r, j) => server.close((e: any) => (e ? j(e) : r()))),
   };
 }
@@ -184,7 +188,7 @@ async function startKoa(port: number): Promise<Server> {
 /** Raw Bun, no framework. The ceiling any of the above is measured against. */
 async function startRawBun(port: number): Promise<Server> {
   const server = Bun.serve({ port, fetch: () => Response.json(PAYLOAD) });
-  return { name: "Raw Bun", url: `http://127.0.0.1:${port}/json`, close: () => server.stop(true) };
+  return { name: "Raw Bun", url: `http://127.0.0.1:${server.port}/json`, close: () => server.stop(true) };
 }
 
 const STARTERS: Record<string, (port: number) => Promise<Server>> = {
@@ -241,23 +245,44 @@ function percentile(sorted: number[], p: number): number {
 
 async function benchOne(key: string, repeats: number): Promise<Result> {
   const start = STARTERS[key]!;
-  const server = await start(4111);
+  // Ephemeral port: fixed-port reuse across ~50 sequential
+  // children churns TIME_WAIT/ephemeral state on the laptop.
+  const server = await start(0);
 
   const samples: number[] = [];
   let last: Result | null = null;
 
   for (let i = 0; i < repeats; i++) {
-    await measure(server.url, WARMUP);
-    const { rps, latencies } = await measure(server.url, TOTAL);
-    samples.push(rps);
-    latencies.sort((a, b) => a - b);
+    // Load client in its own process: in-process fetch workers
+    // share the native server's JS thread (its poll loop blocks
+    // in Zig up to 2ms slices), which starved the client and
+    // made Native/Fast bistable on 2 cores (Run4).
+    // Async spawn, never spawnSync: the server lives in this
+    // process, so blocking its event loop would starve it.
+    const client = Bun.spawn([process.execPath, import.meta.path, "--client", server.url], {
+      env: process.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, status] = await Promise.all([
+      new Response(client.stdout).text(),
+      new Response(client.stderr).text(),
+      client.exited,
+    ]);
+    const line = stdout.split("\n").find((l) => l.startsWith("__YATTA_CLIENT__"));
+    if (!line || status !== 0) {
+      console.error(stderr);
+      throw new Error(`${key} client produced no result (exit ${status})`);
+    }
+    const m = JSON.parse(line.slice("__YATTA_CLIENT__".length));
+    samples.push(m.rps);
     last = {
       name: server.name,
-      rps,
-      avg: latencies.reduce((s, v) => s + v, 0) / latencies.length,
-      p50: percentile(latencies, 0.5),
-      p95: percentile(latencies, 0.95),
-      p99: percentile(latencies, 0.99),
+      rps: m.rps,
+      avg: m.avg,
+      p50: m.p50,
+      p95: m.p95,
+      p99: m.p99,
       samples,
       median: 0,
       spread: 0,
@@ -277,6 +302,23 @@ async function benchOne(key: string, repeats: number): Promise<Result> {
 
 const args = process.argv.slice(2);
 
+if (args.includes("--client")) {
+  const url = args[args.indexOf("--client") + 1]!;
+  await measure(url, WARMUP);
+  const { rps, latencies } = await measure(url, TOTAL);
+  latencies.sort((a, b) => a - b);
+  process.stdout.write(
+    `\n__YATTA_CLIENT__${JSON.stringify({
+      rps,
+      avg: latencies.reduce((s, v) => s + v, 0) / latencies.length,
+      p50: percentile(latencies, 0.5),
+      p95: percentile(latencies, 0.95),
+      p99: percentile(latencies, 0.99),
+    })}\n`,
+  );
+  process.exit(0);
+}
+
 if (args.includes("--only")) {
   const key = args[args.indexOf("--only") + 1]!;
   const repeats = args.includes("--repeats") ? Number(args[args.indexOf("--repeats") + 1]) : REPEATS;
@@ -294,13 +336,15 @@ if (args.includes("--only")) {
  * The order is rotated between repetitions so no framework is always measured on a
  * freshly started process or always last.
  */
-const keys = ["yatta", "yatta-native", "yatta-native-fast", "raw", "hono", "elysia", "express", "fastify", "koa"];
+const keys = ["yatta", "yatta-native", "yatta-native-fast", "yatta-native-auto", "raw", "hono", "elysia", "express", "fastify", "koa"];
 const collected = new Map<string, Result[]>();
 
 for (let rep = 0; rep < REPEATS; rep++) {
-  // Balanced rotation: every framework takes every position across reps,
-  // instead of forward/reverse/forward pinning Yatta to 1,7,1.
-  const shift = rep % keys.length;
+  // Balanced rotation: stride 3 (coprime with key count) so
+  // positions actually rotate across 5 reps — shift=rep pinned
+  // Native/Fast early in reps 0-2 and late in 3-4, correlating
+  // lane with heat-soak drift over the run (Run4).
+  const shift = (rep * 3) % keys.length;
   const rotated = [...keys.slice(shift), ...keys.slice(0, shift)];
 
   for (const key of rotated) {
@@ -324,6 +368,9 @@ for (let rep = 0; rep < REPEATS; rep++) {
     const bucket = collected.get(key) ?? [];
     bucket.push(parsed);
     collected.set(key, bucket);
+    // Settle between children: back-to-back spawns measure the
+    // previous child's heat/socket teardown, not just the lane.
+    await Bun.sleep(250);
   }
 }
 
@@ -363,7 +410,7 @@ console.log("=======================================================\n");
 console.log("Route:  GET /json");
 console.log(
   `Load:   ${TOTAL.toLocaleString()} requests, ${CONCURRENCY} concurrent closed-loop fetch workers\n` +
-    `Method: one process per framework, ${REPEATS} repetitions each, median reported.\n` +
+    `Method: one process per framework + separate client process, ${REPEATS} repetitions each, median reported.\n` +
     `All frameworks run under Bun; Express/Fastify/Koa via Bun's Node-compat HTTP server, not Node.\n` +
     `Bare single-route dispatch only — no auth/db/middleware. Client shares the runner.\n`,
 );

@@ -102,7 +102,7 @@ async function runSuite() {
     "=========================================================================\n",
   );
 
-  const runtime = new FrameworkRuntime(); // default topology (2 CPU + 1 IO on 2 cores)
+  const runtime = new FrameworkRuntime(); // default topology (1 CPU + 2 IO on 2 cores)
   await runtime.start();
 
   const ioGraph = await runtime.registerSubsystem({

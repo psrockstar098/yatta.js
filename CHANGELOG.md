@@ -18,6 +18,22 @@ All notable changes to Yatta JS are documented here. The format follows
 - Telemetry failures are shown in the dashboard footer instead
   of being swallowed silently.
 
+### Changed — 1+2 low-core topology, native auto-observe cache, bench client isolation (2026-12-29)
+- **Worker topology:** exactly-2-core default is now **1 CPU + 2 IO**
+  (was 2+1). Run4 rotated sweep: 1+2 224,095 ops/s p50 22.97ms
+  spread 14% vs 2+1 195,090 p50 29.51 spread 34%; earlier 2+1
+  win was fixed-order/median-of-2 artifact on an IO-only sweep.
+  CPU-heavy fleets pass `cpuWorkers: 2` explicitly.
+- **Native:** safe-default auto-promotion observation is cached
+  (per-target ctx + rejected-head negative cache), removing the
+  ~3% per-request regex/lowercase cost on undeclared responses.
+- **Bench:** comparison load client runs in its own process,
+  ephemeral ports, stride-3 balanced rotation, 250ms settle,
+  Native Auto lane included. Run4 Native/Fast -26%/-33% swing
+  was in-process-client starvation on 2 cores, not a Fast
+  regression (Fast lane unchanged; VM rotated head-to-head
+  Fast 22,408 spread 3.4% > Yatta 20,743 / Raw 20,677).
+
 ### Changed — safe-default auto-promotion + bench methodology (2026-12-29)
 - **Native Fast/Auto:** explicit `fastRoutes` unchanged.
   Auto-promotion is now on by default in safe mode only:

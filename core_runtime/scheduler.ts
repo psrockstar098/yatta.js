@@ -358,22 +358,24 @@ export class HardwareAwareScheduler {
 
   public computeTopology(options?: SchedulerOptions): HardwareTopology {
     const cores = navigator.hardwareConcurrency || 2;
-    // Low-core hosts: exactly 2 cores = 2 CPU + 1 IO; 1 core = 1 + 1.
-    // Dominic's 2-core laptop, after the scheduler-overhead fix
-    // (76us -> 8.3us): topology sweep 2+1 = 194,539 ops/s,
-    // 2+2 = 184,813, 1+2 = 182,366, 1+1 = 146,163. The faster
-    // scheduler flipped the optimum: the runtime is now
-    // worker-parallelism bound, and CPU-pool tasks (micro-compute,
-    // JSON transforms registered as cpu) need both cores. Caveat:
-    // the sweep ran configs in fixed order, so tbenchmark now
-    // rotates order over two rounds to confirm on the laptop.
-    // IO-heavy fleets can still pass ioWorkers: 2 explicitly.
+    // Low-core hosts: exactly 2 cores = 1 CPU + 2 IO; 1 core = 1 + 1.
+    // Run4 laptop sweep (discarded warmup, rotated rounds, true
+    // median): 1+2 = 224,095 ops/s p50 22.97ms spread 14%,
+    // 2+2 = 232,921 p50 21.87, 1+1 = 220,994 p50 28.56,
+    // 2+1 = 195,090 p50 29.51 spread 34%. The earlier 2+1 win
+    // was artifact: fixed order, median-of-2 picking the max,
+    // and the sweep only dispatches IO tasks (CPU workers idle).
+    // Shipped subsystems are IO-majority (db/cache/mail/storage/
+    // events/cron vs auth/jobs), and >2-core formula is already
+    // IO-biased, so 1+2 also removes the discontinuity where a
+    // 2-core host got more CPU workers than a 3-core host.
+    // CPU-heavy fleets can pass cpuWorkers: 2 explicitly.
     const cpuWorkers =
       nonNegInt("cpuWorkers", options?.cpuWorkers) ??
-      (cores === 2 ? 2 : cores < 2 ? 1 : Math.max(1, Math.floor(cores * 0.35)));
+      (cores <= 2 ? 1 : Math.max(1, Math.floor(cores * 0.35)));
     const ioWorkers =
       nonNegInt("ioWorkers", options?.ioWorkers) ??
-      (cores <= 2 ? 1 : Math.min(16, Math.floor(cores * 0.8)));
+      (cores === 2 ? 2 : cores < 2 ? 1 : Math.min(16, Math.floor(cores * 0.8)));
 
     return {
       cpuCores: cores,

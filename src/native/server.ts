@@ -556,6 +556,16 @@ export class NativeServerImpl implements NativeServer {
   >();
   private autoPromotedBytes = 0;
   private autoInstalling = false;
+  // Hot-path caches: safe-default observe otherwise pays
+  // key alloc + regex + split + toLowerCase + 3 regexes on
+  // EVERY dynamic GET forever (~3% measured), including
+  // responses that can never promote. Ctx cache is keyed by
+  // target (credential headers still checked per request);
+  // rejected cache remembers key -> exact head that safe mode
+  // rejected as undeclared-cacheable. Both bounded, cleared
+  // wholesale when full (rare, correctness-neutral).
+  private autoCtxCache = new Map<string, AutoObserveCtx | null>();
+  private autoRejected = new Map<string, string>();
   private sockets = new Map<bigint, NativeWebSocketImpl>();
   private topics = new Map<string, Set<NativeWebSocketImpl>>();
   // Responses serialize straight into one reusable buffer (u32
@@ -724,6 +734,8 @@ export class NativeServerImpl implements NativeServer {
     this.autoPromoted.clear();
     this.autoPromotedBytes = 0;
     this.autoCandidates.clear();
+    this.autoCtxCache.clear();
+    this.autoRejected.clear();
     this.onStop?.();
     this.onStop = undefined;
     const threads = this.handlerWorkerThreads;
@@ -1992,24 +2004,35 @@ export class NativeServerImpl implements NativeServer {
   ): AutoObserveCtx | null {
     if (!this.autoCfg || method !== "GET" || isUpgrade) return null;
     if (
-      !target.startsWith("/") ||
-      target.includes("?") ||
-      target.includes("#") ||
-      /[\s\u0000-\u001f\u007f]/.test(target)
-    )
-      return null;
-    if (
       headers["authorization"] !== undefined ||
       headers["cookie"] !== undefined ||
       headers["proxy-authorization"] !== undefined ||
       headers["x-api-key"] !== undefined
     )
       return null;
-    const key = `GET ${target}`;
-    if (this.opts.fastRoutes?.[key] || this.autoPromoted.has(key)) return null;
-    for (const seg of target.split("/"))
-      if (seg.startsWith(":") || seg === "*") return null;
-    return { key };
+    const cached = this.autoCtxCache.get(target);
+    if (cached !== undefined) {
+      // Promoted since caching: stop observing.
+      if (cached && this.autoPromoted.has(cached.key)) return null;
+      return cached;
+    }
+    let ctx: AutoObserveCtx | null = null;
+    if (
+      target.startsWith("/") &&
+      !target.includes("?") &&
+      !target.includes("#") &&
+      !/[\s\u0000-\u001f\u007f]/.test(target)
+    ) {
+      const key = `GET ${target}`;
+      if (!this.opts.fastRoutes?.[key] && !this.autoPromoted.has(key)) {
+        ctx = { key };
+        for (const seg of target.split("/"))
+          if (seg.startsWith(":") || seg === "*") { ctx = null; break; }
+      }
+    }
+    if (this.autoCtxCache.size >= 4096) this.autoCtxCache.clear();
+    this.autoCtxCache.set(target, ctx);
+    return ctx;
   }
 
   /** Count identical buffered 200s; on the Nth, promote the
@@ -2021,6 +2044,9 @@ export class NativeServerImpl implements NativeServer {
     const cfg = this.autoCfg;
     if (!cfg || this.autoInstalling || !this.running || this.stopping) return;
     if (status !== 200 || body.length > 65536 || head.length > 8192) return;
+    // Negative cache: same route + same head already rejected
+    // by safe mode as undeclared-cacheable — skip all scanning.
+    if (cfg.safe && this.autoRejected.get(ctx.key) === head) return;
     const lower = head.toLowerCase();
     if (
       lower.includes("set-cookie:") ||
@@ -2037,7 +2063,11 @@ export class NativeServerImpl implements NativeServer {
       const cc = /(?:^|\r\n)cache-control:[^\r\n]*/.exec(lower)?.[0] ?? "";
       const age = /(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(cc);
       const declaredSec = age ? Number(age[1]) : 0;
-      if (!cc.includes("public") && declaredSec <= 0) return;
+      if (!cc.includes("public") && declaredSec <= 0) {
+        if (this.autoRejected.size >= 4096) this.autoRejected.clear();
+        this.autoRejected.set(ctx.key, head);
+        return;
+      }
       if (declaredSec > 0) ttlMs = Math.min(ttlMs, declaredSec * 1000);
       if (ttlMs <= 0) return;
     }

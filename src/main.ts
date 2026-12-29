@@ -49,7 +49,7 @@ const isLeader = !isCluster || clusterId === "0";
 export const runtime = createRuntime({
   // Cluster child: 1+1 (the cluster provides parallelism).
   // Otherwise the scheduler's hardware topology decides
-  // (2 cores = 2 CPU + 1 IO; see core_runtime/scheduler.ts) —
+  // (2 cores = 1 CPU + 2 IO; see core_runtime/scheduler.ts) —
   // hardcoding 2+2 here oversubscribed 2-core hosts.
   ...(isCluster ? { cpuWorkers: 1, ioWorkers: 1 } : {}),
   silent: !isLeader,

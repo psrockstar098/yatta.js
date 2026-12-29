@@ -5,12 +5,12 @@ import { FrameworkRuntime, QueueFullError, TaskTimeoutError } from "../../core_r
 const fixture = new URL("./fixtures/bench_fixture.ts", import.meta.url);
 
 describe("runtime backpressure/deadlines/topology", () => {
-  test("low-core default topology is 2 CPU + 1 IO on 2 cores", () => {
+  test("low-core default topology is 1 CPU + 2 IO on 2 cores", () => {
     const rt = new FrameworkRuntime({ silent: true });
     const t = rt.getTopology();
     if (t.cpuCores === 2) {
-      expect(t.cpuWorkers).toBe(2);
-      expect(t.ioWorkers).toBe(1);
+      expect(t.cpuWorkers).toBe(1);
+      expect(t.ioWorkers).toBe(2);
       expect(t.totalWorkers).toBe(3);
     } else if (t.cpuCores < 2) {
       expect(t.cpuWorkers).toBe(1);

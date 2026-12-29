@@ -1,8 +1,8 @@
 // src/test/benchmark.ts
 import { FrameworkRuntime } from "../../core_runtime";
 
-// Default topology: on 2 cores this is 2 CPU + 1 IO (the laptop
-// sweep winner); hardcoding 2+2 oversubscribed 2-core hosts.
+// Default topology: on 2 cores this is 1 CPU + 2 IO (Run4
+// rotated sweep); hardcoding 2+2 oversubscribed 2-core hosts.
 const runtime = new FrameworkRuntime();
 
 const fixturePath = new URL("./fixtures/bench_fixture.ts", import.meta.url);

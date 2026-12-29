@@ -20,11 +20,11 @@ describe("Worker Runtime Verification", () => {
     expect(topology.cpuWorkers).toBeGreaterThanOrEqual(1);
     expect(topology.ioWorkers).toBeGreaterThanOrEqual(1);
 
-    // Exactly 2 cores: 2 CPU + 1 IO — after the scheduler fix the
-    // laptop sweep put 2+1 first (194,539 ops/s vs 1+1 146,163).
+    // Exactly 2 cores: 1 CPU + 2 IO — Run4 rotated sweep put
+    // 1+2 at 224,095 ops/s p50 22.97 vs 2+1 195,090 p50 29.51.
     if (topology.cpuCores === 2) {
-      expect(topology.cpuWorkers).toBe(2);
-      expect(topology.ioWorkers).toBe(1);
+      expect(topology.cpuWorkers).toBe(1);
+      expect(topology.ioWorkers).toBe(2);
       expect(topology.totalWorkers).toBe(3);
     }
   });
