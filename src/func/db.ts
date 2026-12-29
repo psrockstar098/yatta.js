@@ -28,7 +28,8 @@ export const schema = {
     // adds them to existing databases on open.
     previousRefreshTokenHash: col.text().nullable(),
     rotatedAt: col.date().nullable(),
-    expiresAt: col.date(),
+    // Indexed for the chunked expired-session cleanup range delete.
+    expiresAt: col.date().index(),
     refreshVersion: col.integer().default(0),
     deviceId: col.text().nullable(),
     deviceName: col.text().nullable(),
@@ -52,7 +53,8 @@ export const schema = {
     userId: col.text().references("users.id", { onDelete: "CASCADE" }),
     tokenHash: col.text().unique(),
     type: col.text(),
-    expiresAt: col.date(),
+    // Indexed for the chunked expired-token cleanup range delete.
+    expiresAt: col.date().index(),
   },
   passkeys: {
     id: col.text().primaryKey(),

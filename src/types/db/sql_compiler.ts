@@ -80,6 +80,27 @@ export class SqlCompiler {
     string,
     { sql: string; paramKeys: string[] }
   >();
+  /**
+   * Same shape-cache idea for INSERT (keyed by ordered payload keys)
+   * and simple scalar-equality DELETE. SQL templates only — params
+   * are re-serialized per call, and a miss runs the full validating
+   * compile before anything is stored, so validation errors are
+   * unchanged. Bounded like the select cache.
+   */
+  private readonly writeShapeCache = new Map<
+    string,
+    { sql: string; paramKeys: string[]; whereClause?: string }
+  >();
+
+  private storeWriteShape(
+    key: string,
+    sql: string,
+    paramKeys: string[],
+    whereClause?: string,
+  ): void {
+    if (this.writeShapeCache.size >= 512) this.writeShapeCache.clear();
+    this.writeShapeCache.set(key, { sql, paramKeys, whereClause });
+  }
   private readonly columnsFingerprint = new WeakMap<
     Map<string, ColumnDefinition>,
     { size: number; keys: string }
@@ -666,16 +687,26 @@ export class SqlCompiler {
       };
     }
 
+    const shapeKey = `i|${tableName}|${this.fingerprint(columns)}|${startAt}|${keys.join(",")}`;
+    const hit = this.writeShapeCache.get(shapeKey);
+    if (hit) {
+      return {
+        sql: hit.sql,
+        params: keys.map((k) =>
+          this.serializeValue(tableName, k, columns.get(k), payload[k]),
+        ),
+        nextParam: startAt + keys.length,
+      };
+    }
+
     let nextParam = startAt;
     const cols = keys.map((k) => this.dialect.quoteIdent(k)).join(", ");
     const placeholders = keys.map(() => this.dialect.placeholder(nextParam++)).join(", ");
     const values = keys.map((k) => this.serializeValue(tableName, k, columns.get(k), payload[k]));
+    const sql = `INSERT INTO ${qt} (${cols}) VALUES (${placeholders})${this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : ""};`;
+    this.storeWriteShape(shapeKey, sql, keys);
 
-    return {
-      sql: `INSERT INTO ${qt} (${cols}) VALUES (${placeholders})${this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : ""};`,
-      params: values,
-      nextParam,
-    };
+    return { sql, params: values, nextParam };
   }
 
   /**
@@ -751,14 +782,16 @@ export class SqlCompiler {
     setPayload: Record<string, unknown>,
     where: WhereClause<any>,
     opts: { returning?: boolean; startAt?: number } = {},
-  ): CompiledSql {
+  ): CompiledSql & { whereClause: string } {
     const startAt = opts.startAt ?? 1;
     const { setSql, params: setParams, nextParam } = this.compileSet(tableName, columns, setPayload, startAt);
     const { clause, params: whereParams } = this.compileWhere(tableName, columns, where, nextParam);
     const qt = this.dialect.quoteIdent(tableName);
     const returning = opts.returning && this.dialect.supportsReturning ? ` RETURNING ${this.returningColumns(columns)}` : "";
     const sql = `UPDATE ${qt} SET ${setSql}${clause ? ` WHERE ${clause}` : ""}${returning};`;
-    return { sql, params: [...setParams, ...whereParams] };
+    // whereClause rides along so Table's allowAll guard reuses this
+    // compile instead of compiling the WHERE a second time.
+    return { sql, params: [...setParams, ...whereParams], whereClause: clause };
   }
 
   compileDelete(
@@ -766,10 +799,65 @@ export class SqlCompiler {
     columns: Map<string, ColumnDefinition>,
     where: WhereClause<any>,
     startAt = 1,
-  ): CompiledSql {
+  ): CompiledSql & { whereClause: string } {
+    // Simple scalar-equality shapes (the deleteById shape) reuse a
+    // cached template; anything richer takes the full compile.
+    const shape = this.simpleWhereShape(columns, where);
+    const shapeKey = shape
+      ? `d|${tableName}|${this.fingerprint(columns)}|${startAt}|${shape.key}`
+      : null;
+    if (shapeKey && shape) {
+      const hit = this.writeShapeCache.get(shapeKey);
+      if (hit) {
+        return {
+          sql: hit.sql,
+          params: hit.paramKeys.map((k) =>
+            this.serializeValue(tableName, k, columns.get(k), where[k]),
+          ),
+          whereClause: hit.whereClause ?? "",
+        };
+      }
+    }
     const { clause, params } = this.compileWhere(tableName, columns, where, startAt);
     const qt = this.dialect.quoteIdent(tableName);
-    return { sql: `DELETE FROM ${qt}${clause ? ` WHERE ${clause}` : ""};`, params };
+    const sql = `DELETE FROM ${qt}${clause ? ` WHERE ${clause}` : ""};`;
+    if (shapeKey && shape) {
+      this.storeWriteShape(shapeKey, sql, shape.paramKeys, clause);
+    }
+    return { sql, params, whereClause: clause };
+  }
+
+  /**
+   * Eligibility + shape key for the DELETE template cache, mirroring
+   * the select cache: scalar/null/Date/boolean equality on known
+   * columns only. Returns null for anything else (operators, AND/OR,
+   * arrays, undefined, non-finite numbers, unknown columns) so those
+   * always run the full validating compile.
+   */
+  private simpleWhereShape(
+    columns: Map<string, ColumnDefinition>,
+    where: WhereClause<any>,
+  ): { key: string; paramKeys: string[] } | null {
+    if (!where || typeof where !== "object") return null;
+    const parts: string[] = [];
+    const paramKeys: string[] = [];
+    for (const [key, value] of Object.entries(where)) {
+      if (!columns.has(key)) return null;
+      if (value === null) {
+        parts.push(`${key}:n`);
+      } else if (
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        value instanceof Date ||
+        (typeof value === "number" && Number.isFinite(value))
+      ) {
+        parts.push(`${key}:v`);
+        paramKeys.push(key);
+      } else {
+        return null;
+      }
+    }
+    return { key: parts.join(","), paramKeys };
   }
 
   compileCount(

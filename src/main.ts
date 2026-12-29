@@ -361,17 +361,39 @@ async function bootstrap() {
     // Wrapping the router means every request produces a server span, a
     // duration observation and a trace id header, without any per-route work.
     // Declared before Bun.serve so the handler never touches a TDZ binding.
+    // Bounded pathname -> collapsed-route cache: the collapse regexes
+    // run once per distinct pathname instead of per sampled request.
+    // (Unsampled requests never reach the route callback at all — the
+    // sampling decision happens first inside instrument().) Capped
+    // with oldest-first eviction so a pathname flood cannot grow it
+    // without bound.
+    const collapsedRouteCache = new Map<string, string>();
+    const COLLAPSED_ROUTE_CAP = 1024;
     const instrumented = observer.instrument(
-      async (request: Request): Promise<Response> => routers(request, activeServer as any),
+      (request: Request): Response | Promise<Response> =>
+        routers(request, activeServer as any),
       (request: Request) => {
         const path =
           requestPathCache.get(request) ?? new URL(request.url).pathname;
+        const hit = collapsedRouteCache.get(path);
+        if (hit !== undefined) {
+          // Refresh recency so hot routes survive eviction.
+          collapsedRouteCache.delete(path);
+          collapsedRouteCache.set(path, hit);
+          return hit;
+        }
         // Collapse ids to a route pattern so spans aggregate by shape, not by
         // every concrete URL. Anchored to whole segments: unanchored, "/2fa"
         // became "/:nfa" and "/abcdef0123456789xyz" became "/:idxyz".
-        return path
+        const collapsed = path
           .replace(/\/[0-9a-f-]{16,}(?=\/|$)/gi, "/:id")
           .replace(/\/\d+(?=\/|$)/g, "/:n");
+        if (collapsedRouteCache.size >= COLLAPSED_ROUTE_CAP) {
+          const oldest = collapsedRouteCache.keys().next().value;
+          if (oldest !== undefined) collapsedRouteCache.delete(oldest);
+        }
+        collapsedRouteCache.set(path, collapsed);
+        return collapsed;
       },
     );
 

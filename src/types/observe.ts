@@ -663,6 +663,27 @@ export class ObserveError extends Error {
 // 4. Metrics & True Histogram / Quantiles
 // ────────────────────────────────────────────────────────────────────────────
 
+/*
+ * Label-cardinality cap per metric: a label value taken from request
+ * data (a raw pathname, a user id) would otherwise mint a new series
+ * per value and grow the registry without bound. Past the cap, new
+ * label sets fold into one overflow series; existing series keep
+ * updating exactly as before.
+ */
+const MAX_LABEL_SETS_PER_METRIC = 1024;
+const OVERFLOW_LABEL_KEY = "__overflow__";
+
+function cappedLabelKey(
+  existing: { has(key: string): boolean; size: number },
+  labels: Record<string, string>,
+): string {
+  const key = labelKey(labels);
+  if (existing.has(key) || existing.size < MAX_LABEL_SETS_PER_METRIC) {
+    return key;
+  }
+  return OVERFLOW_LABEL_KEY;
+}
+
 export class Counter {
   constructor(
     readonly name: string,
@@ -671,7 +692,7 @@ export class Counter {
   ) {}
 
   add(delta: number, labels: Record<string, string> = {}): number {
-    const key = labelKey(labels);
+    const key = cappedLabelKey(this.values, labels);
     const next = (this.values.get(key) ?? 0) + delta;
     this.values.set(key, next);
     return next;
@@ -686,7 +707,7 @@ export class Gauge {
   ) {}
 
   set(value: number, labels: Record<string, string> = {}): number {
-    this.values.set(labelKey(labels), value);
+    this.values.set(cappedLabelKey(this.values, labels), value);
     return value;
   }
 
@@ -746,7 +767,7 @@ export class Histogram {
   }
 
   observe(value: number, labels: Record<string, string> = {}): void {
-    const key = labelKey(labels);
+    const key = cappedLabelKey(this.state, labels);
     let s = this.state.get(key);
     if (!s) {
       s = {
@@ -1057,16 +1078,25 @@ export function isAlreadyObserved(error: unknown): boolean {
   return error instanceof Error && Boolean((error as any)[OBSERVED_ERROR]);
 }
 
-export function markObserved(error: unknown): void {
+export function markObserved(error: unknown, fingerprint?: string): void {
   if (error instanceof Error) {
     try {
       Object.defineProperty(error, OBSERVED_ERROR, {
-        value: true,
+        // The fingerprint rides along so a re-capture of the same error
+        // object can find its issue without re-parsing the stack.
+        value: fingerprint ?? true,
         enumerable: false,
         configurable: true,
       });
     } catch {}
   }
+}
+
+/** The fingerprint a previous capture stamped on this error, if any. */
+function observedFingerprint(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const value = (error as any)[OBSERVED_ERROR];
+  return typeof value === "string" ? value : undefined;
 }
 
 export interface Breadcrumb {
@@ -1125,12 +1155,43 @@ export interface ErrorIssue {
   sparkline: Array<{ minute: number; count: number }>;
 }
 
+/** Issue-queue bound: least-recently-seen issues evict past this. */
+const MAX_ISSUES = 1000;
+/** Per-issue route bound: new routes past this are not recorded. */
+const MAX_ROUTES_PER_ISSUE = 32;
+
 export class ErrorReporter {
   readonly issues = new Map<string, ErrorIssue>();
   readonly crumbsStorage = new AsyncLocalStorage<Breadcrumb[]>();
   private globalCrumbs: Breadcrumb[] = [];
 
   constructor(private readonly observer: Observer) {}
+
+  /**
+   * Insert/refresh an issue as most-recently-seen, evicting the
+   * least-recently-seen issues past MAX_ISSUES. Map iteration order is
+   * insertion order, so delete+set is the LRU touch and the first key
+   * is the eviction victim. Without this, distinct fingerprints (an
+   * error per user id in the message) grew the map forever.
+   */
+  private touchIssue(issue: ErrorIssue): void {
+    this.issues.delete(issue.fingerprint);
+    this.issues.set(issue.fingerprint, issue);
+    while (this.issues.size > MAX_ISSUES) {
+      const oldest = this.issues.keys().next().value;
+      if (oldest === undefined) break;
+      this.issues.delete(oldest);
+    }
+  }
+
+  private recordRoute(issue: ErrorIssue, route: string): void {
+    if (
+      issue.routes.length < MAX_ROUTES_PER_ISSUE &&
+      !issue.routes.includes(route)
+    ) {
+      issue.routes.push(route);
+    }
+  }
 
   breadcrumb(
     category: Breadcrumb["category"],
@@ -1158,6 +1219,18 @@ export class ErrorReporter {
     error: unknown,
     context: { request?: any; route?: string; handled?: boolean } = {},
   ): ErrorIssue {
+    // Already captured once: return its issue without re-parsing the
+    // stack or re-fingerprinting. (If that issue has since been
+    // evicted, fall through and capture afresh, as before.)
+    if (isAlreadyObserved(error)) {
+      const known = observedFingerprint(error);
+      const existing = known ? this.issues.get(known) : undefined;
+      if (existing) {
+        this.touchIssue(existing);
+        return existing;
+      }
+    }
+
     const now = performance.timeOrigin + performance.now();
     const parsedFrames = parseStackTrace(
       error instanceof Error ? error.stack : undefined,
@@ -1169,7 +1242,7 @@ export class ErrorReporter {
     if (isAlreadyObserved(error) && issue) {
       return issue;
     }
-    markObserved(error);
+    markObserved(error, fingerprint);
 
     const name = error instanceof Error ? error.name : typeof error;
     const message = error instanceof Error ? error.message : String(error);
@@ -1231,14 +1304,14 @@ export class ErrorReporter {
         occurrences: [],
         sparkline: [],
       };
-      this.issues.set(fingerprint, issue);
     } else if (issue.status === "resolved") {
       issue.status = "unresolved"; // regress on new occurrence
     }
+    this.touchIssue(issue);
 
     issue.count++;
     issue.lastSeen = now;
-    if (!issue.routes.includes(route)) issue.routes.push(route);
+    this.recordRoute(issue, route);
     issue.occurrences.unshift(occurrence);
     if (issue.occurrences.length > 25) issue.occurrences.pop();
 
@@ -1277,15 +1350,15 @@ export class ErrorReporter {
         occurrences: [],
         sparkline: [],
       };
-      this.issues.set(fingerprint, issue);
     } else if (issue.status === "resolved") {
       issue.status = "unresolved";
     }
+    this.touchIssue(issue);
 
     issue.count++;
     issue.lastSeen = occurrence.timestamp;
     const route = occurrence.request.route;
-    if (route && !issue.routes.includes(route)) issue.routes.push(route);
+    if (route) this.recordRoute(issue, route);
     issue.occurrences.unshift(occurrence);
     if (issue.occurrences.length > 25) issue.occurrences.pop();
 
@@ -1624,8 +1697,23 @@ export interface AuditRecord {
   meta?: Record<string, unknown>;
 }
 
+/**
+ * The unsampled-request marker carried in ALS instead of a Span.
+ * Sampling is decided before any route work; an unsampled request
+ * needs only its trace id (x-trace-id, error correlation) and the
+ * decision itself (so subsystem wrappers skip their work and child
+ * spans inherit unsampled) — not a Span object, attributes, an
+ * in-flight entry, or a breadcrumb trail.
+ */
+export interface UnsampledContext {
+  traceId: string;
+  spanId: string;
+  traceFlags: number;
+  sampled: false;
+}
+
 export class Tracer {
-  private storage = new AsyncLocalStorage<Span>();
+  private storage = new AsyncLocalStorage<Span | UnsampledContext>();
   private inFlightMap = new Map<
     string,
     {
@@ -1642,11 +1730,12 @@ export class Tracer {
   constructor(private readonly observer: Observer) {}
 
   get active(): Span | undefined {
-    return this.storage.getStore();
+    const store = this.storage.getStore();
+    return store instanceof Span ? store : undefined;
   }
 
   get activeTraceId(): string | undefined {
-    return this.active?.traceId;
+    return this.storage.getStore()?.traceId;
   }
 
   /**
@@ -1656,8 +1745,46 @@ export class Tracer {
    * rolls it), so this is false.
    */
   get activeUnsampled(): boolean {
-    const active = this.active;
-    return active !== undefined && !active.sampled;
+    const store = this.storage.getStore();
+    return store !== undefined && !store.sampled;
+  }
+
+  /**
+   * Decide sampling for a request before any route/span work: parse
+   * the upstream traceparent (its decision wins), otherwise roll the
+   * deterministic counter. Returns the trace id either way — clients
+   * and error occurrences correlate on it sampled or not.
+   */
+  decideRequest(req: Request): {
+    sampled: boolean;
+    traceId: string;
+    parent: TraceContext | null;
+  } {
+    const parent = parseTraceparent(req.headers.get("traceparent"));
+    const sampled = parent ? parent.sampled : this.sampleDecision();
+    return {
+      sampled,
+      traceId: parent?.traceId ?? generateTraceId(),
+      parent,
+    };
+  }
+
+  /** Run `fn` under an unsampled marker (see UnsampledContext). */
+  activateUnsampled<T>(
+    decision: { traceId: string; parent: TraceContext | null },
+    fn: () => T,
+  ): T {
+    return this.storage.run(
+      {
+        traceId: decision.traceId,
+        spanId: generateSpanId(),
+        traceFlags: decision.parent
+          ? decision.parent.traceFlags & ~0x01
+          : 0,
+        sampled: false,
+      },
+      fn,
+    );
   }
 
   /** Position in the deterministic sampling cycle. */
@@ -1679,14 +1806,15 @@ export class Tracer {
       ai?: AiSpanData;
     } = {},
   ): Span {
+    const store = this.storage.getStore();
     const parent =
       options.parent ??
-      (this.active
+      (store
         ? {
-            traceId: this.active.traceId,
-            spanId: this.active.spanId,
-            traceFlags: this.active.traceFlags,
-            sampled: this.active.sampled,
+            traceId: store.traceId,
+            spanId: store.spanId,
+            traceFlags: store.traceFlags,
+            sampled: store.sampled,
           }
         : undefined);
 
@@ -1751,18 +1879,45 @@ export class Tracer {
     return this.sampleCounter === 0;
   }
 
-  startRequestSpan(req: Request, route?: string): Span {
-    const parent = parseTraceparent(req.headers.get("traceparent"));
+  startRequestSpan(
+    req: Request,
+    route?: string,
+    preDecided?: {
+      sampled: boolean;
+      traceId: string;
+      parent: TraceContext | null;
+    },
+  ): Span {
+    // Sampling first: an unsampled request pays no route sanitising,
+    // no URL parse, no proxy-header reads, no attribute map, no
+    // in-flight entry — nothing will be recorded for it. The Span
+    // object still exists here because this API returns one; the
+    // instrument() fast path skips even that (UnsampledContext).
+    const decision = preDecided ?? this.decideRequest(req);
+    if (!decision.sampled) {
+      return new Span({
+        traceId: decision.traceId,
+        spanId: generateSpanId(),
+        parentSpanId: decision.parent?.spanId,
+        name: route ? `${req.method} ${route}` : req.method,
+        kind: "server",
+        traceFlags: decision.parent
+          ? decision.parent.traceFlags & ~0x01
+          : 0,
+        sampled: false,
+      });
+    }
+
     const cleanRoute = route ?? sanitizeUrlString(new URL(req.url).pathname);
-
-    const span = this.startSpan(`${req.method} ${cleanRoute}`, {
+    const span = new Span({
+      traceId: decision.traceId,
+      spanId: generateSpanId(),
+      parentSpanId: decision.parent?.spanId,
+      name: `${req.method} ${cleanRoute}`,
       kind: "server",
-      parent: parent ?? undefined,
+      traceFlags: decision.parent ? decision.parent.traceFlags | 0x01 : 1,
+      sampled: true,
     });
-
-    // Unsampled: no URL sanitising, no proxy-header reads, no attribute
-    // map, no in-flight entry — nothing will be recorded for this request.
-    if (!span.sampled) return span;
 
     const sanitizedUrl = sanitizeUrlString(req.url);
 
@@ -3251,58 +3406,107 @@ export class Observer {
   instrument(
     handler: (req: Request) => Response | Promise<Response>,
     routeName?: (req: Request) => string,
-  ): (req: Request) => Promise<Response> {
-    return async (req: Request): Promise<Response> => {
-      const route = routeName
-        ? routeName(req)
-        : sanitizeUrlString(new URL(req.url).pathname);
-      const span = this.tracer.startRequestSpan(req, route);
+  ): (req: Request) => Response | Promise<Response> {
+    return (req: Request): Response | Promise<Response> => {
       const start = performance.now();
 
-      const execute = async (): Promise<Response> => {
+      /*
+       * Sampling decision FIRST — before the route callback (its regex
+       * collapse), before any Span, before breadcrumbs. An unsampled
+       * request pays only the counter roll, a trace id, and the ALS
+       * marker that carries the decision to subsystem wrappers (without
+       * it a db/cache child would roll its own root decision and an
+       * unsampled request could still record orphan spans). No Span
+       * object, no breadcrumb trail, no in-flight entry. x-trace-id and
+       * server-timing are still set: clients and error occurrences
+       * correlate on the trace id whether or not it was kept. The route
+       * label is computed lazily, only if the handler throws and error
+       * capture needs it.
+       *
+       * Sync-propagating like API.handle: a sync handler answers
+       * synchronously; an async one chains with identical annotation,
+       * capture, and endSpan behaviour.
+       */
+      const decision = this.tracer.decideRequest(req);
+
+      const annotate = (res: Response, traceId: string): Response => {
+        /*
+         * Upgrade responses have no Response object: a WebSocket upgrade
+         * returns `undefined` (Bun upgrades the socket in place), so `res`
+         * is undefined here. Reading `res.status` used to throw, and that
+         * rejection escaped the fetch handler and killed the process via
+         * the unhandled-rejection shutdown path — one WS handshake was
+         * enough to take the server down. There is nothing to annotate
+         * for an upgrade, so return it as-is.
+         */
+        if (!res) return res as any;
+        // Integer milliseconds: sub-ms precision in a header nobody
+        // parses beyond display was a toFixed allocation per request.
+        const timing = `total;dur=${Math.round(performance.now() - start)}`;
+        // Annotate the response in place where its headers allow it:
+        // re-wrapping with `new Response(res.body, res)` on every
+        // request allocated a second Response for two header sets.
+        // Responses whose headers are immutable still take the
+        // clone path, and un-cloneable bodies return as-is.
         try {
-          const res = await this.tracer.activate(span, () => handler(req));
-          /*
-           * Upgrade responses have no Response object: a WebSocket upgrade
-           * returns `undefined` (Bun upgrades the socket in place), so `res`
-           * is undefined here. Reading `res.status` used to throw, and that
-           * rejection escaped the fetch handler and killed the process via
-           * the unhandled-rejection shutdown path — one WS handshake was
-           * enough to take the server down. There is nothing to annotate
-           * for an upgrade, so return it as-is.
-           */
-          if (!res) return res as any;
-          span.setHttpStatus(res.status);
+          res.headers.set("x-trace-id", traceId);
+          res.headers.set("server-timing", timing);
+          return res;
+        } catch {
+          // Fall through to the clone below.
+        }
+        try {
+          const cloned = new Response(res.body, res);
+          cloned.headers.set("x-trace-id", traceId);
+          cloned.headers.set("server-timing", timing);
+          return cloned;
+        } catch {
+          return res;
+        }
+      };
 
-          const duration = performance.now() - start;
+      const routeLabel = (): string =>
+        routeName
+          ? routeName(req)
+          : sanitizeUrlString(new URL(req.url).pathname);
 
-          // Annotate the response in place where its headers allow it:
-          // re-wrapping with `new Response(res.body, res)` on every
-          // request allocated a second Response for two header sets.
-          // Responses whose headers are immutable still take the
-          // clone path, and un-cloneable bodies return as-is.
-          try {
-            res.headers.set("x-trace-id", span.traceId);
-            res.headers.set(
-              "server-timing",
-              `total;dur=${duration.toFixed(1)}`,
+      if (!decision.sampled) {
+        const captureUnsampled = (err: unknown): never => {
+          // Capture inside the marker's ALS context so the occurrence
+          // carries the trace id and no (global) breadcrumbs.
+          this.tracer.activateUnsampled(decision, () =>
+            this.errors.capture(err, {
+              request: req,
+              route: routeLabel(),
+              handled: false,
+            }),
+          );
+          throw err;
+        };
+        try {
+          const result = this.tracer.activateUnsampled(decision, () =>
+            handler(req),
+          );
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            typeof (result as PromiseLike<Response>).then === "function"
+          ) {
+            return (result as Promise<Response>).then(
+              (res) => annotate(res, decision.traceId),
+              captureUnsampled,
             );
-            return res;
-          } catch {
-            // Fall through to the clone below.
           }
-          try {
-            const cloned = new Response(res.body, res);
-            cloned.headers.set("x-trace-id", span.traceId);
-            cloned.headers.set(
-              "server-timing",
-              `total;dur=${duration.toFixed(1)}`,
-            );
-            return cloned;
-          } catch {
-            return res;
-          }
+          return annotate(result as Response, decision.traceId);
         } catch (err) {
+          return captureUnsampled(err);
+        }
+      }
+
+      const route = routeLabel();
+      const span = this.tracer.startRequestSpan(req, route, decision);
+      const execute = (): Response | Promise<Response> => {
+        const onError = (err: unknown): never => {
           span.setHttpStatus(
             (err as { status?: number })?.status ??
               (err as { statusCode?: number })?.statusCode ??
@@ -3316,22 +3520,43 @@ export class Observer {
             this.errors.capture(err, { request: req, route, handled: false }),
           );
           throw err;
-        } finally {
+        };
+        try {
+          const result = this.tracer.activate(span, () => handler(req));
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            typeof (result as PromiseLike<Response>).then === "function"
+          ) {
+            return (result as Promise<Response>).then(
+              (res) => {
+                if (res) span.setHttpStatus(res.status);
+                const annotated = annotate(res, span.traceId);
+                this.tracer.endSpan(span);
+                return annotated;
+              },
+              (err) => {
+                try {
+                  return onError(err);
+                } finally {
+                  this.tracer.endSpan(span);
+                }
+              },
+            );
+          }
+          const res = result as Response;
+          if (res) span.setHttpStatus(res.status);
+          const annotated = annotate(res, span.traceId);
           this.tracer.endSpan(span);
+          return annotated;
+        } catch (err) {
+          try {
+            return onError(err);
+          } finally {
+            this.tracer.endSpan(span);
+          }
         }
       };
-
-      /*
-       * Unsampled fast path: no breadcrumb trail is opened (no crumbs ALS
-       * store, no http breadcrumb) and endSpan records nothing. The span
-       * ALS activation inside execute() stays: it is how the sampling
-       * decision reaches subsystem wrappers — without it a db/cache child
-       * would roll its own root decision and an unsampled request could
-       * still record orphan spans (at rate 0.1, most multi-call requests
-       * would). x-trace-id/server-timing are still set: clients and error
-       * occurrences correlate on the trace id whether or not it was kept.
-       */
-      if (!span.sampled) return execute();
 
       return this.errors.crumbsStorage.run([], () => {
         this.errors.breadcrumb("http", `${req.method} ${route}`);

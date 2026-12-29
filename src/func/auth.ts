@@ -15,6 +15,49 @@ import { isExplicitNonProduction } from "../types/env_mode";
 
 // ── Persistent SQLite Auth Store ──────────────────────────────────────────
 
+/** Epoch ms for a stored date value, without allocating a Date. */
+function expiryMs(value: unknown): number {
+  return value instanceof Date ? value.getTime() : Date.parse(value as string);
+}
+
+/*
+ * Session+user JOIN, hoisted to constants: the column lists and SQL
+ * text were rebuilt (arrays, maps, joins) on every authenticated
+ * request. Column lists mirror the users/sessions schema in ./db —
+ * keep them in sync when that schema grows, or the JOIN silently
+ * returns stale shapes.
+ */
+const SESSION_COLS = [
+  "id", "userId", "sessionTokenHash", "refreshTokenHash",
+  "previousRefreshTokenHash", "rotatedAt", "expiresAt", "refreshVersion",
+  "deviceId", "deviceName", "userAgent", "ip", "lastSeenAt",
+  "lastAuthenticatedAt", "createdAt",
+] as const;
+const USER_COLS = [
+  "id", "email", "passwordHash", "roles", "emailVerified",
+  "twoFactorEnabled", "encryptedTwoFactorSecret",
+  "twoFactorRecoveryCodes", "credentialVersion", "metadata",
+  "createdAt", "updatedAt",
+] as const;
+const SESSION_USER_SELECT = [
+  ...SESSION_COLS.map((c) => `s."${c}" AS "s_${c}"`),
+  ...USER_COLS.map((c) => `u."${c}" AS "u_${c}"`),
+].join(", ");
+const SESSION_USER_SQL_BY_TOKEN =
+  `SELECT ${SESSION_USER_SELECT} FROM "sessions" s JOIN "users" u ON u."id" = s."userId" WHERE s."sessionTokenHash" = ? LIMIT 1`;
+const SESSION_USER_SQL_BY_ID =
+  `SELECT ${SESSION_USER_SELECT} FROM "sessions" s JOIN "users" u ON u."id" = s."userId" WHERE s."id" = ? LIMIT 1`;
+
+/** JSON columns arrive as text on raw rows; parse only when textual. */
+function parseJsonColumn(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
 export class SQLiteAuthStore implements AuthStore {
   // Users
   async findUserById(id: string): Promise<AuthUser | null> {
@@ -57,13 +100,13 @@ export class SQLiteAuthStore implements AuthStore {
 
   async findSessionById(id: string): Promise<AuthSession | null> {
     const s = db.sessions.findById(id);
-    if (!s || new Date(s.expiresAt) < new Date()) return null;
+    if (!s || expiryMs(s.expiresAt) < Date.now()) return null;
     return this.toSession(s);
   }
 
   async findSessionByTokenHash(tokenHash: string): Promise<AuthSession | null> {
     const s = db.sessions.findFirst({ where: { sessionTokenHash: tokenHash } });
-    if (!s || new Date(s.expiresAt) < new Date()) return null;
+    if (!s || expiryMs(s.expiresAt) < Date.now()) return null;
     return this.toSession(s);
   }
 
@@ -74,59 +117,60 @@ export class SQLiteAuthStore implements AuthStore {
    * that schema grows, or the JOIN silently returns stale shapes.
    */
   async findSessionWithUserByTokenHash(tokenHash: string) {
-    return this.findSessionWithUser("s.\"sessionTokenHash\" = ?", tokenHash);
+    return this.findSessionWithUser(SESSION_USER_SQL_BY_TOKEN, tokenHash);
   }
 
   async findSessionWithUserById(id: string) {
-    return this.findSessionWithUser("s.\"id\" = ?", id);
+    return this.findSessionWithUser(SESSION_USER_SQL_BY_ID, id);
   }
 
-  private findSessionWithUser(where: string, value: string) {
-    const sessionCols = [
-      "id", "userId", "sessionTokenHash", "refreshTokenHash",
-      "previousRefreshTokenHash", "rotatedAt", "expiresAt", "refreshVersion",
-      "deviceId", "deviceName", "userAgent", "ip", "lastSeenAt",
-      "lastAuthenticatedAt", "createdAt",
-    ];
-    const userCols = [
-      "id", "email", "passwordHash", "roles", "emailVerified",
-      "twoFactorEnabled", "encryptedTwoFactorSecret",
-      "twoFactorRecoveryCodes", "credentialVersion", "metadata",
-      "createdAt", "updatedAt",
-    ];
-    const select = [
-      ...sessionCols.map((c) => `s."${c}" AS "s_${c}"`),
-      ...userCols.map((c) => `u."${c}" AS "u_${c}"`),
-    ].join(", ");
-    const row = (db as any).rawGet(
-      `SELECT ${select} FROM "sessions" s JOIN "users" u ON u."id" = s."userId" WHERE ${where} LIMIT 1`,
-      [value],
-    ) as Record<string, any> | null;
+  private findSessionWithUser(sql: string, value: string) {
+    const row = (db as any).rawGet(sql, [value]) as Record<string, any> | null;
     if (!row) return null;
+    // Expiry first: an expired session pays no JSON parsing or mapping.
+    if (expiryMs(row.s_expiresAt) < Date.now()) return null;
 
-    const sessionRow: Record<string, any> = {};
-    for (const c of sessionCols) sessionRow[c] = row[`s_${c}`];
-    if (new Date(sessionRow.expiresAt) < new Date()) return null;
-
-    const userRow: Record<string, any> = {};
-    for (const c of userCols) userRow[c] = row[`u_${c}`];
-    // Raw rows skip the ORM deserializer: JSON columns arrive as text.
-    for (const c of ["roles", "twoFactorRecoveryCodes", "metadata"]) {
-      if (typeof userRow[c] === "string") {
-        try {
-          userRow[c] = JSON.parse(userRow[c]);
-        } catch {
-          /* leave as-is; toUser passes it through like the ORM would not */
-        }
-      }
-    }
-    return { session: this.toSession(sessionRow), user: this.toUser(userRow) };
+    // Direct row mapping (was: two intermediate row objects built by
+    // looping the column lists, then spread-mappers over them). Field
+    // conversions match toSession/toUser exactly.
+    const session: AuthSession = {
+      id: row.s_id,
+      userId: row.s_userId,
+      sessionTokenHash: row.s_sessionTokenHash,
+      refreshTokenHash: row.s_refreshTokenHash ?? undefined,
+      previousRefreshTokenHash: row.s_previousRefreshTokenHash ?? undefined,
+      rotatedAt: row.s_rotatedAt ? new Date(row.s_rotatedAt) : undefined,
+      expiresAt: new Date(row.s_expiresAt),
+      refreshVersion: row.s_refreshVersion,
+      deviceId: row.s_deviceId ?? undefined,
+      deviceName: row.s_deviceName ?? undefined,
+      userAgent: row.s_userAgent,
+      ip: row.s_ip,
+      lastSeenAt: new Date(row.s_lastSeenAt),
+      lastAuthenticatedAt: new Date(row.s_lastAuthenticatedAt),
+      createdAt: new Date(row.s_createdAt),
+    } as AuthSession;
+    const user: AuthUser = {
+      id: row.u_id,
+      email: row.u_email,
+      passwordHash: row.u_passwordHash,
+      roles: parseJsonColumn(row.u_roles),
+      emailVerified: Boolean(row.u_emailVerified),
+      twoFactorEnabled: Boolean(row.u_twoFactorEnabled),
+      encryptedTwoFactorSecret: row.u_encryptedTwoFactorSecret,
+      twoFactorRecoveryCodes: parseJsonColumn(row.u_twoFactorRecoveryCodes),
+      credentialVersion: row.u_credentialVersion,
+      metadata: parseJsonColumn(row.u_metadata),
+      createdAt: new Date(row.u_createdAt),
+      updatedAt: new Date(row.u_updatedAt),
+    } as AuthUser;
+    return { session, user };
   }
 
   async listSessionsByUserId(userId: string): Promise<AuthSession[]> {
     const rows = db.sessions.findMany({ where: { userId } });
-    const now = new Date();
-    return rows.filter((r) => new Date(r.expiresAt) > now).map(this.toSession);
+    const now = Date.now();
+    return rows.filter((r) => expiryMs(r.expiresAt) > now).map(this.toSession);
   }
 
   async updateSession(
@@ -211,7 +255,7 @@ export class SQLiteAuthStore implements AuthStore {
     type: AuthVerificationToken["type"],
   ): Promise<AuthVerificationToken | null> {
     const t = db.verificationTokens.findFirst({ where: { tokenHash, type } });
-    if (!t || new Date(t.expiresAt) < new Date()) return null;
+    if (!t || expiryMs(t.expiresAt) < Date.now()) return null;
     return this.toToken(t);
   }
 
@@ -226,7 +270,7 @@ export class SQLiteAuthStore implements AuthStore {
     type: AuthVerificationToken["type"],
   ): Promise<AuthVerificationToken | null> {
     const t = db.verificationTokens.findFirst({ where: { tokenHash, type } });
-    if (!t || new Date(t.expiresAt) < new Date()) return null;
+    if (!t || expiryMs(t.expiresAt) < Date.now()) return null;
 
     // Atomic consume: deleteById returns true only if the row existed.
     // In cluster mode, two workers might both find the token — only the first
@@ -252,20 +296,35 @@ export class SQLiteAuthStore implements AuthStore {
     }
   }
 
-  async deleteExpiredTokens(now = new Date()): Promise<number> {
+  /*
+   * Expired cleanup as chunked indexed range deletes (expiresAt is
+   * indexed in ./db): each statement removes up to a chunk via the
+   * index instead of loading every row and deleting one by one. The
+   * chunk bound keeps any single write transaction short. Stored
+   * expiresAt values are ISO-8601 UTC text (the ORM's date encoding),
+   * so the text comparison is chronological. `<=` matches the old
+   * per-row check: expiring exactly now is expired.
+   */
+  private deleteExpiredChunked(table: string, now: Date): number {
+    const cutoff = now.toISOString();
     let removed = 0;
-    for (const t of db.verificationTokens.findMany({})) {
-      if (new Date(t.expiresAt) <= now && db.verificationTokens.deleteById(t.id)) removed++;
+    for (;;) {
+      const { changes } = (db as any).rawRun(
+        `DELETE FROM "${table}" WHERE "id" IN ` +
+          `(SELECT "id" FROM "${table}" WHERE "expiresAt" <= ? LIMIT 1000)`,
+        [cutoff],
+      ) as { changes: number };
+      removed += changes;
+      if (changes < 1000) return removed;
     }
-    return removed;
+  }
+
+  async deleteExpiredTokens(now = new Date()): Promise<number> {
+    return this.deleteExpiredChunked("verificationTokens", now);
   }
 
   async deleteExpiredSessions(now = new Date()): Promise<number> {
-    let removed = 0;
-    for (const s of db.sessions.findMany({})) {
-      if (new Date(s.expiresAt) <= now && db.sessions.deleteById(s.id)) removed++;
-    }
-    return removed;
+    return this.deleteExpiredChunked("sessions", now);
   }
 
   // Passkeys

@@ -21,6 +21,7 @@
 import { createHash } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import { existsSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { pathToFileURL } from "node:url";
 import { zigServerSymbols } from "./index";
 
@@ -76,7 +77,8 @@ export interface NativeServeOptions {
   tls?: { cert: string; key: string };
   idleTimeout?: number; // seconds, like Bun.serve
   maxRequestBodySize?: number;
-  /** Zig worker threads (one in-flight request each). Default 32. */
+  /** Zig worker threads (one in-flight request each).
+   *  Default: auto, clamp(availableParallelism, 2, 32). */
   workers?: number;
   /** Share the port via SO_REUSEPORT (cluster workers). Default off:
    *  a second process on the same port fails with EADDRINUSE. */
@@ -171,6 +173,44 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const EMPTY_BODY = new Uint8Array(0);
 
+/** Response heads carrying a cookie are never retained in any
+ *  head/response cache: a session value must not sit in a
+ *  last-seen slot or be replayable from a cache entry. */
+function hasSetCookieHead(head: string): boolean {
+  return head.includes("set-cookie:") || head.includes("Set-Cookie:");
+}
+
+/** Host header token safe to splice into req.url: no userinfo
+ *  (@), space/control, or URL delimiters that would change the
+ *  authority the handler sees, and a numeric in-range port. */
+function isValidHostToken(host: string): boolean {
+  if (!host || host.length > 255) return false;
+  for (let i = 0; i < host.length; i++) {
+    const c = host.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f || c === 0x40 || c === 0x2f || c === 0x3f || c === 0x23 || c === 0x5c)
+      return false;
+  }
+  let portPart: string | null = null;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end <= 1) return false;
+    const rest = host.slice(end + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      portPart = rest.slice(1);
+    }
+  } else {
+    const colon = host.lastIndexOf(":");
+    if (colon >= 0) {
+      if (colon === 0 || host.indexOf(":") !== colon) return false;
+      portPart = host.slice(colon + 1);
+    }
+  }
+  if (portPart !== null && (!/^\d+$/.test(portPart) || Number(portPart) > 65535))
+    return false;
+  return true;
+}
+
 /**
  * Light Request: `new Request(url, {headers, body})` parses the URL
  * and copies headers/body in native code per request (~0.7us) even
@@ -199,6 +239,23 @@ function LightRequest(
   this._body = body;
   this.__yattaPeer = peer;
 }
+/** Claim the body for one read: false when already used or the
+ *  .body stream is locked. An accessed-but-unread stream is
+ *  cancelled so it cannot replay bytes after text()/json(). */
+function claimBody(req: any): boolean {
+  if (req.bodyUsed) return false;
+  const stream = req._bodyStream as ReadableStream | undefined;
+  if (stream?.locked) {
+    req.bodyUsed = true;
+    return false;
+  }
+  req.bodyUsed = true;
+  if (stream) void stream.cancel().catch(() => {});
+  return true;
+}
+function bodyAlreadyUsed(): Promise<never> {
+  return Promise.reject(new TypeError("Body already used"));
+}
 LightRequest.prototype = Object.create(Request.prototype);
 Object.defineProperties(LightRequest.prototype, {
   url: { value: "", writable: true },
@@ -211,12 +268,41 @@ Object.defineProperties(LightRequest.prototype, {
   },
   body: {
     get(this: any) {
-      if (this._body.length === 0) return null;
-      // Copy: the backing slice is poll-buffer/conn-rbuf memory the
-      // next dispatch overwrites; an async stream reader must not
-      // observe the next request's bytes.
-      this.bodyUsed = true;
-      return new Response(this._body.slice() as BodyInit).body;
+      // Accessing .body does not consume it (Fetch spec): the
+      // same stream is returned every time, bodyUsed flips when
+      // a reader is taken, the stream is pulled/cancelled, or a
+      // body method claims it. GET/HEAD with no bytes: null.
+      if (this._bodyStream) return this._bodyStream;
+      if (this._body.length === 0 && (this.method === "GET" || this.method === "HEAD"))
+        return null;
+      const req = this;
+      // Copy: the backing slice is poll-buffer/conn-rbuf memory
+      // the next dispatch overwrites. Already-claimed bodies get
+      // an empty (done) stream, never a second read of the bytes.
+      const copy = this.bodyUsed ? EMPTY_BODY : this._body.slice();
+      let sent = false;
+      const stream = new ReadableStream(
+        {
+          pull(controller) {
+            if (sent) return;
+            sent = true;
+            req.bodyUsed = true;
+            if (copy.length > 0) controller.enqueue(copy);
+            controller.close();
+          },
+          cancel() {
+            req.bodyUsed = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const origGetReader = stream.getReader.bind(stream);
+      (stream as any).getReader = (...args: any[]) => {
+        req.bodyUsed = true;
+        return (origGetReader as any)(...args);
+      };
+      this._bodyStream = stream;
+      return stream;
     },
   },
   signal: {
@@ -235,45 +321,55 @@ Object.defineProperties(LightRequest.prototype, {
   destination: { value: "" },
   text: {
     value(this: any): Promise<string> {
-      this.bodyUsed = true;
+      if (!claimBody(this)) return bodyAlreadyUsed();
       return Promise.resolve(decoder.decode(this._body));
     },
   },
   json: {
     value(this: any): Promise<any> {
-      this.bodyUsed = true;
-      return Promise.resolve(JSON.parse(decoder.decode(this._body)));
+      if (!claimBody(this)) return bodyAlreadyUsed();
+      try {
+        return Promise.resolve(JSON.parse(decoder.decode(this._body)));
+      } catch (err) {
+        return Promise.reject(err);
+      }
     },
   },
   arrayBuffer: {
     value(this: any): Promise<ArrayBuffer> {
-      this.bodyUsed = true;
+      if (!claimBody(this)) return bodyAlreadyUsed();
       const copy = this._body.slice();
       return Promise.resolve(copy.buffer as ArrayBuffer);
     },
   },
   bytes: {
     value(this: any): Promise<Uint8Array> {
-      this.bodyUsed = true;
+      if (!claimBody(this)) return bodyAlreadyUsed();
       return Promise.resolve(this._body.slice());
     },
   },
   blob: {
     value(this: any): Promise<Blob> {
-      this.bodyUsed = true;
+      if (!claimBody(this)) return bodyAlreadyUsed();
       return Promise.resolve(new Blob([this._body.slice() as BlobPart]));
     },
   },
   formData: {
     value(this: any): Promise<FormData> {
-      this.bodyUsed = true;
-      return new Response(this._body.slice() as BodyInit, {
-        headers: this.headers,
-      }).formData();
+      if (!claimBody(this)) return bodyAlreadyUsed();
+      try {
+        return new Response(this._body.slice() as BodyInit, {
+          headers: this.headers,
+        }).formData();
+      } catch (err) {
+        return Promise.reject(err);
+      }
     },
   },
   clone: {
     value(this: any): Request {
+      if (this.bodyUsed || this._bodyStream?.locked)
+        throw new TypeError("Body is disturbed or locked");
       return new Request(this.url, {
         method: this.method,
         headers: this.headers,
@@ -328,12 +424,12 @@ export class NativeServerImpl implements NativeServer {
   // the buffer is replaced on grow/shrink).
   private poll32: Uint32Array | null = null;
   private poll32Buf: Uint8Array | null = null;
-  // Mid-batch flush: responses queued early in a dispatch batch
-  // otherwise wait for every later handler in the batch. Flushing
-  // every N sync responses bounds that tail (queueResponse already
-  // flushes mid-dispatch when the buffer fills, so this is the
-  // same safe path). 0 = flush only at batch end.
-  private flushEvery = Number(process.env.YATTA_NATIVE_FLUSH_EVERY ?? 32) || 0;
+  // Mid-batch flush every N sync responses. A/B evidence: batch-end
+  // flush (0) wins throughput and the buffer-full flush already
+  // bounds respBuf, so 0 is the default; async completions keep
+  // their own cap in afterQueue. YATTA_NATIVE_FLUSH_EVERY=N
+  // re-enables mid-batch flushing for tail-latency tuning.
+  private flushEvery = Number(process.env.YATTA_NATIVE_FLUSH_EVERY ?? 0) || 0;
   // Minor-GC cadence in dispatch batches (0 = never): request
   // churn grows the JSC heap to a high-water mark; periodic minor
   // GC keeps RSS nearer live work at a small pause cost.
@@ -343,7 +439,6 @@ export class NativeServerImpl implements NativeServer {
   private desc32 = new Uint32Array(0);
   private pointerDispatch = false;
   private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
-  private peers = new WeakMap<Request, string>();
   private upgrades = new WeakMap<Request, PendingUpgrade>();
   private sockets = new Map<bigint, NativeWebSocketImpl>();
   private topics = new Map<string, Set<NativeWebSocketImpl>>();
@@ -352,7 +447,6 @@ export class NativeServerImpl implements NativeServer {
   // and no copy on flush. Flushed synchronously over FFI, then
   // reset; async completions append between flushes.
   private respBuf = new Uint8Array(32 * 1024);
-  private respView = new DataView(this.respBuf.buffer);
   private resp32 = new Uint32Array(this.respBuf.buffer);
   private respLen = 4;
   private respCount = 0;
@@ -373,17 +467,22 @@ export class NativeServerImpl implements NativeServer {
   private lastUrl = "";
   private lastTargetBytes: Uint8Array | null = null;
   private lastTarget = "";
+  private lastTargetCandidate: string | null = null;
   private lastPeerBytes: Uint8Array | null = null;
   private lastPeer = "";
+  private lastPeerCandidate: string | null = null;
   private respHeadCache = new Map<string, Uint8Array>();
   private lastRespHead = "";
   private lastRespHeadBytes: Uint8Array | null = null;
   private respHeadBytes(head: string): Uint8Array {
-    if (head === this.lastRespHead && this.lastRespHeadBytes) return this.lastRespHeadBytes;
-    let bytes = this.respHeadCache.get(head);
+    // Set-Cookie heads are encoded fresh and never retained.
+    const cacheable = !hasSetCookieHead(head);
+    if (cacheable && head === this.lastRespHead && this.lastRespHeadBytes)
+      return this.lastRespHeadBytes;
+    let bytes = cacheable ? this.respHeadCache.get(head) : undefined;
     if (!bytes) {
       bytes = encoder.encode(head);
-      if (head.length < 1024) {
+      if (cacheable && head.length < 1024) {
         if (this.respHeadCache.size >= 256) {
           const oldest = this.respHeadCache.keys().next().value;
           if (oldest !== undefined) this.respHeadCache.delete(oldest);
@@ -391,8 +490,10 @@ export class NativeServerImpl implements NativeServer {
         this.respHeadCache.set(head, bytes);
       }
     }
-    this.lastRespHead = head;
-    this.lastRespHeadBytes = bytes;
+    if (cacheable) {
+      this.lastRespHead = head;
+      this.lastRespHeadBytes = bytes;
+    }
     return bytes;
   }
 
@@ -431,6 +532,9 @@ export class NativeServerImpl implements NativeServer {
   }
 
   private handlerWorkerThreads: Worker[] = [];
+  /** Internal: set once stop() begins so the respawn logic in
+   *  nativeServe never revives a worker during shutdown. */
+  stopping = false;
   ready: Promise<void> = Promise.resolve();
   attachHandlerWorkers(workers: Worker[], ready?: Promise<void>): void {
     this.handlerWorkerThreads = workers;
@@ -490,6 +594,7 @@ export class NativeServerImpl implements NativeServer {
     }
     if (!this.running) return;
     this.running = false;
+    this.stopping = true;
     const threads = this.handlerWorkerThreads;
     this.handlerWorkerThreads = [];
     // Stop accepting/responding first, then ask workers to exit
@@ -555,8 +660,10 @@ export class NativeServerImpl implements NativeServer {
     return sent;
   }
 
-  private lastGcMs = 0;
-  private idleGcDone = true;
+  private lastActivityMs = 0;
+  // 0 = busy, 1 = cheap idle release done, 2 = full idle GC done.
+  // Starts at 2: a never-used server has nothing to release.
+  private idleStage = 2;
   private dispatchBatches = 0;
   private prof = process.env.YATTA_NATIVE_PROFILE
     ? { pollMs: 0, dispatchMs: 0, batches: 0, items: 0, flushMs: 0, sendMs: 0, reqMs: 0, handlerMs: 0, finishMs: 0, textWallMs: 0 }
@@ -607,26 +714,18 @@ export class NativeServerImpl implements NativeServer {
         continue;
       }
       if (this.pointerDispatch ? n === 0 : n <= 4) {
-        // Idle: return JS heap pages after load bursts so RSS
-        // tracks live work, not the historical peak. At most
-        // once per 5s and only when the heap actually grew.
+        // Two-stage idle release. Cheap stage at ~120ms of quiet
+        // (burst over; batches under load arrive every few ms):
+        // drop burst-sized JS caches and shrink buffers so a
+        // resumed burst re-warms lazily. Full stage only at >=2s
+        // of quiet: Bun.gc(true) + native trim return JSC arena /
+        // conn pages, preserving the post-idle RSS, without paying
+        // a full-GC pause for every short lull between bursts.
         const nowMs = Date.now();
-        // 120ms of quiet = burst over (batches under load arrive
-        // every few ms); waiting a full second left RSS at the
-        // historical peak long after work ended.
-        if (!this.idleGcDone && nowMs - this.lastGcMs > (Number(process.env.YATTA_NATIVE_IDLE_GC_MS ?? 120) || 120)) {
-          this.lastGcMs = nowMs;
-          this.idleGcDone = true;
-          // One full GC per idle period, ungated: heapUsed/
-          // heapTotal stay under the old thresholds while JSC
-          // arena/code-cache anon pages (the RSS gap vs Bun,
-          // whose runtime GCs on idle itself) never return.
-          // Release burst-sized JS state BEFORE the GC, or the
-          // collector cannot return its pages: parse/head caches
-          // (up to 512+256+128 entries), last-seen byte copies,
-          // and the 256KiB poll / grown response buffers. All
-          // rebuild lazily on the next request; keep-alive fleets
-          // re-warm in one batch.
+        const quietMs = nowMs - this.lastActivityMs;
+        const cheapMs = Number(process.env.YATTA_NATIVE_IDLE_GC_MS ?? 120) || 120;
+        if (this.idleStage === 0 && quietMs >= cheapMs) {
+          this.idleStage = 1;
           this.headCache.clear();
           this.respHeadCache.clear();
           this.singleHeadCache.clear();
@@ -634,7 +733,9 @@ export class NativeServerImpl implements NativeServer {
           this.lastHeadBytes = null;
           this.lastHeadParsed = null;
           this.lastTargetBytes = null;
+          this.lastTargetCandidate = null;
           this.lastPeerBytes = null;
+          this.lastPeerCandidate = null;
           this.lastRespHead = "";
           this.lastRespHeadBytes = null;
           this.lastSingleCt = null;
@@ -645,14 +746,31 @@ export class NativeServerImpl implements NativeServer {
           this.lastRawHead = null;
           this.lastRawBytes = null;
           this.lastRawBytesCandidate = null;
+          this.lastRawParts = null;
+          this.rawRepeatMisses = 0;
+          this.lastUrlScheme = "";
+          this.lastUrlHost = "";
+          this.lastUrlTarget = "";
+          this.lastUrl = "";
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respCount > 0) this.flushResponses();
           if (this.respBuf.length > 32768) {
             this.respBuf = new Uint8Array(32768);
-            this.respView = new DataView(this.respBuf.buffer); this.resp32 = new Uint32Array(this.respBuf.buffer);
+            this.resp32 = new Uint32Array(this.respBuf.buffer);
             this.respLen = 4;
           }
-          if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-gc]", JSON.stringify(process.memoryUsage()));
+          if (process.env.YATTA_NATIVE_PROFILE) console.error("[idle-release]", JSON.stringify(process.memoryUsage()));
+        }
+        const fullMs = Math.max(
+          cheapMs,
+          Number(process.env.YATTA_NATIVE_IDLE_FULL_GC_MS ?? 2000) || 2000,
+        );
+        if (this.idleStage === 1 && quietMs >= fullMs) {
+          this.idleStage = 2;
+          // One full GC per idle period, ungated: heapUsed/
+          // heapTotal stay under the old thresholds while JSC
+          // arena/code-cache anon pages (the RSS gap vs Bun,
+          // whose runtime GCs on idle itself) never return.
           (globalThis as any).Bun?.gc?.(true);
           // Native side too: shrink item pool + malloc_trim so
           // freed conn/item pages return to the OS with the heap.
@@ -662,8 +780,8 @@ export class NativeServerImpl implements NativeServer {
         await new Promise((r) => setImmediate(r));
         continue;
       }
-      this.idleGcDone = false;
-      this.lastGcMs = Date.now();
+      this.idleStage = 0;
+      this.lastActivityMs = Date.now();
       const dt0 = this.prof ? performance.now() : 0;
       try {
         if (this.pointerDispatch) this.dispatchPointers(n);
@@ -827,15 +945,35 @@ export class NativeServerImpl implements NativeServer {
     this.inDispatch = false;
   }
 
+  // Candidate-then-cache: a value is sliced into the last-seen
+  // slot only on its second sighting. Varied targets/peers pay
+  // the decode they need anyway, never a slice that the next
+  // request immediately evicts.
   private decodeCached(bytes: Uint8Array, which: "target" | "peer"): string {
     if (which === "target") {
-      if (this.lastTargetBytes !== null && bytesEqual(this.lastTargetBytes, bytes)) return this.lastTarget;
-      this.lastTargetBytes = bytes.slice();
-      return (this.lastTarget = decoder.decode(bytes));
+      if (this.lastTargetBytes !== null && bytesEqual(this.lastTargetBytes, bytes))
+        return this.lastTarget;
+      const s = decoder.decode(bytes);
+      if (s === this.lastTargetCandidate) {
+        this.lastTargetBytes = bytes.slice();
+        this.lastTarget = s;
+        this.lastTargetCandidate = null;
+      } else {
+        this.lastTargetCandidate = s;
+      }
+      return s;
     }
-    if (this.lastPeerBytes !== null && bytesEqual(this.lastPeerBytes, bytes)) return this.lastPeer;
-    this.lastPeerBytes = bytes.slice();
-    return (this.lastPeer = decoder.decode(bytes));
+    if (this.lastPeerBytes !== null && bytesEqual(this.lastPeerBytes, bytes))
+      return this.lastPeer;
+    const s = decoder.decode(bytes);
+    if (s === this.lastPeerCandidate) {
+      this.lastPeerBytes = bytes.slice();
+      this.lastPeer = s;
+      this.lastPeerCandidate = null;
+    } else {
+      this.lastPeerCandidate = s;
+    }
+    return s;
   }
 
   private handleWsEvent(kind: number, flags: number, id: bigint, body: Uint8Array): void {
@@ -903,17 +1041,24 @@ export class NativeServerImpl implements NativeServer {
     if (!cached) cached = this.headCache.get(rawHead);
     if (!cached) {
       const headers: Record<string, string> = Object.create(null);
-      let host = `${this.hostname}:${this.port}`;
+      const fallbackHost = `${this.hostname}:${this.port}`;
+      let host = fallbackHost;
       let wsKey = "";
       for (const line of rawHead.split("\r\n").slice(1)) {
         const colon = line.indexOf(":");
         if (colon <= 0) continue;
         const name = line.slice(0, colon).trim().toLowerCase();
         const value = line.slice(colon + 1).trim();
-        if (name === "host") host = value;
+        // Invalid host tokens (space/@/control/delimiters, bad
+        // port) fall back to the listen authority instead of
+        // splicing attacker text into req.url. Cache-miss only:
+        // cached parses already carry a validated host.
+        if (name === "host") host = isValidHostToken(value) ? value : fallbackHost;
         if (name === "sec-websocket-key") wsKey = value;
-        // Framing headers are re-derived by the native writer.
-        if (name === "content-length" || name === "transfer-encoding" || name === "connection") continue;
+        // Bun parity: content-length / connection /
+        // transfer-encoding stay visible to handlers. The head
+        // cache key is the raw head, so differing framing values
+        // are differing entries — no stale length can be served.
         headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
       }
       cached = { headers, headersInst: new Headers(headers), host, wsKey };
@@ -938,9 +1083,26 @@ export class NativeServerImpl implements NativeServer {
     if (scheme === this.lastUrlScheme && host === this.lastUrlHost && target === this.lastUrlTarget) {
       url = this.lastUrl;
     } else {
-      url = target.startsWith("http://") || target.startsWith("https://")
-        ? target
-        : `${scheme}://${host}${target.startsWith("/") ? target : `/${target}`}`;
+      if (target.startsWith("http://") || target.startsWith("https://")) {
+        // Absolute-form: accept only a clean authority (no
+        // userinfo spoofing); otherwise rebuild from the Host
+        // header and the parsed path.
+        const authority = target.slice(target.indexOf("://") + 3).split(/[/?#]/)[0]!;
+        if (isValidHostToken(authority)) {
+          url = target;
+        } else {
+          try {
+            const u = new URL(target);
+            url = `${scheme}://${host}${u.pathname}${u.search}`;
+          } catch {
+            url = `${scheme}://${host}/`;
+          }
+        }
+      } else {
+        // Origin-form, including a "//..." target: it stays a
+        // path on our authority, never a scheme-relative host.
+        url = `${scheme}://${host}${target.startsWith("/") ? target : `/${target}`}`;
+      }
       this.lastUrlScheme = scheme;
       this.lastUrlHost = host;
       this.lastUrlTarget = target;
@@ -1071,6 +1233,34 @@ export class NativeServerImpl implements NativeServer {
   private lastRawBytes: { status: number; head: string; keepAlive: boolean; body: Uint8Array; raw: Uint8Array } | null = null;
   private lastRawBytesCandidate: Uint8Array | null = null;
   private rawRepeatMisses = 0;
+  // Last-seen raw head parts: fleets repeat status+head+keepAlive,
+  // so the common path skips the template-string cache key and
+  // the Map hash. Set-Cookie heads are never retained here or in
+  // rawHeadCache (encoded fresh per response).
+  private lastRawParts: { status: number; head: string; keepAlive: boolean; parts: { pre: string; post: string } } | null = null;
+  private rawHeadParts(status: number, head: string, keepAlive: boolean): { pre: string; post: string } {
+    const last = this.lastRawParts;
+    if (last && last.status === status && last.head === head && last.keepAlive === keepAlive)
+      return last.parts;
+    const cacheable = !hasSetCookieHead(head);
+    const cacheKey = `${status}\0${keepAlive ? 1 : 0}\0${head}`;
+    let parts = cacheable ? this.rawHeadCache.get(cacheKey) : undefined;
+    if (!parts) {
+      const reason =
+        status === 200 ? "OK" : status === 201 ? "Created" : status === 204 ? "No Content"
+        : status === 301 ? "Moved Permanently" : status === 302 ? "Found"
+        : status === 304 ? "Not Modified" : status === 400 ? "Bad Request"
+        : status === 401 ? "Unauthorized" : status === 403 ? "Forbidden"
+        : status === 404 ? "Not Found" : status === 500 ? "Internal Server Error" : "";
+      parts = {
+        pre: `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `,
+        post: `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`,
+      };
+      if (cacheable && this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
+    }
+    if (cacheable) this.lastRawParts = { status, head, keepAlive, parts };
+    return parts;
+  }
   private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false, isHead = false): void {
     if (!this.rawOk) {
       // Classic lane: Zig suppresses HEAD/no-body bodies itself and
@@ -1086,9 +1276,11 @@ export class NativeServerImpl implements NativeServer {
       return;
     }
     const wireBody = isHead ? EMPTY_BODY : body;
-    if (!isHead && body.length <= 256) {
+    const cacheable = !hasSetCookieHead(head);
+    if (cacheable && !isHead && body.length <= 256) {
       const lr = this.lastRawBytes;
       if (lr && lr.status === status && lr.head === head && lr.keepAlive === keepAlive && bytesEqual(lr.body, body)) {
+        this.rawRepeatMisses = 0;
         const recLen = 20 + lr.raw.length;
         if (this.respLen + recLen + 3 > this.respBuf.length) {
           if (this.respCount > 0) this.flushResponses();
@@ -1096,7 +1288,7 @@ export class NativeServerImpl implements NativeServer {
             const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
             grown.set(this.respBuf.subarray(0, this.respLen));
             this.respBuf = grown;
-            this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+            this.resp32 = new Uint32Array(grown.buffer);
           }
         }
         const off = this.respLen;
@@ -1113,26 +1305,13 @@ export class NativeServerImpl implements NativeServer {
     }
     let headBytes: Uint8Array;
     const last = this.lastRawHead;
-    if (last && last.status === status && last.head === head && last.keepAlive === keepAlive && last.bodyLen === body.length) {
+    if (cacheable && last && last.status === status && last.head === head && last.keepAlive === keepAlive && last.bodyLen === body.length) {
       headBytes = last.bytes;
     } else {
-      const cacheKey = `${status}\0${keepAlive ? 1 : 0}\0${head}`;
-      let parts = this.rawHeadCache.get(cacheKey);
-      if (!parts) {
-        const reason =
-          status === 200 ? "OK" : status === 201 ? "Created" : status === 204 ? "No Content"
-          : status === 301 ? "Moved Permanently" : status === 302 ? "Found"
-          : status === 304 ? "Not Modified" : status === 400 ? "Bad Request"
-          : status === 401 ? "Unauthorized" : status === 403 ? "Forbidden"
-          : status === 404 ? "Not Found" : status === 500 ? "Internal Server Error" : "";
-        parts = {
-          pre: `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `,
-          post: `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`,
-        };
-        if (this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
-      }
+      const parts = this.rawHeadParts(status, head, keepAlive);
       headBytes = encoder.encode(parts.pre + body.length + parts.post);
-      this.lastRawHead = { status, head, keepAlive, bodyLen: body.length, bytes: headBytes };
+      if (cacheable)
+        this.lastRawHead = { status, head, keepAlive, bodyLen: body.length, bytes: headBytes };
     }
     const recLen = 20 + headBytes.length + wireBody.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
@@ -1141,7 +1320,7 @@ export class NativeServerImpl implements NativeServer {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
-        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+        this.resp32 = new Uint32Array(grown.buffer);
       }
     }
     const off = this.respLen;
@@ -1152,7 +1331,7 @@ export class NativeServerImpl implements NativeServer {
     this.respBuf.set(headBytes, off + 20);
     if (wireBody.length > 0) this.respBuf.set(wireBody, off + 20 + headBytes.length);
     this.respLen = (off + recLen + 3) & ~3;
-    if (!isHead && body.length <= 256) {
+    if (cacheable && !isHead && body.length <= 256) {
       // Adaptive backoff: unique small JSON ({"id":n}) otherwise
       // pays a slice + memcmp per request at 0% hit rate. Probe
       // every request for the first 16 misses, then 1-in-64;
@@ -1289,6 +1468,56 @@ export class NativeServerImpl implements NativeServer {
     this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive, isHead);
   }
 
+  // HEAD response head with the declared content-length and no
+  // wire body. Raw lane writes the prebuilt head verbatim;
+  // classic lane (TLS/cache) lets Zig derive content-length from
+  // a dummy body it suppresses for HEAD (capped: past 16MiB the
+  // length rides in the head instead of an allocation).
+  private queueHeadOnly(
+    idLo: number,
+    idHi: number,
+    status: number,
+    head: string,
+    declared: number,
+    keepAlive: boolean,
+  ): void {
+    if (declared > 0 && this.rawOk) {
+      const parts = this.rawHeadParts(status, head, keepAlive);
+      const headBytes = encoder.encode(parts.pre + declared + parts.post);
+      const recLen = 20 + headBytes.length;
+      if (this.respLen + recLen + 3 > this.respBuf.length) {
+        if (this.respCount > 0) this.flushResponses();
+        if (4 + recLen > this.respBuf.length) {
+          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
+          grown.set(this.respBuf.subarray(0, this.respLen));
+          this.respBuf = grown;
+          this.resp32 = new Uint32Array(grown.buffer);
+        }
+      }
+      const off = this.respLen;
+      const r32 = this.resp32; const w = off >> 2;
+      r32[w] = idLo; r32[w + 1] = idHi;
+      r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
+      r32[w + 4] = headBytes.length;
+      this.respBuf.set(headBytes, off + 20);
+      this.respLen = (off + recLen + 3) & ~3;
+      this.respCount += 1;
+      this.afterQueue();
+      return;
+    }
+    if (declared > 0 && declared <= 16 * 1024 * 1024) {
+      this.queueResponse(idLo, idHi, status, head, new Uint8Array(declared), 0);
+    } else if (declared > 16 * 1024 * 1024) {
+      this.queueResponse(
+        idLo, idHi, status,
+        head ? `${head}\r\ncontent-length: ${declared}` : `content-length: ${declared}`,
+        EMPTY_BODY, 0,
+      );
+    } else {
+      this.queueResponse(idLo, idHi, status, head, EMPTY_BODY, 0);
+    }
+  }
+
   private sendResponseBody(
     idLo: number,
     idHi: number,
@@ -1305,8 +1534,31 @@ export class NativeServerImpl implements NativeServer {
       (contentType.includes("text/event-stream") ||
         streamMark ||
         declared > 1024 * 1024);
+    const noBodyStatus =
+      res.status === 204 || res.status === 304 || (res.status >= 100 && res.status < 200);
+    if (res.body && (noBodyStatus || (isHead && wantStream))) {
+      // HEAD / 204 / 304 / 1xx must not pump stream chunks: the
+      // writer suppresses the body, so queued chunks would pile
+      // up unconsumed and the generator would leak. Cancel the
+      // stream; HEAD keeps the declared content-length head.
+      void this.pumpStream(
+        BigInt(idLo) + (BigInt(idHi) << 32n),
+        res.body.getReader(),
+        true,
+      );
+      if (noBodyStatus) {
+        this.queueResponse(idLo, idHi, res.status, head, EMPTY_BODY, 0);
+      } else {
+        this.queueHeadOnly(idLo, idHi, res.status, head, declared, keepAlive);
+      }
+      return;
+    }
     if (!res.body) {
-      this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 0);
+      if (isHead && declared > 0) {
+        this.queueHeadOnly(idLo, idHi, res.status, head, declared, keepAlive);
+      } else {
+        this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 0);
+      }
       return;
     }
     if (!wantStream) {
@@ -1372,7 +1624,14 @@ export class NativeServerImpl implements NativeServer {
   private async pumpStream(
     id: bigint,
     reader: ReadableStreamDefaultReader<Uint8Array>,
+    suppressBody = false,
   ): Promise<void> {
+    if (suppressBody) {
+      // HEAD/no-body: cancel instead of pumping chunks the
+      // writer will never consume.
+      try { await reader.cancel(); } catch {}
+      return;
+    }
     try {
       while (this.running) {
         const { done, value } = await reader.read();
@@ -1411,7 +1670,7 @@ export class NativeServerImpl implements NativeServer {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
-        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+        this.resp32 = new Uint32Array(grown.buffer);
       }
     }
     const off = this.respLen;
@@ -1449,7 +1708,7 @@ export class NativeServerImpl implements NativeServer {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
-          this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+          this.resp32 = new Uint32Array(grown.buffer);
         }
       }
       const off = this.respLen;
@@ -1466,8 +1725,10 @@ export class NativeServerImpl implements NativeServer {
     }
     // Repeated identical response (health/JSON fleets): copy the
     // cached raw bytes, skip encode + head build entirely.
+    // Set-Cookie heads never enter or hit this cache.
+    const cacheable = !hasSetCookieHead(head);
     const last = this.lastRaw;
-    if (!isHead && last && last.status === status && last.head === head && last.text === text && last.keepAlive === keepAlive) {
+    if (cacheable && !isHead && last && last.status === status && last.head === head && last.text === text && last.keepAlive === keepAlive) {
       const recMax2 = 20 + last.bytes.length;
       if (this.respLen + recMax2 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
@@ -1475,7 +1736,7 @@ export class NativeServerImpl implements NativeServer {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2));
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
-          this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+          this.resp32 = new Uint32Array(grown.buffer);
         }
       }
       const off2 = this.respLen;
@@ -1495,21 +1756,7 @@ export class NativeServerImpl implements NativeServer {
     // text.length places the body exactly and the head fills in
     // with no memmove. Non-ASCII crossing a digit boundary
     // shifts the body by the digit difference only.
-    const cacheKey = `${status}\0${keepAlive ? 1 : 0}\0${head}`;
-    let parts = this.rawHeadCache.get(cacheKey);
-    if (!parts) {
-      const reason =
-        status === 200 ? "OK" : status === 201 ? "Created" : status === 204 ? "No Content"
-        : status === 301 ? "Moved Permanently" : status === 302 ? "Found"
-        : status === 304 ? "Not Modified" : status === 400 ? "Bad Request"
-        : status === 401 ? "Unauthorized" : status === 403 ? "Forbidden"
-        : status === 404 ? "Not Found" : status === 500 ? "Internal Server Error" : "";
-      parts = {
-        pre: `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `,
-        post: `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`,
-      };
-      if (this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
-    }
+    const parts = this.rawHeadParts(status, head, keepAlive);
     const digits = (v: number) => v < 10 ? 1 : v < 100 ? 2 : v < 1000 ? 3 : v < 10000 ? 4 : v < 100000 ? 5 : v < 1000000 ? 6 : 7;
     const guessHeadLen = parts.pre.length + digits(text.length) + parts.post.length;
     const maxBody = text.length * 3;
@@ -1520,7 +1767,7 @@ export class NativeServerImpl implements NativeServer {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
-        this.respView = new DataView(grown.buffer); this.resp32 = new Uint32Array(grown.buffer);
+        this.resp32 = new Uint32Array(grown.buffer);
       }
     }
     const off = this.respLen;
@@ -1543,12 +1790,12 @@ export class NativeServerImpl implements NativeServer {
     // HEAD: content-length carries written, wire carries head only.
     r32[w + 4] = headLen + (isHead ? 0 : written);
     this.respLen = (bodyOff + (isHead ? 0 : written) + 3) & ~3;
-    if (!isHead && text === this.lastRawCandidate) {
+    if (cacheable && !isHead && text === this.lastRawCandidate) {
       this.lastRaw = {
         status, head, text, keepAlive,
         bytes: this.respBuf.slice(off + 20, bodyOff + written),
       };
-    } else if (!isHead) {
+    } else if (cacheable && !isHead) {
       this.lastRawCandidate = text;
     }
     this.respCount += 1;
@@ -1563,7 +1810,11 @@ export class NativeServerImpl implements NativeServer {
   // latency, clients recycle connections sooner.
   private afterQueue(): void {
     if (this.inDispatch) return;
-    if (this.flushEvery > 0 && this.respCount >= this.flushEvery) {
+    // Async cap stays even when mid-batch flush is off (the
+    // default): completions flush every 32 instead of waiting
+    // for the whole microtask drain.
+    const cap = this.flushEvery > 0 ? this.flushEvery : 32;
+    if (this.respCount >= cap) {
       this.flushResponses();
       return;
     }
@@ -1889,6 +2140,16 @@ function wrapBunServer(server: any, reason: string): NativeServer {
   return wrapped;
 }
 
+/** Zig workers when unset: scale with the host, bounded so a
+ *  many-core box does not spawn a thread fleet by default. */
+function defaultWorkerCount(): number {
+  let parallelism = 32;
+  try {
+    parallelism = availableParallelism();
+  } catch {}
+  return Math.min(32, Math.max(2, parallelism));
+}
+
 /**
  * Start the native Zig HTTP/HTTPS server (Bun.serve fallback in auto
  * mode). Same handler either way; `server.native` tells the truth.
@@ -1947,7 +2208,7 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     hostBytes,
     BigInt(hostBytes.length),
     opts.port ?? 0,
-    opts.workers ?? 32,
+    opts.workers ?? defaultWorkerCount(),
     BigInt(opts.maxRequestBodySize ?? 10 * 1024 * 1024),
     (opts.idleTimeout ?? 255) * 1000,
     certBytes,
@@ -1991,7 +2252,8 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
           : pathToFileURL(resolvePath(opts.handlerModule!)).href
         : opts.handlerModule!;
     const live = new Set<Worker>();
-    let readyCount = 0;
+    let liveReady = 0;
+    let initialReady = false;
     let readyResolve!: () => void;
     let readyReject!: (err: Error) => void;
     const ready = new Promise<void>((resolve, reject) => {
@@ -2003,60 +2265,108 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     const readyTimer = setTimeout(() => {
       readyReject(
         new Error(
-          `handler workers not ready within 10s (${readyCount}/${handlerWorkers})`,
+          `handler workers not ready within 10s (${liveReady}/${handlerWorkers})`,
         ),
       );
       void impl.stop(true);
     }, 10_000);
-    const workerDied = (worker: Worker, why: string) => {
+    // Respawn: a worker that was live and dies is replaced with
+    // exponential backoff (100ms doubling, 5s cap, 8 consecutive
+    // short-lived deaths max per slot; a worker that lived 30s+
+    // resets its slot). A worker that never became ready keeps
+    // the old fail-fast semantics: ready rejects, and the server
+    // stops when no poller remains.
+    const slotDeaths = new Array<number>(handlerWorkers).fill(0);
+    const workerDied = (
+      worker: Worker,
+      why: string,
+      slot: number,
+      wasReady: boolean,
+      livedMs: number,
+    ) => {
       if (!live.delete(worker)) return; // once per worker
+      const ti = threads.indexOf(worker);
+      if (ti >= 0) threads.splice(ti, 1);
+      if (wasReady) liveReady--;
+      impl.attachHandlerWorkers(threads, ready);
       console.error("[native-server:handler-worker]", why);
       worker.terminate();
-      if (readyCount < handlerWorkers) {
+      if (impl.stopping) return;
+      if (!initialReady && !wasReady) {
         clearTimeout(readyTimer);
         readyReject(new Error(why));
+        if (live.size === 0) void impl.stop(true);
+        return;
       }
-      if (live.size === 0) void impl.stop(true);
+      if (livedMs >= 30_000) slotDeaths[slot] = 0;
+      const deaths = ++slotDeaths[slot]!;
+      if (deaths > 8) {
+        console.error(
+          `[native-server:handler-worker] slot ${slot} gave up after ${deaths} deaths; pool shrinks`,
+        );
+        if (!initialReady) {
+          clearTimeout(readyTimer);
+          readyReject(new Error(why));
+        }
+        if (live.size === 0) void impl.stop(true);
+        return;
+      }
+      const delay = Math.min(5000, 100 * 2 ** (deaths - 1));
+      const timer = setTimeout(() => {
+        if (!impl.stopping) spawnWorker(slot);
+      }, delay);
+      (timer as any).unref?.();
     };
-    try {
-      for (let i = 0; i < handlerWorkers; i++) {
-        const worker = new Worker(new URL("./handler-worker.ts", import.meta.url), {
-          type: "module",
-        } as any);
-        live.add(worker);
-        worker.onerror = (event: any) => {
-          workerDied(worker, String(event?.message ?? event));
-        };
-        worker.onmessage = (event: MessageEvent) => {
-          const data = event.data as any;
-          if (data?.ready === true) {
-            readyCount++;
-            if (readyCount >= handlerWorkers) {
+    const spawnWorker = (slot: number) => {
+      const worker = new Worker(new URL("./handler-worker.ts", import.meta.url), {
+        type: "module",
+      } as any);
+      const spawnedAt = Date.now();
+      let counted = false;
+      live.add(worker);
+      threads.push(worker);
+      impl.attachHandlerWorkers(threads, ready);
+      worker.onerror = (event: any) => {
+        workerDied(worker, String(event?.message ?? event), slot, counted, Date.now() - spawnedAt);
+      };
+      worker.onmessage = (event: MessageEvent) => {
+        const data = event.data as any;
+        if (data?.ready === true) {
+          if (!counted) {
+            counted = true;
+            liveReady++;
+            if (!initialReady && liveReady >= handlerWorkers) {
+              initialReady = true;
               clearTimeout(readyTimer);
               readyResolve();
             }
-          } else if (data?.ready === false) {
-            workerDied(
-              worker,
-              data.error ?? "handler worker failed to start",
-            );
-          } else if (data?.dead) {
-            workerDied(worker, "handler worker poll loop exited");
           }
-        };
-        worker.postMessage({
-          type: "start",
-          handle: handle.toString(),
-          modulePath,
-          port: outPort[0]!,
-          hostname,
-          tls: !!opts.tls,
-          hasCacheRoutes: Object.values(opts.fastRoutes ?? {}).some(
-            (r) => r.cache,
-          ),
-        });
-        threads.push(worker);
-      }
+        } else if (data?.ready === false) {
+          workerDied(
+            worker,
+            data.error ?? "handler worker failed to start",
+            slot,
+            counted,
+            Date.now() - spawnedAt,
+          );
+        } else if (data?.dead) {
+          workerDied(worker, "handler worker poll loop exited", slot, counted, Date.now() - spawnedAt);
+        }
+      };
+      worker.postMessage({
+        type: "start",
+        handle: handle.toString(),
+        modulePath,
+        port: outPort[0]!,
+        hostname,
+        tls: !!opts.tls,
+        hasCacheRoutes: Object.values(opts.fastRoutes ?? {}).some(
+          (r) => r.cache,
+        ),
+      });
+    };
+    try {
+      for (let slot = 0; slot < handlerWorkers; slot++) spawnWorker(slot);
     } catch (err) {
       clearTimeout(readyTimer);
       for (const w of threads) w.terminate();

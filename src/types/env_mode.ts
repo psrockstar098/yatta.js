@@ -27,11 +27,26 @@ export function envMode(raw: string | undefined | null): EnvMode {
   return "unknown";
 }
 
+/*
+ * Snapshot cache for the raw NODE_ENV value: classification
+ * (trim/lowercase/compare) runs once per distinct raw value instead of
+ * on every isProductionLike() call on the request path. The raw value
+ * itself is still read per call, so toggling NODE_ENV at runtime (tests,
+ * an operator flip) takes effect on the next call exactly as before.
+ */
+let cachedRawEnv: string | undefined;
+let cachedMode: EnvMode = "unknown";
+let cachedModeValid = false;
+
 /** The current process mode, from NODE_ENV. */
 export function currentEnvMode(): EnvMode {
-  return envMode(
-    typeof process !== "undefined" ? process.env.NODE_ENV : undefined,
-  );
+  const raw =
+    typeof process !== "undefined" ? process.env.NODE_ENV : undefined;
+  if (cachedModeValid && raw === cachedRawEnv) return cachedMode;
+  cachedRawEnv = raw;
+  cachedMode = envMode(raw);
+  cachedModeValid = true;
+  return cachedMode;
 }
 
 /**

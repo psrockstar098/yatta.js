@@ -17,6 +17,37 @@ import {
   type FileRouterLike,
 } from "./standalone_routes";
 
+/*
+ * Env-flag snapshot cache: the raw value is still read per request (so
+ * toggling WEBDAV_ENABLED / MCP_ENABLED without a rebuild keeps
+ * working, as documented below), but the comparison result is cached
+ * per distinct raw value instead of re-derived on every request.
+ */
+const envFlagCache = new Map<string, { raw: string | undefined; value: boolean }>();
+function envFlag(name: string, equals: string): boolean {
+  const raw = process.env[name];
+  const hit = envFlagCache.get(name);
+  if (hit && hit.raw === raw) return hit.value;
+  const value = raw === equals;
+  envFlagCache.set(name, { raw, value });
+  return value;
+}
+/** True when WEBDAV_ENABLED is anything but "0" (the mount is on). */
+function webdavEnabled(): boolean {
+  const raw = process.env.WEBDAV_ENABLED;
+  const hit = envFlagCache.get("WEBDAV_ENABLED:on");
+  if (hit && hit.raw === raw) return hit.value;
+  const value = raw !== "0";
+  envFlagCache.set("WEBDAV_ENABLED:on", { raw, value });
+  return value;
+}
+
+/** True when a params object carries any key, without allocating keys. */
+function hasParams(params: Record<string, string>): boolean {
+  for (const _key in params) return true;
+  return false;
+}
+
 // One shared handler so WebDAV locks survive across requests.
 // storage.disk() is the raw disk API (upload/download/head/list);
 // the manager facade on its own does not expose those methods.
@@ -35,13 +66,13 @@ import {
 const webdavHandler = createWebDAVHandler(createStorageDavStore(storage.disk()), {
   basePath: "/dav",
   authenticate: async (req) => {
-    if (process.env.WEBDAV_ALLOW_ANONYMOUS === "1") return true;
+    if (envFlag("WEBDAV_ALLOW_ANONYMOUS", "1")) return true;
     try {
       const { auth } = await import("./auth");
       const session = await auth.getSession(req, { autoRefresh: false });
       if (!session) return false;
       // Whole storage tree: admin by default, any-user is explicit opt-in.
-      if (process.env.WEBDAV_ALLOW_ANY_USER === "1") return true;
+      if (envFlag("WEBDAV_ALLOW_ANY_USER", "1")) return true;
       return session.user.roles.includes("admin");
     } catch {
       return false;
@@ -204,10 +235,10 @@ function getMcpHandler(): Promise<SharedHandler> {
         // explicit acknowledgement that any signed-in user may write.
         // Read per request so the env can be toggled without a rebuild.
         canWrite: (principal) =>
-          process.env.MCP_ALLOW_WRITE_FOR_ALL === "1" ||
+          envFlag("MCP_ALLOW_WRITE_FOR_ALL", "1") ||
           mcpPrincipalCanWrite(principal),
         authorize: ({ roles, scopes }) => {
-          if (process.env.MCP_REQUIRE_ADMIN === "1") {
+          if (envFlag("MCP_REQUIRE_ADMIN", "1")) {
             return (
               (roles?.includes("admin") ?? false) ||
               (scopes?.some((scope) =>
@@ -402,10 +433,35 @@ const EXACT_BUILTINS = new Map<string, BuiltinHandler>([
   ],
 ]);
 
-export default async function routers(
+/** Dispatch to a resolved API, applying security headers either way. */
+function dispatchApi(
+  api: API,
+  req: Request,
+  params: Record<string, string>,
+  basePath: string | undefined,
+  url: URL,
+  isHttps: boolean,
+): Response | Promise<Response> {
+  const res = api.handle(req, params, basePath, { url });
+  return res !== null &&
+    typeof res === "object" &&
+    typeof (res as PromiseLike<Response>).then === "function"
+    ? (res as Promise<Response>).then((r) =>
+        withSecurityHeaders(r, isHttps),
+      )
+    : withSecurityHeaders(res as Response, isHttps);
+}
+
+/*
+ * Sync-propagating dispatch: a production dispatch-cache hit (or a
+ * resolved route module) with a sync handler answers synchronously, no
+ * promise chain. Built-in mounts and module loads stay async and chain
+ * as before. Callers that await see no difference.
+ */
+export default function routers(
   req: Request,
   server: Server<unknown>,
-): Promise<Response> {
+): Response | Promise<Response> {
   // main.ts already parsed this URL once; reuse it when available.
   const url = requestUrlCache.get(req) ?? new URL(req.url);
   const isHttps =
@@ -415,9 +471,10 @@ export default async function routers(
 
   // 1. Realtime endpoint (handles WebSockets or SSE automatically)
   if (url.pathname === "/realtime") {
-    const res = await realtime.connect(req, server);
-    if (res instanceof Response) return withSecurityHeaders(res, isHttps);
-    return undefined as any; // WebSocket upgrade handled by Bun
+    return realtime.connect(req, server).then((res) => {
+      if (res instanceof Response) return withSecurityHeaders(res, isHttps);
+      return undefined as any; // WebSocket upgrade handled by Bun
+    });
   }
 
   // 1b. Exact built-in routes (DoH, WebFinger, OAuth/OIDC): one Map
@@ -427,23 +484,24 @@ export default async function routers(
 
   // 2. Storage explorer UI, download links, and file streaming
   if (url.pathname.startsWith("/storage")) {
-    const res = await storage.handleRequest(req, "/storage");
-    return withSecurityHeaders(res, isHttps);
+    return storage
+      .handleRequest(req, "/storage")
+      .then((res) => withSecurityHeaders(res, isHttps));
   }
 
   // 2b. WebDAV file operations (1.0.6), backed by the storage engine.
   // Session-authenticated by default (see webdavHandler above);
   // WEBDAV_ENABLED=0 unmounts it.
   if (
-    process.env.WEBDAV_ENABLED !== "0" &&
+    webdavEnabled() &&
     (url.pathname === "/dav" || url.pathname.startsWith("/dav/"))
   ) {
-    return withSecurityHeaders(await webdavHandler(req), isHttps);
+    return webdavHandler(req).then((res) => withSecurityHeaders(res, isHttps));
   }
 
   // 2c. gRPC-Web unary calls (1.0.6).
   if (url.pathname === "/grpc-web" || url.pathname.startsWith("/grpc-web/")) {
-    return withSecurityHeaders(await grpcWebHandler(req), isHttps);
+    return grpcWebHandler(req).then((res) => withSecurityHeaders(res, isHttps));
   }
 
   // 2d. DNS over HTTPS (1.0.6).
@@ -469,9 +527,10 @@ export default async function routers(
   // The handler is built once and shared (see getMcpHandler): building
   // it per request re-imported two modules and re-read package.json
   // (~47µs) every time.
-  if (url.pathname === "/mcp" && process.env.MCP_ENABLED === "1") {
-    const handler = await getMcpHandler();
-    return withSecurityHeaders(await handler(req), isHttps);
+  if (url.pathname === "/mcp" && envFlag("MCP_ENABLED", "1")) {
+    return getMcpHandler()
+      .then((handler) => handler(req))
+      .then((res) => withSecurityHeaders(res, isHttps));
   }
 
   // 3. Production dispatch cache: a static route's API is already
@@ -482,8 +541,7 @@ export default async function routers(
       return withSecurityHeaders(new Response("Not Found", { status: 404 }), isHttps);
     }
     if (cached) {
-      const res = await cached.api.handle(req, {}, cached.basePath, { url });
-      return withSecurityHeaders(res, isHttps);
+      return dispatchApi(cached.api, req, {}, cached.basePath, url, isHttps);
     }
   }
 
@@ -538,7 +596,20 @@ export default async function routers(
     return withSecurityHeaders(new Response("Not Found", { status: 404 }), isHttps);
   }
 
-  let api: API | undefined;
+  // The URL is already parsed above; hand it to the router so its Context
+  // does not parse `req.url` a second time.
+  const dispatchResolved = (api: API): Response | Promise<Response> => {
+    // A static match has no params, so its dispatch is the same for every
+    // request with this pathname — cache it (see the map above). Dynamic
+    // matches carry per-request params and are never cached here.
+    if (isProduction && !hasParams(match.params)) {
+      if (productionDispatchCache.size >= PRODUCTION_DISPATCH_CAP) {
+        productionDispatchCache.clear();
+      }
+      productionDispatchCache.set(url.pathname, { api, basePath });
+    }
+    return dispatchApi(api, req, match.params, basePath, url, isHttps);
+  };
 
   // Route modules, resolved once in production.
   //
@@ -549,8 +620,12 @@ export default async function routers(
   // the production-only moduleCache in `routeRequest` (src/types/api.ts).
   // Development keeps the per-request import so edited route files are
   // picked up without a restart.
-  if (isProduction) api = productionApiCache.get(match.filePath);
-  if (!api) {
+  const cachedApi = isProduction
+    ? productionApiCache.get(match.filePath)
+    : undefined;
+  if (cachedApi) return dispatchResolved(cachedApi);
+
+  return (async (): Promise<Response> => {
     let module: Record<string, unknown>;
     try {
       // In a compiled binary the module is already bundled (see the
@@ -565,7 +640,7 @@ export default async function routers(
       );
     }
 
-    api = resolveApi(module);
+    const api = resolveApi(module);
     if (!api) {
       console.error(
         `Route "${match.filePath}" does not export an API instance ` +
@@ -581,24 +656,9 @@ export default async function routers(
       );
     }
     if (isProduction) productionApiCache.set(match.filePath, api);
-  }
-
-  // A static match has no params, so its dispatch is the same for every
-  // request with this pathname — cache it (see the map above). Dynamic
-  // matches carry per-request params and are never cached here.
-  if (isProduction && Object.keys(match.params).length === 0) {
-    if (productionDispatchCache.size >= PRODUCTION_DISPATCH_CAP) {
-      productionDispatchCache.clear();
-    }
-    productionDispatchCache.set(url.pathname, { api, basePath });
-  }
-
-  // The URL is already parsed above; hand it to the router so its Context
-  // does not parse `req.url` a second time.
-  const res = await api.handle(req, match.params, basePath, { url });
-  return withSecurityHeaders(res, isHttps);
+    return dispatchResolved(api);
+  })();
 }
-
 function describeExport(value: unknown): string {
   if (value === undefined) return "undefined (no default export)";
   if (value === null) return "null";

@@ -318,7 +318,21 @@ export class Context<TParams extends RouteParams = RouteParams> {
   readonly req: Request;
   readonly params: TParams;
   readonly url: URL;
-  readonly state: Record<string, unknown> = {};
+  private _state: Record<string, unknown> | undefined;
+
+  /**
+   * Per-request scratch space shared by middleware and handlers.
+   * Lazily allocated: most requests never touch it, so the common
+   * dispatch should not pay an object allocation for it. First access
+   * creates (and memoizes) the same plain object the eager field held.
+   */
+  get state(): Record<string, unknown> {
+    return (this._state ??= {});
+  }
+
+  set state(value: Record<string, unknown>) {
+    this._state = value;
+  }
 
   /**
    * Storage for this request, when the app configured one — either via
@@ -604,6 +618,38 @@ export class Context<TParams extends RouteParams = RouteParams> {
   header(name: string): string | null {
     return this.req.headers.get(name);
   }
+}
+
+/**
+ * Intern the request method: the common verbs arrive already uppercase
+ * from the server, so return the shared literal instead of allocating
+ * a fresh `toUpperCase()` string per request. Anything else (lowercase
+ * or custom verbs) takes the old path and is uppercased exactly as
+ * before.
+ */
+function internMethod(method: string): Method {
+  switch (method) {
+    case "GET":
+    case "POST":
+    case "PUT":
+    case "PATCH":
+    case "DELETE":
+    case "HEAD":
+    case "OPTIONS":
+    case "QUERY":
+      return method;
+    default:
+      return method.toUpperCase() as Method;
+  }
+}
+
+/** True for promises and foreign thenables (sync-propagating dispatch). */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -948,7 +994,9 @@ export class API<TParams extends RouteParams = RouteParams> {
       return removed;
     };
 
-    this.use(async (ctx, next) => {
+    // Sync middleware: the bucket check never awaits, so it should not
+    // force the dispatch chain async (see sync-propagating handle()).
+    this.use((ctx, next) => {
       const now = Date.now();
 
       // Housekeeping rides the request path (per engine convention: no timers to
@@ -1446,6 +1494,10 @@ export class API<TParams extends RouteParams = RouteParams> {
     // measured for the re-wrap alone); in-place sets are the same headers
     // on the same response. Responses with immutable headers (e.g. from
     // `fetch`) throw on set, and only those take the re-wrap fallback.
+    // The request-independent pairs (methods, configured headers,
+    // expose list, max-age) are precomputed once and cached — see
+    // corsStaticPairs — so a CORS response allocates only the
+    // origin-dependent entries.
     const sets: Array<[string, string]> = [];
     const appends: Array<[string, string]> = [];
     if (allowOrigin) {
@@ -1458,23 +1510,16 @@ export class API<TParams extends RouteParams = RouteParams> {
       }
     }
 
-    sets.push(["Access-Control-Allow-Methods", this.corsMethods()]);
-
-    if (options.headers) {
-      sets.push(["Access-Control-Allow-Headers", options.headers.join(", ")]);
-    } else {
+    // Static pairs keep their original relative order; the echoed
+    // request-headers entry slots in right after Allow-Methods, where
+    // it sat when every pair was built per request.
+    const staticPairs = this.corsStaticPairs();
+    sets.push(staticPairs[0]!);
+    if (!options.headers) {
       const reqHeaders = req.headers.get("access-control-request-headers");
       if (reqHeaders) sets.push(["Access-Control-Allow-Headers", reqHeaders]);
     }
-
-    if (options.exposeHeaders && options.exposeHeaders.length > 0) {
-      sets.push([
-        "Access-Control-Expose-Headers",
-        options.exposeHeaders.join(", "),
-      ]);
-    }
-
-    sets.push(["Access-Control-Max-Age", String(options.maxAge ?? 86400)]);
+    for (let i = 1; i < staticPairs.length; i++) sets.push(staticPairs[i]!);
 
     const applyTo = (headers: Headers): void => {
       for (const [name, value] of sets) headers.set(name, value);
@@ -1513,6 +1558,7 @@ export class API<TParams extends RouteParams = RouteParams> {
    * practice, and the same staleness already applies to the route caches.)
    */
   private cachedCorsMethods?: string;
+  private cachedCorsStaticPairs?: Array<[string, string]>;
 
   private corsMethods(): string {
     if (this.corsOptions?.methods) return this.corsOptions.methods.join(", ");
@@ -1524,18 +1570,68 @@ export class API<TParams extends RouteParams = RouteParams> {
     return methods;
   }
 
-  private invalidateCorsMethods(): void {
-    this.cachedCorsMethods = undefined;
+  /**
+   * The request-independent CORS header pairs, in wire order:
+   * Allow-Methods, configured Allow-Headers, Expose-Headers, Max-Age.
+   * Built once and invalidated wherever the method set is (route
+   * registration, mount, cors() reconfiguration), so the joins and
+   * String() conversions happen once instead of per response. As with
+   * cachedCorsMethods, mutating the options object in place after the
+   * first CORS response is not picked up — call cors() again instead.
+   */
+  private corsStaticPairs(): Array<[string, string]> {
+    let pairs = this.cachedCorsStaticPairs;
+    if (pairs) return pairs;
+    const options = this.corsOptions ?? {};
+    pairs = [["Access-Control-Allow-Methods", this.corsMethods()]];
+    if (options.headers) {
+      pairs.push(["Access-Control-Allow-Headers", options.headers.join(", ")]);
+    }
+    if (options.exposeHeaders && options.exposeHeaders.length > 0) {
+      pairs.push([
+        "Access-Control-Expose-Headers",
+        options.exposeHeaders.join(", "),
+      ]);
+    }
+    pairs.push(["Access-Control-Max-Age", String(options.maxAge ?? 86400)]);
+    this.cachedCorsStaticPairs = pairs;
+    return pairs;
   }
 
-  private async dispatchError(
+  private invalidateCorsMethods(): void {
+    this.cachedCorsMethods = undefined;
+    this.cachedCorsStaticPairs = undefined;
+  }
+
+  /*
+   * Sync-propagating error dispatch: a synchronous error handler (or no
+   * error handler) answers synchronously; only an async error handler
+   * makes this return a promise. Error parity with the old async
+   * version: a throwing/rejecting error handler is logged and falls
+   * through to the default response, and a mounted router rethrows the
+   * original error for its parent to answer.
+   */
+  private dispatchError(
     error: unknown,
     ctx: Context<TParams>,
     isMounted = false,
-  ): Promise<Response> {
+  ): Response | Promise<Response> {
     if (this.errorHandler) {
       try {
-        return await this.errorHandler(error, ctx);
+        const result = this.errorHandler(error, ctx);
+        if (isThenable(result)) {
+          return result.then(
+            (res) => res,
+            (handlerErr) => {
+              (this.errorLog ?? console.error)(
+                "Error within custom onError handler:",
+                handlerErr,
+              );
+              return this.errorResponse(error, isMounted);
+            },
+          );
+        }
+        return result;
       } catch (handlerErr) {
         (this.errorLog ?? console.error)(
           "Error within custom onError handler:",
@@ -1543,7 +1639,11 @@ export class API<TParams extends RouteParams = RouteParams> {
         );
       }
     }
+    return this.errorResponse(error, isMounted);
+  }
 
+  /** The default error response, when no custom handler answered. */
+  private errorResponse(error: unknown, isMounted: boolean): Response {
     if (isMounted) throw error;
 
     if (error instanceof HttpError) {
@@ -1589,14 +1689,17 @@ export class API<TParams extends RouteParams = RouteParams> {
   *   undefined / null             a 500 naming the route, because a handler
   *                               that returns nothing is a bug and must not
   *                               read as an empty success
+  *
+  * `where` is a thunk: the route label is only built when the handler
+  * actually returned nothing, not on every successful request.
   */
-  private coerceResponse(result: unknown, where: string): Response {
+  private coerceResponse(result: unknown, where: () => string): Response {
    if (result instanceof Response) return result;
 
    if (result === undefined || result === null) {
      throw new HttpError(
        500,
-       `Handler for ${where} returned nothing. Return API.json(...), a Response, or a value to serialise.`,
+       `Handler for ${where()} returned nothing. Return API.json(...), a Response, or a value to serialise.`,
      );
    }
 
@@ -1613,17 +1716,42 @@ export class API<TParams extends RouteParams = RouteParams> {
    return new Response(result as BodyInit);
   }
 
-  async handle(
+  /**
+   * Coerce a handler result that may still be in flight: a sync result
+   * coerces synchronously (no promise allocated), a thenable chains.
+   */
+  private coerceResult(
+    result: unknown,
+    where: () => string,
+  ): Response | Promise<Response> {
+    if (isThenable(result)) {
+      return (result as Promise<unknown>).then((resolved) =>
+        this.coerceResponse(resolved, where),
+      );
+    }
+    return this.coerceResponse(result, where);
+  }
+
+  /**
+   * Dispatch one request. Sync-propagating: when the matched handler
+   * (and every middleware around it) answers synchronously, the
+   * Response is returned synchronously — no promise chain is allocated
+   * for the common case. As soon as any layer returns a promise, the
+   * rest of the pipeline chains on it exactly as the old all-async
+   * dispatch did, including error routing through dispatchError.
+   * Callers that `await` the result see no difference.
+   */
+  handle(
     req: Request,
     params: TParams = {} as TParams,
     basePath?: string,
     options?: { isMounted?: boolean; storage?: ContextStorage; url?: URL },
-  ): Promise<Response> {
+  ): Response | Promise<Response> {
     const ctx = new Context<TParams>(req, params, {
       storage: options?.storage ?? this.storage,
       url: options?.url,
     });
-    const method = req.method.toUpperCase() as Method;
+    const method = internMethod(req.method);
     // Reuse the URL the Context already parsed in its constructor instead of
     // parsing req.url a second time — one parse per request, not two.
     const url = ctx.url;
@@ -1631,167 +1759,186 @@ export class API<TParams extends RouteParams = RouteParams> {
     const effectiveBase = basePath ?? (this.declaredPath || undefined);
     const path = stripPrefix(url.pathname, effectiveBase);
 
-    let response: Response | undefined;
-
     // 1. CORS Preflight
     if (
       method === "OPTIONS" &&
       this.corsOptions &&
       !this.routes.has("OPTIONS")
     ) {
-      response = new Response(null, { status: 204 });
-      return this.applyCors(response, req);
+      return this.applyCors(new Response(null, { status: 204 }), req);
     }
+
+    const finish = (response: Response): Response =>
+      this.corsOptions ? this.applyCors(response, req) : response;
 
     // 2. Wrap whole execution pipeline in parent's middleware
     try {
-      response = await this.runMiddleware(ctx, async (c) => {
-        // A. A handler registered without a path is this router's catch-all.
-        //
-        // Restricting it to "/" was a silent breaking change: `api.get(fn)`
-        // then mounted under a prefix answered 404 for every request that was
-        // not the mount root, and existing apps broke with no error at
-        // registration time.
-        if (this.routes.has(method)) {
-          return this.coerceResponse(
-            await this.routes.get(method)!(c),
-            `${method} ${path}`,
-          );
-        }
-
-        // B. Check sub-routes. Candidates are pre-filtered by method and
-        // pre-sorted by specificity (cached; see getCandidates).
-        const candidates = this.getCandidates(method);
-        if (candidates.length > 0) {
-          // Fast path: O(1) exact-path lookup. The cached hit is the exact
-          // winner the scan below would select (same specificity order, same
-          // match condition), so middleware, params, HEAD handling, CORS and
-          // error dispatch all behave identically.
-          const hit = this.getExactCache(method).get(path);
-          if (hit) {
-            Object.assign(c.params, hit.params);
-            // Coerce first: reading `.body` on a plain object is undefined,
-            // so the HEAD branch below tested vacuously and produced a
-            // Response with an undefined status.
-            const hitRes = this.coerceResponse(
-              await hit.handler(c),
-              `${method} ${hit.routePath}`,
-            );
-            if (method === "HEAD" && hitRes.body !== null) {
-              return new Response(null, {
-                status: hitRes.status,
-                statusText: hitRes.statusText,
-                headers: hitRes.headers,
-              });
-            }
-            return hitRes;
-          }
-
-          // The request path is split once here, not once per candidate:
-          // matchSegments takes the pattern's pre-split segments (stored at
-          // registration) and the request's pre-split segments. The scan
-          // itself is indexed by first segment (see findSubRoute), so a
-          // param match no longer walks the whole route table.
-          const pathSegs = segmentsOf(path);
-          const matched = this.findSubRoute(method, path, pathSegs);
-          if (matched) {
-            Object.assign(c.params, matched.params);
-            // Coerce first: reading `.body` on a plain object is undefined,
-            // so the HEAD branch below tested vacuously and produced a
-            // Response with an undefined status.
-            const res = this.coerceResponse(
-              await matched.handler(c),
-              `${method} ${matched.routePath}`,
-            );
-            if (method === "HEAD" && res.body !== null) {
-              return new Response(null, {
-                status: res.status,
-                statusText: res.statusText,
-                headers: res.headers,
-              });
-            }
-            return res;
-          }
-        }
-
-        // C. Check mounted sub-routers dynamically
-        //
-        // Prefer a mount that actually declares the requested method. Returning
-        // from the first mount that merely had *some* route for the path meant
-        // that mounting several routers at the same prefix silently shadowed each
-        // other: a router holding `GET /tasks/:id/comments` claimed the path, and
-        // a later router's `POST` on the same path was never consulted and
-        // answered 405.
-        for (const mount of this.mounts) {
-          const rest = restPath(path, mount.prefix);
-          if (rest === null) continue;
-
-          const allowed = mount.router.getAllowedMethodsForPath(rest);
-          if (allowed.size === 0) continue;
-
-          /*
-           * Not this verb. Skipping rather than returning leaves the 405 to
-           * section E, which unions the methods across *every* mount — so the
-           * Allow header lists what the whole application accepts for this path,
-           * not just what one router happened to claim first.
-           */
-          if (!allowed.has(method as Method)) continue;
-
-          const nextBase =
-            (effectiveBase ? effectiveBase.replace(/\/$/, "") : "") +
-            mount.prefix;
-          try {
-            return await mount.router.handle(req, c.params, nextBase, {
-              isMounted: true,
-              storage: mount.router.storage ?? c.storage,
-              url,
-            });
-          } catch (err) {
-            return await this.dispatchError(err, c, options?.isMounted);
-          }
-        }
-
-        // D. Fallback: Auto-HEAD on root route
-        if (
-          method === "HEAD" &&
-          (path === "/" || path === "") &&
-          this.routes.has("GET")
-        ) {
-          // Coerce before reading `.status`: a handler that returned a plain
-          // object made this build a Response with an undefined status.
-          const getRes = this.coerceResponse(
-            await this.routes.get("GET")!(c),
-            "HEAD " + path,
-          );
-          return new Response(null, {
-            status: getRes.status,
-            statusText: getRes.statusText,
-            headers: getRes.headers,
-          });
-        }
-
-        // E. 404 vs 405
-        const allowedMethods = this.getAllowedMethodsForPath(path);
-        if (allowedMethods.size === 0) {
-          return API.json({ error: "Not Found" }, { status: 404 });
-        }
-
-        return API.json(
-          { error: "Method Not Allowed" },
-          { status: 405, headers: { Allow: [...allowedMethods].join(", ") } },
-        );
-      });
+      const result = this.runMiddleware(ctx, (c) =>
+        this.dispatchRoute(c, req, method, path, effectiveBase, url, options),
+      );
+      if (isThenable(result)) {
+        return result.then(finish, (error) => {
+          const handled = this.dispatchError(error, ctx, options?.isMounted);
+          return isThenable(handled) ? handled.then(finish) : finish(handled);
+        });
+      }
+      return finish(result);
     } catch (error) {
-      response = await this.dispatchError(error, ctx, options?.isMounted);
+      const handled = this.dispatchError(error, ctx, options?.isMounted);
+      return isThenable(handled) ? handled.then(finish) : finish(handled);
     }
-
-    return this.corsOptions ? this.applyCors(response!, req) : response!;
   }
 
-  private async runMiddleware(
+  /** Route matching proper: root handler, sub-routes, mounts, 404/405. */
+  private dispatchRoute(
+    c: Context<TParams>,
+    req: Request,
+    method: Method,
+    path: string,
+    effectiveBase: string | undefined,
+    url: URL,
+    options?: { isMounted?: boolean; storage?: ContextStorage; url?: URL },
+  ): Response | Promise<Response> {
+    // HEAD answers carry the GET handler's status/headers, no body.
+    const headAdjust = (res: Response): Response =>
+      method === "HEAD" && res.body !== null
+        ? new Response(null, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          })
+        : res;
+    const coerceHead = (
+      result: unknown,
+      where: () => string,
+    ): Response | Promise<Response> => {
+      const coerced = this.coerceResult(result, where);
+      // Coerce first: reading `.body` on a plain object is undefined,
+      // so the HEAD branch tested vacuously and produced a Response
+      // with an undefined status.
+      return isThenable(coerced) ? coerced.then(headAdjust) : headAdjust(coerced);
+    };
+
+    // A. A handler registered without a path is this router's catch-all.
+    //
+    // Restricting it to "/" was a silent breaking change: `api.get(fn)`
+    // then mounted under a prefix answered 404 for every request that was
+    // not the mount root, and existing apps broke with no error at
+    // registration time.
+    if (this.routes.has(method)) {
+      return this.coerceResult(
+        this.routes.get(method)!(c),
+        () => `${method} ${path}`,
+      );
+    }
+
+    // B. Check sub-routes. Candidates are pre-filtered by method and
+    // pre-sorted by specificity (cached; see getCandidates).
+    const candidates = this.getCandidates(method);
+    if (candidates.length > 0) {
+      // Fast path: O(1) exact-path lookup. The cached hit is the exact
+      // winner the scan below would select (same specificity order, same
+      // match condition), so middleware, params, HEAD handling, CORS and
+      // error dispatch all behave identically.
+      const hit = this.getExactCache(method).get(path);
+      if (hit) {
+        Object.assign(c.params, hit.params);
+        return coerceHead(hit.handler(c), () => `${method} ${hit.routePath}`);
+      }
+
+      // The request path is split once here, not once per candidate:
+      // matchSegments takes the pattern's pre-split segments (stored at
+      // registration) and the request's pre-split segments. The scan
+      // itself is indexed by first segment (see findSubRoute), so a
+      // param match no longer walks the whole route table.
+      const pathSegs = segmentsOf(path);
+      const matched = this.findSubRoute(method, path, pathSegs);
+      if (matched) {
+        Object.assign(c.params, matched.params);
+        return coerceHead(
+          matched.handler(c),
+          () => `${method} ${matched.routePath}`,
+        );
+      }
+    }
+
+    // C. Check mounted sub-routers dynamically
+    //
+    // Prefer a mount that actually declares the requested method. Returning
+    // from the first mount that merely had *some* route for the path meant
+    // that mounting several routers at the same prefix silently shadowed each
+    // other: a router holding `GET /tasks/:id/comments` claimed the path, and
+    // a later router's `POST` on the same path was never consulted and
+    // answered 405.
+    for (const mount of this.mounts) {
+      const rest = restPath(path, mount.prefix);
+      if (rest === null) continue;
+
+      const allowed = mount.router.getAllowedMethodsForPath(rest);
+      if (allowed.size === 0) continue;
+
+      /*
+       * Not this verb. Skipping rather than returning leaves the 405 to
+       * section E, which unions the methods across *every* mount — so the
+       * Allow header lists what the whole application accepts for this path,
+       * not just what one router happened to claim first.
+       */
+      if (!allowed.has(method as Method)) continue;
+
+      const nextBase =
+        (effectiveBase ? effectiveBase.replace(/\/$/, "") : "") + mount.prefix;
+      try {
+        const mounted = mount.router.handle(req, c.params, nextBase, {
+          isMounted: true,
+          storage: mount.router.storage ?? c.storage,
+          url,
+        });
+        if (isThenable(mounted)) {
+          return mounted.catch((err) =>
+            this.dispatchError(err, c, options?.isMounted),
+          );
+        }
+        return mounted;
+      } catch (err) {
+        return this.dispatchError(err, c, options?.isMounted);
+      }
+    }
+
+    // D. Fallback: Auto-HEAD on root route
+    if (
+      method === "HEAD" &&
+      (path === "/" || path === "") &&
+      this.routes.has("GET")
+    ) {
+      const coerced = this.coerceResult(
+        this.routes.get("GET")!(c),
+        () => "HEAD " + path,
+      );
+      const stripBody = (getRes: Response): Response =>
+        new Response(null, {
+          status: getRes.status,
+          statusText: getRes.statusText,
+          headers: getRes.headers,
+        });
+      return isThenable(coerced) ? coerced.then(stripBody) : stripBody(coerced);
+    }
+
+    // E. 404 vs 405
+    const allowedMethods = this.getAllowedMethodsForPath(path);
+    if (allowedMethods.size === 0) {
+      return API.json({ error: "Not Found" }, { status: 404 });
+    }
+
+    return API.json(
+      { error: "Method Not Allowed" },
+      { status: 405, headers: { Allow: [...allowedMethods].join(", ") } },
+    );
+  }
+
+  private runMiddleware(
     ctx: Context<TParams>,
-    handler: Handler<TParams>,
-  ): Promise<Response> {
+    handler: (ctx: Context<TParams>) => Response | Promise<Response>,
+  ): Response | Promise<Response> {
     /*
      * With nothing registered, skip the chain entirely.
      *
@@ -1802,12 +1949,12 @@ export class API<TParams extends RouteParams = RouteParams> {
      * framework, so it is worth the three lines to skip.
      */
     if (this.middlewareStack.length === 0) {
-      return this.coerceResponse(await handler(ctx), "handler");
+      return this.coerceResult(handler(ctx), () => "handler");
     }
 
     let index = -1;
 
-    const dispatch = async (position: number): Promise<Response> => {
+    const dispatch = (position: number): Response | Promise<Response> => {
       if (position <= index) {
         throw new Error("next() called multiple times in one middleware");
       }
@@ -1816,7 +1963,7 @@ export class API<TParams extends RouteParams = RouteParams> {
       if (position === this.middlewareStack.length) {
         // Coerced here as well: this is the path every middleware-wrapped
         // handler takes, so coercing only at the call sites would miss them.
-        return this.coerceResponse(await handler(ctx), "handler");
+        return this.coerceResult(handler(ctx), () => "handler");
       }
 
       const middleware = this.middlewareStack[position]!;
@@ -1826,68 +1973,91 @@ export class API<TParams extends RouteParams = RouteParams> {
       let downstreamSettled = false;
 
       /*
-       * Plain function, not an async one: the old `async () => { downstream =
-       * await dispatch(...) }` added a whole async frame per middleware level,
-       * and dispatch cost grows ~9us per level (measured). Returning the
-       * dispatch promise directly drops that frame; the `.then` records the
-       * result for the returned-nothing branch below. It is attached before
-       * the caller can await the promise, so by the time a middleware that
-       * awaited next() resumes, downstreamSettled is already true.
+       * Plain function, not an async one. A synchronous downstream
+       * answers synchronously and is recorded settled immediately; an
+       * async one records through `.then`, attached before the caller
+       * can await the promise, so by the time a middleware that awaited
+       * next() resumes, downstreamSettled is already true.
+       *
+       * A synchronous downstream throw is converted to a rejection:
+       * middleware written against the old all-async chain does
+       * `next().catch(...)` / `await next()` in try/catch, and a sync
+       * throw out of next() would bypass the .catch form. The success
+       * path stays synchronous; only the error path allocates.
        */
-      const next = (): Promise<Response> => {
+      const next = (): Response | Promise<Response> => {
         advanced = true;
-        const p = dispatch(position + 1);
-        /*
-         * The rejection handler matters: without it, a dispatch that throws
-         * (the multiple-next guard) leaves this forked promise rejected and
-         * unobserved, which Bun treats as fatal — the guard error would
-         * crash the process instead of reaching dispatchError as a 500.
-         * The caller still observes the same rejection through `p` itself.
-         */
-        void p.then(
-          (r) => {
-            downstream = r;
-            downstreamSettled = true;
-          },
-          () => {},
-        );
-        return p;
+        let result: Response | Promise<Response>;
+        try {
+          result = dispatch(position + 1);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        if (isThenable(result)) {
+          const p = result as Promise<Response>;
+          /*
+           * The rejection handler matters: without it, a dispatch that
+           * throws (the multiple-next guard) leaves this forked promise
+           * rejected and unobserved, which Bun treats as fatal — the
+           * guard error would crash the process instead of reaching
+           * dispatchError as a 500. The caller still observes the same
+           * rejection through `p` itself.
+           */
+          void p.then(
+            (r) => {
+              downstream = r;
+              downstreamSettled = true;
+            },
+            () => {},
+          );
+          return p;
+        }
+        downstream = result;
+        downstreamSettled = true;
+        return result;
       };
 
-      const returned = await middleware(ctx, next);
-
-      /*
-       * A middleware that neither answered nor advanced does not get to swallow the
-       * request.
-       *
-       * The guard shape is the common one:
-       *
-       *   api.use((ctx) => { if (!ctx.req.headers.get("cookie")) throw new HttpError(401); })
-       *
-       * It throws to deny and returns nothing to allow — and returning nothing used to
-       * end the chain, so `handle` resolved to `undefined`, Bun fell back to its
-       * default welcome page, and an authenticated request got HTML with a 200. No
-       * error anywhere, and the middleware that was supposed to allow the request was
-       * the thing that stopped it.
-       *
-       * So: a middleware that returned nothing and never called `next` continues the
-       * chain. Returning a value still short-circuits, which is how a cache answers.
-       */
-      if (returned === undefined) {
+      const finish = (
+        returned: Response | void,
+      ): Response | Promise<Response> => {
         /*
-         * Advanced but returned nothing: `await next()` without `return next()`. Hand
-         * back what the rest of the chain produced, which is what the author meant.
-         * downstreamSettled (not just advanced) is the test: a middleware that
-         * called next() without awaiting it leaves the downstream promise still
-         * in flight, and the old code then fell through to the second dispatch
-         * below, which hits the multiple-next guard. That fall-through is kept.
+         * A middleware that neither answered nor advanced does not get to swallow the
+         * request.
+         *
+         * The guard shape is the common one:
+         *
+         *   api.use((ctx) => { if (!ctx.req.headers.get("cookie")) throw new HttpError(401); })
+         *
+         * It throws to deny and returns nothing to allow — and returning nothing used to
+         * end the chain, so `handle` resolved to `undefined`, Bun fell back to its
+         * default welcome page, and an authenticated request got HTML with a 200. No
+         * error anywhere, and the middleware that was supposed to allow the request was
+         * the thing that stopped it.
+         *
+         * So: a middleware that returned nothing and never called `next` continues the
+         * chain. Returning a value still short-circuits, which is how a cache answers.
          */
-        if (advanced && downstreamSettled) return downstream!;
+        if (returned === undefined) {
+          /*
+           * Advanced but returned nothing: `await next()` without `return next()`. Hand
+           * back what the rest of the chain produced, which is what the author meant.
+           * downstreamSettled (not just advanced) is the test: a middleware that
+           * called next() without awaiting it leaves the downstream promise still
+           * in flight, and the old code then fell through to the second dispatch
+           * below, which hits the multiple-next guard. That fall-through is kept.
+           */
+          if (advanced && downstreamSettled) return downstream!;
 
-        return dispatch(position + 1);
-      }
+          return dispatch(position + 1);
+        }
 
-      return returned;
+        return returned;
+      };
+
+      const returned = middleware(ctx, next);
+      return isThenable(returned)
+        ? (returned as Promise<Response | void>).then(finish)
+        : finish(returned as Response | void);
     };
 
     return dispatch(0);
@@ -2213,7 +2383,12 @@ export function throttledReload(router: object | null | undefined, intervalMs = 
 
 const moduleCache = new Map<string, API<any>>();
 
-export async function routeRequest(req: Request): Promise<Response> {
+/**
+ * Sync-propagating like API.handle: a production cache hit with a sync
+ * handler answers synchronously; only a module load (first hit, or
+ * development's per-request import) returns a promise.
+ */
+export function routeRequest(req: Request): Response | Promise<Response> {
   const router = getFileRouter();
   if (!router) {
     return API.json(
@@ -2254,12 +2429,20 @@ export async function routeRequest(req: Request): Promise<Response> {
     return API.json({ error: "Not Found" }, { status: 404 });
   }
 
-  let api = moduleCache.get(match.filePath);
+  const dispatch = (api: API<any> | undefined): Response | Promise<Response> => {
+    if (!api || typeof api.handle !== "function") {
+      return API.json({ error: "Route handler not found" }, { status: 500 });
+    }
+    return api.handle(req, match.params, basePath);
+  };
 
-  if (!api || !isProductionLike()) {
+  const cached = moduleCache.get(match.filePath);
+  if (cached && isProductionLike()) return dispatch(cached);
+
+  return (async () => {
     const module = await import(match.filePath);
     const candidate: any = module.default ?? module.api ?? module;
-    api =
+    const api =
       candidate instanceof API
         ? candidate
         : candidate?.default instanceof API
@@ -2271,11 +2454,6 @@ export async function routeRequest(req: Request): Promise<Response> {
     if (api && isProductionLike()) {
       moduleCache.set(match.filePath, api);
     }
-  }
-
-  if (!api || typeof api.handle !== "function") {
-    return API.json({ error: "Route handler not found" }, { status: 500 });
-  }
-
-  return api.handle(req, match.params, basePath);
+    return dispatch(api);
+  })();
 }

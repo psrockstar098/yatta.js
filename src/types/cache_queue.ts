@@ -629,6 +629,10 @@ export interface CacheStats {
   size: number;
   /** Ratio of hits to total lookups (0.0 to 1.0). */
   hitRatio: number;
+  /** Estimated L1 bytes held (only tracked when `maxBytes` is set). */
+  bytes?: number;
+  /** Configured L1 byte cap, when set. */
+  maxBytes?: number;
 }
 
 interface CacheEntry<T = unknown> {
@@ -637,6 +641,8 @@ interface CacheEntry<T = unknown> {
   expiresAt: number | null;
   swrUntil: number | null;
   tags: Set<string>;
+  /** Estimated entry bytes; 0 when no byte cap is configured. */
+  bytes: number;
 }
 
 /**
@@ -713,6 +719,15 @@ export interface CacheOptions {
    * @default 10000
    */
   maxItems?: number;
+
+  /**
+   * Maximum estimated bytes held in L1 before LRU eviction. Entry size
+   * is estimated from the serialized value plus the key, and only
+   * measured when this is set, so the default path pays nothing. An
+   * entry larger than the cap is not held in L1 (it still writes to
+   * L2 when configured). Unset = no byte bound.
+   */
+  maxBytes?: number;
 
   /**
    * Default time-to-live duration applied to entries when `.set()` is called without an explicit TTL.
@@ -798,6 +813,8 @@ export class MemoryCacheEngine {
   private evictedKeys = new Set<string>();
 
   private readonly maxItems: number;
+  private readonly maxBytes?: number;
+  private totalBytes = 0;
   private readonly defaultTtlMs: number;
   private readonly l2?: L2CacheStore;
   private readonly serializer: CacheSerializer;
@@ -816,6 +833,15 @@ export class MemoryCacheEngine {
       );
     }
     this.maxItems = maxItems;
+    if (
+      options.maxBytes !== undefined &&
+      (!Number.isInteger(options.maxBytes) || options.maxBytes < 0)
+    ) {
+      throw new CacheError(
+        `Invalid maxBytes: expected a non-negative integer, got ${options.maxBytes}.`,
+      );
+    }
+    this.maxBytes = options.maxBytes;
     this.defaultTtlMs = duration(options.defaultTtl, 0);
     this.l2 = options.l2Storage;
     this.serializer = options.serializer ?? JSONSerializer;
@@ -970,6 +996,25 @@ export class MemoryCacheEngine {
       this.deleteInternal(key);
     }
 
+    // Byte estimate only when a cap is configured: serializing every
+    // value on the default path would tax the common case for a bound
+    // nobody asked for.
+    let entryBytes = 0;
+    if (this.maxBytes !== undefined) {
+      try {
+        entryBytes =
+          Buffer.byteLength(key) +
+          Buffer.byteLength(this.serializer.encode(value));
+      } catch {
+        // Unserializable value: fall back to a small fixed estimate so
+        // L1 behaviour matches the uncapped path; L2 write below will
+        // surface the serialization error as it always has.
+        entryBytes = Buffer.byteLength(key) + 64;
+      }
+    }
+    const oversize =
+      this.maxBytes !== undefined && entryBytes > this.maxBytes;
+
     // A capacity of zero means "hold nothing", which is a legitimate (if useless)
     // configuration. Returning here is also what keeps the loop below from spinning:
     // with an empty list and maxItems 0 its condition is true and evictOldest() has
@@ -980,22 +1025,40 @@ export class MemoryCacheEngine {
     // comment directly above it.
     if (this.maxItems <= 0) return;
 
-    while (this.list.size >= this.maxItems) {
-      this.evictOldest();
-    }
-
-    const entry: CacheEntry = { key, value, expiresAt, swrUntil, tags };
-    const node = this.list.prepend(entry);
-    this.map.set(key, node);
-
-    for (const tag of tags) {
-      let set = this.tagIndex.get(tag);
-      if (!set) {
-        set = new Set();
-        this.tagIndex.set(tag, set);
+    if (!oversize) {
+      while (
+        this.list.size >= this.maxItems ||
+        (this.maxBytes !== undefined &&
+          this.totalBytes + entryBytes > this.maxBytes &&
+          this.list.size > 0)
+      ) {
+        this.evictOldest();
       }
-      set.add(key);
+
+      const entry: CacheEntry = {
+        key,
+        value,
+        expiresAt,
+        swrUntil,
+        tags,
+        bytes: entryBytes,
+      };
+      const node = this.list.prepend(entry);
+      this.map.set(key, node);
+      this.totalBytes += entryBytes;
+
+      for (const tag of tags) {
+        let set = this.tagIndex.get(tag);
+        if (!set) {
+          set = new Set();
+          this.tagIndex.set(tag, set);
+        }
+        set.add(key);
+      }
     }
+    // Oversize entries skip L1 but still write through to L2 below,
+    // and are NOT tombstoned: a later get() backfills (and re-skips
+    // L1) rather than missing a value L2 legitimately holds.
 
     this.writes++;
 
@@ -1179,6 +1242,7 @@ export class MemoryCacheEngine {
 
     this.list.unlink(node);
     this.map.delete(key);
+    this.totalBytes -= node.value.bytes;
 
     for (const tag of node.value.tags) {
       const set = this.tagIndex.get(tag);
@@ -1277,6 +1341,7 @@ export class MemoryCacheEngine {
     this.globalGeneration++;
     this.map.clear();
     this.list.clear();
+    this.totalBytes = 0;
     this.tagIndex.clear();
     this.inFlight.clear();
     this.evictedKeys.clear();
@@ -1297,6 +1362,8 @@ export class MemoryCacheEngine {
       evictions: this.evictions,
       size: this.map.size,
       hitRatio: total > 0 ? this.hits / total : 0,
+      bytes: this.totalBytes,
+      maxBytes: this.maxBytes,
     };
   }
 }
@@ -1324,6 +1391,20 @@ export class MemoryCacheEngine {
 export class SQLiteL2CacheStore implements L2CacheStore {
   private db: Database;
   private sweepTimer?: ReturnType<typeof setInterval>;
+  // Prepared once in init() instead of db.query() per operation:
+  // Bun caches compiled statements internally, but hoisting skips the
+  // per-call query lookup/construction on the hot get/set path.
+  private stmtGet!: ReturnType<Database["query"]>;
+  private stmtGetTags!: ReturnType<Database["query"]>;
+  private stmtUpsert!: ReturnType<Database["query"]>;
+  private stmtDeleteTags!: ReturnType<Database["query"]>;
+  private stmtInsertTag!: ReturnType<Database["query"]>;
+  private stmtDelete!: ReturnType<Database["query"]>;
+  private stmtCleanup!: ReturnType<Database["query"]>;
+  private stmtInvalidateByCount = new Map<
+    number,
+    ReturnType<Database["query"]>
+  >();
 
   /**
    * Initializes the SQLite L2 persistent cache store.
@@ -1420,6 +1501,33 @@ export class SQLiteL2CacheStore implements L2CacheStore {
       CREATE INDEX IF NOT EXISTS "idx_yatta_cache_tags_key"
       ON "_yatta_cache_tags"(cache_key);
     `);
+
+    this.stmtGet = this.db.query(
+      `SELECT value, expires_at FROM "_yatta_cache" WHERE key = ?`,
+    );
+    this.stmtGetTags = this.db.query(
+      `SELECT tag FROM "_yatta_cache_tags" WHERE cache_key = ?`,
+    );
+    this.stmtUpsert = this.db.query(
+      `INSERT INTO "_yatta_cache" (key, value, expires_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         expires_at = excluded.expires_at`,
+    );
+    this.stmtDeleteTags = this.db.query(
+      `DELETE FROM "_yatta_cache_tags" WHERE cache_key = ?`,
+    );
+    this.stmtInsertTag = this.db.query(
+      `INSERT OR IGNORE INTO "_yatta_cache_tags" (tag, cache_key) VALUES (?, ?)`,
+    );
+    this.stmtDelete = this.db.query(
+      `DELETE FROM "_yatta_cache" WHERE key = ?`,
+    );
+    this.stmtCleanup = this.db.query(
+      `DELETE FROM "_yatta_cache"
+       WHERE expires_at IS NOT NULL AND expires_at <= ?`,
+    );
   }
 
   /**
@@ -1432,13 +1540,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
    */
   async get<T>(key: string): Promise<L2CacheRecord<T> | null> {
     const now = Date.now();
-    const row = this.db
-      .query(
-        `
-      SELECT value, expires_at FROM "_yatta_cache" WHERE key = ?
-    `,
-      )
-      .get(key) as any;
+    const row = this.stmtGet.get(key) as any;
 
     if (!row) return null;
     if (row.expires_at !== null && now > row.expires_at) {
@@ -1446,9 +1548,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
       return null;
     }
 
-    const tagRows = this.db
-      .query(`SELECT tag FROM "_yatta_cache_tags" WHERE cache_key = ?`)
-      .all(key) as Array<{ tag: string }>;
+    const tagRows = this.stmtGetTags.all(key) as Array<{ tag: string }>;
     const tags = tagRows.map((r) => r.tag);
     return {
       value: this.serializer.decode<T>(row.value),
@@ -1492,29 +1592,14 @@ export class SQLiteL2CacheStore implements L2CacheStore {
     const rawVal = this.serializer.encode(value);
 
     this.db.transaction(() => {
-      this.db
-        .query(
-          `
-        INSERT INTO "_yatta_cache" (key, value, expires_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET
-          value = excluded.value,
-          expires_at = excluded.expires_at
-      `,
-        )
-        .run(key, rawVal, expiresAt);
+      this.stmtUpsert.run(key, rawVal, expiresAt);
 
       // Old tag rows are always cleared, even when the new set is empty:
       // re-setting a key with no tags used to leave the old rows behind,
       // so a later invalidateTags() deleted a live entry.
-      this.db
-        .query(`DELETE FROM "_yatta_cache_tags" WHERE cache_key = ?`)
-        .run(key);
+      this.stmtDeleteTags.run(key);
       if (tags && tags.length > 0) {
-        const insertTag = this.db.query(
-          `INSERT OR IGNORE INTO "_yatta_cache_tags" (tag, cache_key) VALUES (?, ?)`,
-        );
-        for (const t of tags) insertTag.run(t, key);
+        for (const t of tags) this.stmtInsertTag.run(t, key);
       }
     })();
   }
@@ -1526,7 +1611,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
    * @param key Cache key to delete.
    */
   async delete(key: string): Promise<void> {
-    this.db.query(`DELETE FROM "_yatta_cache" WHERE key = ?`).run(key);
+    this.stmtDelete.run(key);
   }
 
   /**
@@ -1538,18 +1623,23 @@ export class SQLiteL2CacheStore implements L2CacheStore {
   async invalidateTags(tags: string[]): Promise<number> {
     validateTags(tags);
     if (tags.length === 0) return 0;
-    const placeholders = tags.map(() => "?").join(",");
-
-    const res = this.db
-      .query(
-        `
-      DELETE FROM "_yatta_cache"
-      WHERE key IN (
-        SELECT cache_key FROM "_yatta_cache_tags" WHERE tag IN (${placeholders})
-      )
-    `,
-      )
-      .run(...tags);
+    // Placeholder count varies with tag count; cache the prepared
+    // statement per count (bounded — counts are small in practice).
+    let stmt = this.stmtInvalidateByCount.get(tags.length);
+    if (!stmt) {
+      const placeholders = tags.map(() => "?").join(",");
+      stmt = this.db.query(
+        `DELETE FROM "_yatta_cache"
+         WHERE key IN (
+           SELECT cache_key FROM "_yatta_cache_tags" WHERE tag IN (${placeholders})
+         )`,
+      );
+      if (this.stmtInvalidateByCount.size >= 64) {
+        this.stmtInvalidateByCount.clear();
+      }
+      this.stmtInvalidateByCount.set(tags.length, stmt);
+    }
+    const res = stmt.run(...tags);
 
     return res.changes;
   }
@@ -1560,15 +1650,7 @@ export class SQLiteL2CacheStore implements L2CacheStore {
    * @returns Total number of expired entries purged.
    */
   async cleanupExpired(): Promise<number> {
-    const now = Date.now();
-    const res = this.db
-      .query(
-        `
-      DELETE FROM "_yatta_cache"
-      WHERE expires_at IS NOT NULL AND expires_at <= ?
-    `,
-      )
-      .run(now);
+    const res = this.stmtCleanup.run(Date.now());
     return res.changes;
   }
 
@@ -1860,9 +1942,41 @@ export interface JobStore {
   purgeQueue(queue: string, state?: JobState): Promise<number>;
 
   /**
+   * Retention prune: delete completed/dead jobs whose last update is
+   * before the given cutoffs. Optional — stores without it simply
+   * keep terminal jobs until purgeQueue.
+   */
+  pruneJobs?(cutoffs: {
+    completedBefore?: number;
+    deadBefore?: number;
+  }): Promise<number>;
+
+  /**
    * Shuts down the store and releases held resources.
    */
   close(): Promise<void>;
+}
+
+/** Thrown by a bounded queue when enqueue would exceed its cap. */
+export class QueueFullError extends Error {
+  constructor(
+    readonly queue: string,
+    readonly limit: number,
+    readonly kind: "count" | "bytes",
+  ) {
+    super(
+      `Queue "${queue}" is full: pending ${kind} would exceed the cap of ${limit}.`,
+    );
+    this.name = "QueueFullError";
+  }
+}
+
+/** Bounds for {@link MemoryQueueO1} pending (queued + delayed) jobs. */
+export interface MemoryQueueOptions {
+  /** Max pending jobs; enqueue past it throws QueueFullError. */
+  maxQueue?: number;
+  /** Max estimated pending bytes; enqueue past it throws QueueFullError. */
+  maxQueuedBytes?: number;
 }
 
 /**
@@ -1883,6 +1997,62 @@ export class MemoryQueueO1 implements JobStore {
   private allJobs = new Map<string, JobRecord>();
   private uniqueKeys = new Map<string, string>(); // `${queue}:${uniqueKey}` -> id
   private delayedHeap = new MinHeap<JobRecord>((j) => j.runAt);
+  private readonly maxQueue?: number;
+  private readonly maxQueuedBytes?: number;
+  // Pending (queued + delayed) accounting, only maintained when a cap
+  // is configured so the unbounded default pays nothing. Idempotent
+  // add/remove: several transitions can re-queue an already-pending
+  // job (admin release, reclaim) and must not double-count it.
+  private pendingBytes = new Map<string, number>();
+  private pendingTotalBytes = 0;
+
+  constructor(options: MemoryQueueOptions = {}) {
+    for (const [name, value] of [
+      ["maxQueue", options.maxQueue],
+      ["maxQueuedBytes", options.maxQueuedBytes],
+    ] as const) {
+      if (
+        value !== undefined &&
+        (!Number.isInteger(value) || value < 0)
+      ) {
+        throw new CacheError(
+          `Invalid ${name}: expected a non-negative integer, got ${value}.`,
+        );
+      }
+    }
+    this.maxQueue = options.maxQueue;
+    this.maxQueuedBytes = options.maxQueuedBytes;
+  }
+
+  private get bounded(): boolean {
+    return this.maxQueue !== undefined || this.maxQueuedBytes !== undefined;
+  }
+
+  private estimateBytes(job: JobRecord): number {
+    if (this.maxQueuedBytes === undefined) return 0;
+    try {
+      return Buffer.byteLength(
+        JSON.stringify({ queue: job.queue, name: job.name, data: job.data }) ??
+          "",
+      );
+    } catch {
+      return 64;
+    }
+  }
+
+  private addPending(job: JobRecord): void {
+    if (!this.bounded || this.pendingBytes.has(job.id)) return;
+    const bytes = this.estimateBytes(job);
+    this.pendingBytes.set(job.id, bytes);
+    this.pendingTotalBytes += bytes;
+  }
+
+  private removePending(id: string): void {
+    const bytes = this.pendingBytes.get(id);
+    if (bytes === undefined) return;
+    this.pendingBytes.delete(id);
+    this.pendingTotalBytes -= bytes;
+  }
 
   /**
    * Initializes the in-memory queue store (no-op for memory implementation).
@@ -1948,6 +2118,22 @@ export class MemoryQueueO1 implements JobStore {
     }
 
     const state: JobState = job.runAt > now ? "delayed" : "queued";
+    if (this.bounded) {
+      // Dedupe returns above never reach here: re-enqueueing an
+      // existing job is not new pending work and never throws.
+      if (
+        this.maxQueue !== undefined &&
+        this.pendingBytes.size + 1 > this.maxQueue
+      ) {
+        throw new QueueFullError(job.queue, this.maxQueue, "count");
+      }
+      if (this.maxQueuedBytes !== undefined) {
+        const bytes = this.estimateBytes(job as JobRecord);
+        if (this.pendingTotalBytes + bytes > this.maxQueuedBytes) {
+          throw new QueueFullError(job.queue, this.maxQueuedBytes, "bytes");
+        }
+      }
+    }
     const record: JobRecord = {
       ...job,
       priority: parsePriority(job.priority),
@@ -1959,6 +2145,7 @@ export class MemoryQueueO1 implements JobStore {
     };
 
     this.allJobs.set(record.id, record);
+    this.addPending(record);
     if (job.uniqueKey)
       this.uniqueKeys.set(`${job.queue}:${job.uniqueKey}`, record.id);
 
@@ -1987,13 +2174,17 @@ export class MemoryQueueO1 implements JobStore {
     const now = Date.now();
     while (this.delayedHeap.size > 0) {
       const top = this.delayedHeap.peek()!;
+      // Tombstones (purged/completed/no-longer-delayed) are dropped
+      // even when their runAt is in the future: leaving them at the
+      // heap top blocks nothing functionally, but they accumulate
+      // until their time comes. Buried tombstones stay lazy.
+      if (this.allJobs.get(top.id) !== top || top.state !== "delayed") {
+        this.delayedHeap.pop();
+        continue;
+      }
       if (top.runAt > now) break;
 
       const readyJob = this.delayedHeap.pop()!;
-
-      // Lazy deletion guard: discard ghost jobs
-      if (this.allJobs.get(readyJob.id) !== readyJob) continue;
-      if (readyJob.state !== "delayed") continue;
 
       readyJob.state = "queued";
       readyJob.updatedAt = now;
@@ -2049,6 +2240,7 @@ export class MemoryQueueO1 implements JobStore {
       if (!job) continue;
 
       job.state = "running";
+      this.removePending(job.id);
       job.attempts++;
       job.lease = {
         workerId,
@@ -2139,6 +2331,7 @@ export class MemoryQueueO1 implements JobStore {
     if (!j || !this.owns(j, workerId)) return false;
 
     j.state = "completed";
+    this.removePending(j.id);
     j.progress = 100;
     j.result = result;
     j.lease = undefined;
@@ -2177,10 +2370,12 @@ export class MemoryQueueO1 implements JobStore {
     j.updatedAt = Date.now();
 
     if (dead) {
+      this.removePending(j.id);
       if (j.uniqueKey && this.uniqueKeys.get(`${j.queue}:${j.uniqueKey}`) === j.id) {
         this.uniqueKeys.delete(`${j.queue}:${j.uniqueKey}`);
       }
     } else {
+      this.addPending(j);
       this.delayedHeap.push(j);
     }
     return true;
@@ -2219,6 +2414,7 @@ export class MemoryQueueO1 implements JobStore {
 
       if (j.attempts >= j.maxAttempts) {
         j.state = "dead";
+        this.removePending(j.id);
         if (j.uniqueKey && this.uniqueKeys.get(`${j.queue}:${j.uniqueKey}`) === j.id) {
           this.uniqueKeys.delete(`${j.queue}:${j.uniqueKey}`);
         }
@@ -2227,6 +2423,7 @@ export class MemoryQueueO1 implements JobStore {
       }
 
       j.state = "queued";
+      this.addPending(j);
       const bucket = this.getQueueBucket(j.queue, j.priority);
       const node = bucket.append(j);
       this.activeNodes.set(j.id, { node, queue: j.queue, priority: j.priority });
@@ -2247,6 +2444,7 @@ export class MemoryQueueO1 implements JobStore {
     if (!j || !this.owns(j, workerId)) return false;
 
     j.state = "queued";
+    this.addPending(j);
     j.lease = undefined;
     j.updatedAt = Date.now();
 
@@ -2320,6 +2518,7 @@ export class MemoryQueueO1 implements JobStore {
     if (!j || j.state !== "dead") return false;
 
     j.state = "queued";
+    this.addPending(j);
     j.attempts = 0;
     j.error = undefined;
     j.runAt = Date.now();
@@ -2360,6 +2559,7 @@ export class MemoryQueueO1 implements JobStore {
         }
 
         this.allJobs.delete(id);
+        this.removePending(id);
         // Ownership-checked: purging an old job must not release a key a newer
         // job has since claimed.
         if (j.uniqueKey && this.uniqueKeys.get(`${j.queue}:${j.uniqueKey}`) === id) {
@@ -2374,12 +2574,37 @@ export class MemoryQueueO1 implements JobStore {
   /**
    * Clears all jobs, queues, priority buckets, and indices from memory.
    */
+  async pruneJobs(cutoffs: {
+    completedBefore?: number;
+    deadBefore?: number;
+  }): Promise<number> {
+    let removed = 0;
+    for (const [id, j] of this.allJobs.entries()) {
+      const cutoff =
+        j.state === "completed"
+          ? cutoffs.completedBefore
+          : j.state === "dead"
+            ? cutoffs.deadBefore
+            : undefined;
+      if (cutoff === undefined || j.updatedAt >= cutoff) continue;
+      this.allJobs.delete(id);
+      this.removePending(id);
+      if (j.uniqueKey && this.uniqueKeys.get(`${j.queue}:${j.uniqueKey}`) === id) {
+        this.uniqueKeys.delete(`${j.queue}:${j.uniqueKey}`);
+      }
+      removed++;
+    }
+    return removed;
+  }
+
   async close(): Promise<void> {
     this.queues.clear();
     this.activeNodes.clear();
     this.allJobs.clear();
     this.uniqueKeys.clear();
     this.delayedHeap.clear();
+    this.pendingBytes.clear();
+    this.pendingTotalBytes = 0;
   }
 }
 

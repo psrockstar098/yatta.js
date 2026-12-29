@@ -97,7 +97,12 @@ export class MemoryRateLimitStore implements RateLimitStore {
   private store = new Map<string, { data: RateLimitCounter; expires: number }>();
   private lastSweep = 0;
 
-  async get(key: string): Promise<RateLimitCounter | null> {
+  // Synchronous core: the operations are plain Map work, so the
+  // middleware's memory-store fast path judges and increments in one
+  // synchronous section — atomic without the per-bucket promise
+  // chains the async store path needs. The async interface methods
+  // delegate here, so both paths share one implementation.
+  getSync(key: string): RateLimitCounter | null {
     const item = this.store.get(key);
     if (!item) return null;
     if (item.expires < Date.now()) {
@@ -107,7 +112,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
     return item.data;
   }
 
-  async set(key: string, data: RateLimitCounter, ttlSec: number): Promise<void> {
+  setSync(key: string, data: RateLimitCounter, ttlSec: number): void {
     const now = Date.now();
     this.store.set(key, { data, expires: now + ttlSec * 1000 });
     if (now - this.lastSweep >= 60_000) {
@@ -118,8 +123,20 @@ export class MemoryRateLimitStore implements RateLimitStore {
     }
   }
 
-  async delete(key: string): Promise<void> {
+  deleteSync(key: string): void {
     this.store.delete(key);
+  }
+
+  async get(key: string): Promise<RateLimitCounter | null> {
+    return this.getSync(key);
+  }
+
+  async set(key: string, data: RateLimitCounter, ttlSec: number): Promise<void> {
+    this.setSync(key, data, ttlSec);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.deleteSync(key);
   }
 
   size(): number {
@@ -520,15 +537,25 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
     };
   }
 
-  return (async (ctx, next) => {
+  type Bucket = { key: string; dimension: string; value: string };
+  type BucketState = {
+    key: string;
+    record: RateLimitCounter;
+    effective: { limit: number; windowSec: number };
+  };
+  type Outcome =
+    | Response
+    | { limit: number; remaining: number; resetAt: number };
+
+  function bucketsFor(
+    ctx: Context,
+  ): { entry: RouteEntry; route: string; ip: string; user?: string; buckets: Bucket[] } {
     const paramValues = ctx.params
       ? Object.values(ctx.params).filter(
           (value): value is string => typeof value === "string" && !!value,
         )
       : [];
     const entry = routeEntry(ctx.url.pathname, paramValues);
-    const route = entry.route;
-    const compiled = entry.compiled;
     const ip = resolveClientIp(ctx.req, options);
     const user = hasUser ? resolveUserId(ctx, options.userId) : undefined;
 
@@ -537,7 +564,7 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
     // containing a separator cannot collide with a different key: two
     // different (route, dimension, value) triples always encode to two
     // different keys.
-    const buckets: Array<{ key: string; dimension: string; value: string }> = [];
+    const buckets: Bucket[] = [];
     if (hasIp) {
       buckets.push({ key: `rl:${entry.encodedRoute}:ip:${encodeURIComponent(ip)}`, dimension: "ip", value: ip });
     }
@@ -550,64 +577,65 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
     if (buckets.length === 0) {
       buckets.push({ key: `rl:${entry.encodedRoute}:route:all`, dimension: "route", value: "all" });
     }
+    return { entry, route: entry.route, ip, user, buckets };
+  }
 
-    const releaseBuckets = await acquireBuckets(buckets.map((b) => b.key));
-    let outcome: Response | { limit: number; remaining: number; resetAt: number };
-    try {
-      outcome = await (async () => {
-    const now = Date.now();
-    const canCap = typeof store.size === "function";
-
-    type BucketState = {
-      key: string;
-      record: RateLimitCounter;
-      effective: { limit: number; windowSec: number };
-    };
-    const states: BucketState[] = [];
-    for (const bucket of buckets) {
-      let key = bucket.key;
-      let record = await store.get(key);
-      if (!record && canCap) {
-        // New key, store full: it shares the fallback bucket instead of
-        // minting another one. An existing key keeps its own bucket.
-        const size = await store.size!();
-        if (size >= maxKeys) {
-          key = `rl:${entry.encodedRoute}:${bucket.dimension}:${SHARED}`;
-          record = await store.get(key);
-        }
-      }
-      if (!record || now > record.resetAt) {
-        // A window just ended. If it ended clean — no violation was
-        // counted in it — one violation decays, so a key that behaved
-        // works its way back to normal treatment.
-        const violations = record
-          ? record.violationWindow === record.resetAt
-            ? record.violations
-            : Math.max(0, record.violations - 1)
-          : 0;
-        // The penalty level is a table lookup into the rule compiled at
-        // createRateLimit() — the old code recomputed the halving and
-        // doubling (and allocated the object) on every bucket.
-        const level = Math.min(maxLevel, Math.floor(violations / violationsPerLevel));
-        const effective = compiled.levels[level]!;
-        record = {
+  function buildState(
+    key: string,
+    record: RateLimitCounter | null,
+    now: number,
+    compiled: CompiledRule,
+  ): BucketState {
+    if (!record || now > record.resetAt) {
+      // A window just ended. If it ended clean — no violation was
+      // counted in it — one violation decays, so a key that behaved
+      // works its way back to normal treatment.
+      const violations = record
+        ? record.violationWindow === record.resetAt
+          ? record.violations
+          : Math.max(0, record.violations - 1)
+        : 0;
+      // The penalty level is a table lookup into the rule compiled at
+      // createRateLimit() — the old code recomputed the halving and
+      // doubling (and allocated the object) on every bucket.
+      const level = Math.min(maxLevel, Math.floor(violations / violationsPerLevel));
+      const effective = compiled.levels[level]!;
+      return {
+        key,
+        record: {
           count: 0,
           resetAt: now + effective.windowSec * 1000,
           violations,
-        };
-        states.push({ key, record, effective });
-      } else {
-        const level = Math.min(
-          maxLevel,
-          Math.floor(record.violations / violationsPerLevel),
-        );
-        const effective = compiled.levels[level]!;
-        states.push({ key, record, effective });
-      }
+        },
+        effective,
+      };
     }
+    const level = Math.min(
+      maxLevel,
+      Math.floor(record.violations / violationsPerLevel),
+    );
+    return { key, record, effective: compiled.levels[level]! };
+  }
 
-    // Judge every bucket before changing any of them: a request refused
-    // by one bucket must not consume the buckets that passed.
+  /**
+   * Judge every bucket before changing any of them: a request refused
+   * by one bucket must not consume the buckets that passed. Mutates
+   * the records and returns the writes to persist plus the outcome;
+   * the caller performs the writes through its store (sync or async).
+   */
+  function decide(
+    ctx: Context,
+    route: string,
+    ip: string,
+    user: string | undefined,
+    states: BucketState[],
+    now: number,
+    compiled: CompiledRule,
+  ): {
+    outcome: Outcome;
+    writes: Array<{ key: string; record: RateLimitCounter; ttlSec: number }>;
+    blockedInfo?: { route: string; ip: string; user?: string; retryAfterSec: number };
+  } {
     const blocked = states.filter((s) => s.record.count + 1 > s.effective.limit);
     if (blocked.length > 0) {
       let retryAfterSec = 1;
@@ -615,53 +643,57 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
         const retry = Math.ceil((s.record.resetAt - now) / 1000);
         if (retry > retryAfterSec) retryAfterSec = retry;
       }
-      for (const state of blocked) {
+      const writes = blocked.map((state) => {
         // At most one violation per window: a burst that is already over
         // the limit does not keep escalating the key while it is refused.
         if (state.record.violationWindow !== state.record.resetAt) {
           state.record.violations += 1;
           state.record.violationWindow = state.record.resetAt;
         }
-        const ttlSec = Math.max(
-          1,
-          Math.ceil((state.record.resetAt - now) / 1000) +
-            // Keep the record past its window so the next window can see
-            // whether it ended clean and decay a violation.
-            compiled.ttlPad,
-        );
-        await store.set(state.key, state.record, ttlSec);
-      }
-      try {
-        options.onBlocked?.({ route, ip, user, retryAfterSec });
-      } catch {
-        // A logging hook must never fail the request it reports on.
-      }
+        return {
+          key: state.key,
+          record: state.record,
+          ttlSec: Math.max(
+            1,
+            Math.ceil((state.record.resetAt - now) / 1000) +
+              // Keep the record past its window so the next window can see
+              // whether it ended clean and decay a violation.
+              compiled.ttlPad,
+          ),
+        };
+      });
+      // onBlocked fires from the caller after the writes persist,
+      // matching the old order (store first, hook second).
       // The body is deliberately generic: it names no IP, user, route
       // budget or penalty level, so a refused client learns nothing
       // about whose bucket it hit or how close it is to the next level.
-      return new Response(RATE_LIMIT_429_BODY, {
-        status: 429,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "retry-after": String(retryAfterSec),
-        },
-      });
+      return {
+        outcome: new Response(RATE_LIMIT_429_BODY, {
+          status: 429,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "retry-after": String(retryAfterSec),
+          },
+        }),
+        writes,
+        blockedInfo: { route, ip, user, retryAfterSec },
+      };
     }
 
-    for (const state of states) {
+    const writes = states.map((state) => {
       state.record.count += 1;
-      const ttlSec = Math.max(
-        1,
-        Math.ceil((state.record.resetAt - now) / 1000) +
-          compiled.ttlPad,
-      );
-      await store.set(state.key, state.record, ttlSec);
-    }
+      return {
+        key: state.key,
+        record: state.record,
+        ttlSec: Math.max(
+          1,
+          Math.ceil((state.record.resetAt - now) / 1000) + compiled.ttlPad,
+        ),
+      };
+    });
 
     // The strictest bucket decides what the client sees, and the
     // handler can read the same numbers from ctx.state.rateLimit.
-    // A scalar loop, not three states.map() spreads with temporary
-    // arrays.
     let limit = Infinity;
     let remaining = Infinity;
     let resetAt = 0;
@@ -677,19 +709,101 @@ export function createRateLimit(options: RateLimitOptions = {}): Middleware {
       resetAt,
       route,
     };
+    return { outcome: { limit, remaining, resetAt }, writes };
+  }
 
-    return { limit, remaining, resetAt };
-      })();
-    } finally {
-      releaseBuckets();
+  function notifyBlocked(
+    info?: { route: string; ip: string; user?: string; retryAfterSec: number },
+  ): void {
+    if (!info) return;
+    try {
+      options.onBlocked?.(info);
+    } catch {
+      // A logging hook must never fail the request it reports on.
     }
+  }
+
+  function finish(
+    outcome: Outcome,
+    next: () => Response | Promise<Response>,
+  ): Response | Promise<Response> {
     if (outcome instanceof Response) return outcome;
     const { limit, remaining, resetAt } = outcome;
-    const response = await next();
-    return withHeaders(response, {
+    const headers = {
       "x-ratelimit-limit": String(limit),
       "x-ratelimit-remaining": String(remaining),
       "x-ratelimit-reset": String(Math.ceil(resetAt / 1000)),
-    });
+    };
+    const response = next();
+    return response !== null &&
+      typeof response === "object" &&
+      typeof (response as PromiseLike<Response>).then === "function"
+      ? (response as Promise<Response>).then((res) =>
+          withHeaders(res, headers),
+        )
+      : withHeaders(response as Response, headers);
+  }
+
+  // Memory store: judge+increment in one synchronous section. That is
+  // atomic by construction (no await between read and write), so the
+  // per-bucket promise chains are unnecessary — and a sync handler
+  // downstream keeps the whole dispatch synchronous.
+  if (store instanceof MemoryRateLimitStore) {
+    const memory = store;
+    return ((ctx: Context, next: () => Response | Promise<Response>) => {
+      const { entry, route, ip, user, buckets } = bucketsFor(ctx);
+      const compiled = entry.compiled;
+      const now = Date.now();
+      const states: BucketState[] = [];
+      for (const bucket of buckets) {
+        let key = bucket.key;
+        let record = memory.getSync(key);
+        if (!record && memory.size() >= maxKeys) {
+          // New key, store full: it shares the fallback bucket instead
+          // of minting another one. An existing key keeps its own.
+          key = `rl:${entry.encodedRoute}:${bucket.dimension}:${SHARED}`;
+          record = memory.getSync(key);
+        }
+        states.push(buildState(key, record, now, compiled));
+      }
+      const { outcome, writes, blockedInfo } = decide(ctx, route, ip, user, states, now, compiled);
+      for (const write of writes) memory.setSync(write.key, write.record, write.ttlSec);
+      notifyBlocked(blockedInfo);
+      return finish(outcome, next);
+    }) as Middleware;
+  }
+
+  return (async (ctx, next) => {
+    const { entry, route, ip, user, buckets } = bucketsFor(ctx);
+    const compiled = entry.compiled;
+
+    const releaseBuckets = await acquireBuckets(buckets.map((b) => b.key));
+    let outcome: Outcome;
+    try {
+      const now = Date.now();
+      const canCap = typeof store.size === "function";
+      const states: BucketState[] = [];
+      for (const bucket of buckets) {
+        let key = bucket.key;
+        let record = await store.get(key);
+        if (!record && canCap) {
+          const size = await store.size!();
+          if (size >= maxKeys) {
+            key = `rl:${entry.encodedRoute}:${bucket.dimension}:${SHARED}`;
+            record = await store.get(key);
+          }
+        }
+        states.push(buildState(key, record, now, compiled));
+      }
+      const decided = decide(ctx, route, ip, user, states, now, compiled);
+      for (const write of decided.writes) {
+        await store.set(write.key, write.record, write.ttlSec);
+      }
+      notifyBlocked(decided.blockedInfo);
+      outcome = decided.outcome;
+    } finally {
+      releaseBuckets();
+    }
+    return finish(outcome, next as () => Response | Promise<Response>);
   }) as Middleware;
 }

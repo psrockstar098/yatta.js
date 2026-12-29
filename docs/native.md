@@ -176,12 +176,30 @@ server.native; // true = Zig server, false = Bun.serve fallback
 - The app server uses it by default. `YATTA_SERVER=bun` forces
   Bun.serve, `YATTA_SERVER=native-required` refuses the fallback,
   `YATTA_TLS_CERT_FILE` + `YATTA_TLS_KEY_FILE` enable HTTPS,
-  `YATTA_NATIVE_WORKERS` sizes the Zig worker pool (default 32).
+  `YATTA_NATIVE_WORKERS` sizes the Zig worker pool (default:
+  auto, `clamp(availableParallelism, 2, 32)`).
   On Linux, idle keep-alive connections are held by an epoll IO
   thread, not workers — thousands of idle sockets cost no threads
   (verified 2,000 idle connections, all served). TLS and WebSocket
   connections stay worker-bound; macOS/Windows keep the
   thread-per-connection lane for now.
+- **Handler-visible parity details.** Request headers keep
+  `content-length`, `connection` and `transfer-encoding` (Bun
+  parity); an invalid `Host` token (space/`@`/control/delimiters,
+  bad port) falls back to the listen authority in `req.url`, and
+  a `//...` request-target stays a path, never a host. HEAD on a
+  streaming/SSE response cancels the stream and answers with the
+  declared `content-length` and no body, so keep-alive framing
+  stays aligned. `req.body` access does not consume the body;
+  `text()`/`json()`/`arrayBuffer()`/`blob()`/`formData()` reject
+  once `bodyUsed`, and `clone()` after a read throws — Fetch
+  semantics. Response heads carrying `set-cookie` are never
+  retained in the JS head/response caches. Responses flush at
+  dispatch-batch end by default (`YATTA_NATIVE_FLUSH_EVERY=N`
+  re-enables mid-batch flushing; async completions still flush
+  every 32). Idle release is two-stage: caches/buffers drop at
+  ~120ms of quiet (`YATTA_NATIVE_IDLE_GC_MS`), the full GC +
+  native trim runs at >=2s (`YATTA_NATIVE_IDLE_FULL_GC_MS`).
 - TLS 1.3 in Zig: X25519, AES-128-GCM and ChaCha20-Poly1305,
   Ed25519 or ECDSA-P256 certificates, ALPN http/1.1. No 0-RTT, no
   client certs, no session resumption. RSA keys fall back to
@@ -359,7 +377,10 @@ Yatta's generic shape:
   relative `handlerModule` paths resolve against the process
   cwd and are checked before binding. `await server.ready`
   resolves once every worker is live and rejects if one fails
-  to start. `server.upgrade()` returns false and
+  to start. A worker that was live and dies is respawned with
+  exponential backoff (100ms doubling, 5s cap, 8 consecutive
+  short-lived deaths per slot max); a worker that never became
+  ready keeps the fail-fast behaviour. `server.upgrade()` returns false and
   `server.publish()` throws in this mode — socket events cannot
   route back to the opening worker.
 - **Multi-process scale-out (`reusePort: true`).** Run N

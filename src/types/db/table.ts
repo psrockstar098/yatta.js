@@ -59,6 +59,16 @@ function pageCount(value: number | undefined, fallback: number): number {
     : Math.max(1, Math.floor(value));
 }
 
+/** A resolved include relation: where to fetch, by which columns. */
+interface RelationDescriptor {
+  kind: "many" | "one" | "belongs";
+  target: Table<any, any, any>;
+  /** Column on the target rows the IN list filters on. */
+  queryColumn: string;
+  /** Column on the parent rows the ids are read from. */
+  rowKey: string;
+}
+
 /**
  * Type-safe CRUD table gateway providing querying, insertions, updates, deletions,
  * aggregations, relational joins, and pagination.
@@ -208,7 +218,13 @@ export class Table<
       });
     }
     const { sql, params } = this.db.compiler.compileInsert(this.name, this.columns, payload);
-    return this.db.transaction(() => {
+    const needsTxn =
+      this.ftsColumns.length > 0 ||
+      (!internal?.skipIdentitySync &&
+        explicitPk &&
+        !!this.db.session.syncIdentityAfterInsert &&
+        !!this.schema);
+    return this.maybeTransaction(needsTxn, () => {
       return chainResult(this.db.mode, this.db.run(sql, params, "get"), (raw) => {
         const row = this.deserializeRow(raw as any);
         // The compiled-SQL insert above bypasses the session's insert —
@@ -245,6 +261,18 @@ export class Table<
     const sync = this.db.session.syncIdentityAfterInsert;
     if (!sync || !this.schema) return modeValue(this.db.mode, undefined);
     return sync.call(this.db.session, this.name, this.schema, payload);
+  }
+
+  /**
+   * Run a write inside an explicit transaction only when it needs
+   * one: a single statement with no FTS sync and no identity sync is
+   * already atomic, and BEGIN/COMMIT around it is pure overhead (two
+   * extra statements per write). Inside a caller's transaction the
+   * statement still runs on the ambient session, so user-transaction
+   * semantics are unchanged either way.
+   */
+  private maybeTransaction<R>(needed: boolean, fn: () => ModeResult<M, R>): ModeResult<M, R> {
+    return needed ? this.db.transaction(fn) : fn();
   }
 
   /**
@@ -745,6 +773,10 @@ export class Table<
 
     // Same reasoning as delete(): an unfiltered UPDATE rewrites the whole table,
     // usually because a lookup that was meant to narrow it came back empty.
+    // On compiler drivers the statement is compiled ONCE here: the
+    // guard reads its whereClause and the write below reuses the same
+    // sql/params (the WHERE used to be compiled twice).
+    let compiledUpdate: { sql: string; params: unknown[] } | null = null;
     if (!this.db.adapter.capabilities.compilerSql) {
       if (this.isEmptyWhereClause(options.where) && !options.allowAll) {
         throw new YattaError(
@@ -752,12 +784,18 @@ export class Table<
         );
       }
     } else {
-      const { clause } = this.buildWhere(options.where);
-      if ((!clause || this.isEmptyWhereClause(options.where)) && !options.allowAll) {
+      const compiled = this.db.compiler.compileUpdate(
+        this.name,
+        this.columns,
+        payload,
+        options.where,
+      );
+      if ((!compiled.whereClause || this.isEmptyWhereClause(options.where)) && !options.allowAll) {
         throw new YattaError(
           `update() on "${this.name}" requires a filter. An empty where would update every row — pass { allowAll: true } if that is what you mean.`,
         );
       }
+      compiledUpdate = compiled;
     }
 
     // The update may change what a row matches (or its searchable text), so
@@ -791,14 +829,14 @@ export class Table<
           });
         }
 
-        // The where is compiled twice — once for the allowAll guard above and
-        // once inside compileUpdate. Both are the same pure compilation of the
-        // same input; the guard needs the clause before the statement exists.
-        const { sql, params } = this.db.compiler.compileUpdate(this.name, this.columns, payload, options.where);
+        const { sql, params } = compiledUpdate!;
 
-        // Row write and index sync share one transaction, like insert(): an
-        // FTS error must not leave updated rows behind a failed update.
-        return this.db.transaction(() => {
+        // Row write and index sync share one transaction when there is
+        // index sync (or a pk change needing identity sync) to keep
+        // atomic; a plain single-statement update needs none.
+        const needsTxn =
+          searchable || payload[this.primaryKeyColumn] !== undefined;
+        return this.maybeTransaction(needsTxn, () => {
           return chainResult(this.db.mode, this.db.run(sql, params, "run"), (res) => {
             const changes = (res as { changes: number }).changes;
             // A primary-key change must advance the id sequence past the
@@ -895,8 +933,11 @@ export class Table<
       { [this.primaryKeyColumn]: id } as any,
       { returning: true },
     );
-    // Row write and index sync share one transaction, like insert().
-    return this.db.transaction(() => {
+    // Transaction only when FTS sync or a pk change needs atomicity.
+    const needsTxn =
+      this.ftsColumns.length > 0 ||
+      payload[this.primaryKeyColumn] !== undefined;
+    return this.maybeTransaction(needsTxn, () => {
       return chainResult(this.db.mode, this.db.run(sql, params, "get"), (raw) => {
         const row = raw ? this.deserializeRow(raw as any) : null;
         if (row) {
@@ -1008,13 +1049,21 @@ export class Table<
     /** Required to delete every row. An empty `where` is otherwise refused. */
     allowAll?: boolean;
   }): ModeResult<M, { changes: number }> {
+    // Compiled once on the plain compiler path: the guard reads its
+    // whereClause and the write reuses sql/params. The emulated-
+    // referential path deletes through the session instead, so it
+    // keeps the guard-only compile.
+    const emulated =
+      this.db.adapter.capabilities.referentialActions === "emulated" &&
+      !!this.schema;
+    let compiledDelete: { sql: string; params: unknown[] } | null = null;
     if (!this.db.adapter.capabilities.compilerSql) {
       if (this.isEmptyWhereClause(options.where) && !options.allowAll) {
         throw new YattaError(
           `delete() on "${this.name}" requires a filter. An empty where would delete every row — pass { allowAll: true } if that is what you mean.`,
         );
       }
-    } else {
+    } else if (emulated) {
       const { clause } = this.buildWhere(options.where);
 
       /*
@@ -1031,6 +1080,18 @@ export class Table<
           `delete() on "${this.name}" requires a filter. An empty where would delete every row — pass { allowAll: true } if that is what you mean.`,
         );
       }
+    } else {
+      const compiled = this.db.compiler.compileDelete(
+        this.name,
+        this.columns,
+        options.where,
+      );
+      if ((!compiled.whereClause || this.isEmptyWhereClause(options.where)) && !options.allowAll) {
+        throw new YattaError(
+          `delete() on "${this.name}" requires a filter. An empty where would delete every row — pass { allowAll: true } if that is what you mean.`,
+        );
+      }
+      compiledDelete = compiled;
     }
 
     // Rows first, index second, inside one transaction. The old code
@@ -1102,10 +1163,10 @@ export class Table<
             // session, so the engine limit hits and the FK error
             // surfaces as it does today (the ambient rollback is the
             // atomicity there; the undo log does not run).
-            if (this.db.adapter.capabilities.referentialActions === "emulated" && this.schema) {
+            if (emulated) {
               return chainResult(
                 this.db.mode,
-                this.db.session.delete(this.name, this.schema, options.where),
+                this.db.session.delete(this.name, this.schema!, options.where),
                 (deleted) => {
                   return chainResult(
                     this.db.mode,
@@ -1116,12 +1177,12 @@ export class Table<
               );
             }
 
-            // The where is compiled twice — once for the allowAll guard above and
-            // once here. Both are the same pure compilation of the same input; the
-            // guard needs the clause before the statement exists.
-            const { sql, params } = this.db.compiler.compileDelete(this.name, this.columns, options.where);
+            const { sql, params } = compiledDelete!;
 
-            return this.db.transaction(() => {
+            // Transaction only when FTS cleanup must stay atomic with
+            // the row delete; a plain single-statement delete is
+            // already atomic.
+            return this.maybeTransaction(searchable, () => {
               return chainResult(this.db.mode, this.db.run(sql, params, "run"), (res) => {
                 return chainResult(
                   this.db.mode,
@@ -1508,156 +1569,169 @@ export class Table<
     return n;
   }
 
-  private resolveRelations(rows: any[], include: Record<string, boolean>): ModeResult<M, void> {
-    const tableRelations = this.db.relations[this.name];
+  /**
+   * Resolved include-relation descriptors, cached per relation name.
+   * Resolution used to re-walk configured relations, aliases, and the
+   * schema reverse-reference scan on every include call. The source
+   * object identity is kept so replacing a configured relation (or
+   * adding one where none resolved) invalidates the entry.
+   */
+  private readonly relationCache = new Map<
+    string,
+    { source: unknown; descriptor: RelationDescriptor | null }
+  >();
 
-    // One task per relation, run in order: each relation's findMany is a
+  private resolveRelation(relName: string): RelationDescriptor | null {
+    const configured = this.db.relations[this.name]?.[relName];
+    const auto = configured ? undefined : this.belongsToAliases.get(relName);
+    const source: unknown =
+      configured ?? auto ?? (this.db.schema && relName in this.db.schema ? relName : undefined);
+    const hit = this.relationCache.get(relName);
+    if (hit && hit.source === source) return hit.descriptor;
+
+    let descriptor: RelationDescriptor | null = null;
+    if (configured) {
+      if ("hasMany" in configured) {
+        descriptor = {
+          kind: "many",
+          target: this.db.table(configured.hasMany),
+          queryColumn: configured.foreignKey,
+          rowKey: this.primaryKeyColumn,
+        };
+      } else if ("belongsTo" in configured) {
+        const target = this.db.table(configured.belongsTo);
+        descriptor = {
+          kind: "belongs",
+          target,
+          queryColumn: target.primaryKeyColumn,
+          rowKey: configured.foreignKey,
+        };
+      } else {
+        // hasOne: the child holds the foreign key, not the parent —
+        // query the target for rows pointing back at each parent.
+        descriptor = {
+          kind: "one",
+          target: this.db.table(configured.hasOne),
+          queryColumn: configured.foreignKey,
+          rowKey: this.primaryKeyColumn,
+        };
+      }
+    } else if (auto) {
+      const target = this.db.table(auto.table);
+      descriptor = {
+        kind: "belongs",
+        target,
+        queryColumn: target.primaryKeyColumn,
+        rowKey: auto.column,
+      };
+    } else if (this.db.schema && relName in this.db.schema) {
+      const otherTable = this.db.table(relName);
+      for (const [colName, def] of otherTable.columns) {
+        if (def.references?.table === this.name) {
+          descriptor = {
+            kind: "many",
+            target: otherTable,
+            queryColumn: colName,
+            rowKey: this.primaryKeyColumn,
+          };
+          break;
+        }
+      }
+    }
+    this.relationCache.set(relName, { source, descriptor });
+    return descriptor;
+  }
+
+  /**
+   * Fetch target rows for a relation: ids deduped (a thousand rows
+   * sharing one parent used to send that id a thousand times) and the
+   * IN list chunked at 500 so a huge parent set stays under driver
+   * parameter limits. Chunks run sequentially through the mode
+   * helpers, preserving sync/async driver behaviour and row order.
+   */
+  private fetchRelated(
+    descriptor: RelationDescriptor,
+    ids: unknown[],
+  ): ModeResult<M, any[]> {
+    const unique = [...new Set(ids)];
+    const chunks: unknown[][] = [];
+    for (let i = 0; i < unique.length; i += 500) {
+      chunks.push(unique.slice(i, i + 500));
+    }
+    return chainResult(
+      this.db.mode,
+      collectSequential(
+        this.db.mode,
+        chunks.map(
+          (chunk) => () =>
+            descriptor.target.findMany({
+              where: { [descriptor.queryColumn]: { in: chunk } } as any,
+            }) as ModeResult<M, any[]>,
+        ),
+      ),
+      (parts) => parts.flat(),
+    );
+  }
+
+  private resolveRelations(rows: any[], include: Record<string, boolean>): ModeResult<M, void> {
+    // One task per relation, run in order: each relation's fetch is a
     // ModeResult, so the grouping work after it chains onto the fetch.
     const tasks: (() => ModeResult<M, void>)[] = [];
     for (const [relName, enabled] of Object.entries(include)) {
       if (!enabled) continue;
-      const configured = tableRelations?.[relName];
-
-      if (configured) {
-        if ("hasMany" in configured) {
-          tasks.push(() => {
-            const ids = rows.map((r) => r[this.primaryKeyColumn]).filter((v) => v != null);
-            if (ids.length === 0) {
-              for (const row of rows) row[relName] = [];
-              return modeValue(this.db.mode, undefined);
-            }
-            return chainResult(
-              this.db.mode,
-              this.db.table(configured.hasMany).findMany({ where: { [configured.foreignKey]: { in: ids } } as any }),
-              (children) => {
-                const grouped = new Map<any, any[]>();
-                for (const child of children) {
-                  const parentId = (child as any)[configured.foreignKey];
-                  if (!grouped.has(parentId)) grouped.set(parentId, []);
-                  grouped.get(parentId)!.push(child);
-                }
-                for (const row of rows) row[relName] = grouped.get(row[this.primaryKeyColumn]) ?? [];
-              },
-            );
-          });
-        } else if ("belongsTo" in configured) {
-          tasks.push(() => {
-            // The parent holds the foreign key, so look up the referenced row.
-            const targetTable = this.db.table(configured.belongsTo);
-            const targetPk = targetTable.primaryKeyColumn;
-            const foreignIds = rows.map((r) => r[configured.foreignKey]).filter((v) => v != null);
-            if (foreignIds.length === 0) {
-              for (const row of rows) row[relName] = null;
-              return modeValue(this.db.mode, undefined);
-            }
-            return chainResult(
-              this.db.mode,
-              targetTable.findMany({ where: { [targetPk]: { in: foreignIds } } as any }),
-              (parents) => {
-                const map = new Map(parents.map((p) => [(p as any)[targetPk], p]));
-                for (const row of rows) row[relName] = map.get(row[configured.foreignKey]) ?? null;
-              },
-            );
-          });
-        } else {
-          tasks.push(() => {
-            /*
-             * hasOne, not belongsTo.
-             *
-             * Both branches used to read the foreign key off the *parent* row,
-             * but a hasOne child holds the key, not the parent — so the lookup was
-             * always undefined and the relation permanently resolved to null. The
-             * direction is inverted: query the target table for rows whose
-             * foreign key points back at each parent.
-             */
-            const childTable = this.db.table(configured.hasOne);
-            const ids = rows.map((r) => r[this.primaryKeyColumn]).filter((v) => v != null);
-            if (ids.length === 0) {
-              for (const row of rows) row[relName] = null;
-              return modeValue(this.db.mode, undefined);
-            }
-            return chainResult(
-              this.db.mode,
-              childTable.findMany({ where: { [configured.foreignKey]: { in: ids } } as any }),
-              (children) => {
-                // One row per parent. Several children means the schema does not
-                // actually express a hasOne, so keep the first rather than silently
-                // picking an arbitrary one per query.
-                const firstByParent = new Map<any, any>();
-                for (const child of children) {
-                  const parentId = (child as any)[configured.foreignKey];
-                  if (!firstByParent.has(parentId)) firstByParent.set(parentId, child);
-                }
-                const strays = children.length - firstByParent.size;
-                for (const row of rows) {
-                  row[relName] = firstByParent.get(row[this.primaryKeyColumn]) ?? null;
-                }
-                if (strays > 0) {
-                  console.warn(
-                    `[yatta/db] hasOne "${this.name}.${relName}" matched ${strays} extra row(s) — a hasOne should resolve to at most one.`,
-                  );
-                }
-              },
-            );
-          });
+      const descriptor = this.resolveRelation(relName);
+      if (!descriptor) continue;
+      tasks.push(() => {
+        const ids = rows
+          .map((r) => r[descriptor.rowKey])
+          .filter((v) => v != null);
+        if (ids.length === 0) {
+          const empty = descriptor.kind === "many" ? [] : null;
+          for (const row of rows) row[relName] = empty;
+          return modeValue(this.db.mode, undefined);
         }
-        continue;
-      }
-
-      const auto = this.belongsToAliases.get(relName);
-      if (auto) {
-        tasks.push(() => {
-          const targetTable = this.db.table(auto.table);
-          const targetPk = targetTable.primaryKeyColumn;
-          const foreignIds = rows.map((r) => r[auto.column]).filter((v) => v != null);
-          if (foreignIds.length === 0) {
-            for (const row of rows) row[relName] = null;
-            return modeValue(this.db.mode, undefined);
-          }
-          return chainResult(
-            this.db.mode,
-            targetTable.findMany({ where: { [targetPk]: { in: foreignIds } } as any }),
-            (parents) => {
-              const map = new Map(parents.map((p) => [(p as any)[targetPk], p]));
-              for (const row of rows) row[relName] = map.get(row[auto.column]) ?? null;
-            },
-          );
-        });
-        continue;
-      }
-
-      if (this.db.schema && relName in this.db.schema) {
-        const otherTable = this.db.table(relName);
-        for (const [colName, def] of otherTable.columns) {
-          if (def.references?.table === this.name) {
-            tasks.push(() => {
-              const ids = rows.map((r) => r[this.primaryKeyColumn]).filter((v) => v != null);
-              if (ids.length === 0) {
-                for (const row of rows) row[relName] = [];
-                return modeValue(this.db.mode, undefined);
-              }
-              return chainResult(
-                this.db.mode,
-                otherTable.findMany({ where: { [colName]: { in: ids } } as any }),
-                (children) => {
-                  const grouped = new Map<any, any[]>();
-                  for (const child of children) {
-                    const parentId = (child as any)[colName];
-                    if (!grouped.has(parentId)) grouped.set(parentId, []);
-                    grouped.get(parentId)!.push(child);
-                  }
-                  for (const row of rows) row[relName] = grouped.get(row[this.primaryKeyColumn]) ?? [];
-                },
+        return chainResult(this.db.mode, this.fetchRelated(descriptor, ids), (related) => {
+          if (descriptor.kind === "many") {
+            const grouped = new Map<any, any[]>();
+            for (const child of related) {
+              const parentId = child[descriptor.queryColumn];
+              if (!grouped.has(parentId)) grouped.set(parentId, []);
+              grouped.get(parentId)!.push(child);
+            }
+            for (const row of rows) {
+              row[relName] = grouped.get(row[descriptor.rowKey]) ?? [];
+            }
+          } else if (descriptor.kind === "one") {
+            // One row per parent. Several children means the schema does
+            // not actually express a hasOne, so keep the first rather
+            // than silently picking an arbitrary one per query.
+            const firstByParent = new Map<any, any>();
+            for (const child of related) {
+              const parentId = child[descriptor.queryColumn];
+              if (!firstByParent.has(parentId)) firstByParent.set(parentId, child);
+            }
+            const strays = related.length - firstByParent.size;
+            for (const row of rows) {
+              row[relName] = firstByParent.get(row[descriptor.rowKey]) ?? null;
+            }
+            if (strays > 0) {
+              console.warn(
+                `[yatta/db] hasOne "${this.name}.${relName}" matched ${strays} extra row(s) — a hasOne should resolve to at most one.`,
               );
-            });
-            break;
+            }
+          } else {
+            const map = new Map(
+              related.map((p) => [p[descriptor.queryColumn], p]),
+            );
+            for (const row of rows) {
+              row[relName] = map.get(row[descriptor.rowKey]) ?? null;
+            }
           }
-        }
-      }
+        });
+      });
     }
     return runSequential(this.db.mode, tasks);
   }
-
   private deserializeRow(row: any): T {
     // Decoding lives in the dialect now (decodeValue); this stays as the
     // call site for insert/findMany/updateById.

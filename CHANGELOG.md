@@ -6,6 +6,62 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Improved — full-code speed/scale pass (2026-12-29)
+- Zig engine: worker/TLS conns retain an 8KiB read buffer and
+  large reads go direct into the destination (no 256-byte
+  bites); chunked lines scan buffered bytes. Epoll MOD only on
+  EPOLLOUT transitions, done-queue wakes only on 0→1 (no
+  eventfd in single-thread), geometric buffer growth, tiered
+  idle trim, cache vary/auth flags precomputed with a 16MiB
+  per-route byte budget, retained item buffers shrink past
+  64KiB. Bugs: idle clock updates per request/write, echo and
+  cache routes send no body on HEAD, the 10000th request is
+  served with `connection: close`, streaming never reads into
+  the rbuf its item slices, invalid fast patterns skip to the
+  JS handler instead of killing sibling routes.
+- Framework: sync-propagating dispatch (sync handler+middleware
+  completes inside dispatch, no promise layers; `API.handle`
+  returns `Response | Promise<Response>` — `await` callers
+  unaffected, direct `.then()` callers must await), observe
+  sampling decided before Span/ALS with bounded issues/labels,
+  auth session SQL hoisted + indexed expired cleanup, ORM
+  include dedupe/chunked IN + insert/delete shape cache +
+  single-statement writes skip explicit transactions, rate
+  limiter sync fast path on the memory store, SSE shared
+  heartbeat + byte cap + ring history, cache L1 `maxBytes`,
+  jobs retention pruning, bounded job queue
+  (`QueueFullError`).
+
+### Fixed — native server JS-lane audit (2026-12-29)
+- Request heads keep `content-length`, `connection` and
+  `transfer-encoding` visible to handlers (Bun parity; the head
+  cache keys on the raw head, so framing values cannot go stale).
+  Invalid `Host` tokens (space/`@`/control/delimiters, bad port)
+  fall back to the listen authority in `req.url`; `//...`
+  targets stay paths and absolute-form userinfo is stripped to
+  the Host authority.
+- HEAD on streaming/SSE (and 204/304/1xx with a stream) cancels
+  the body instead of pumping chunks the writer suppresses;
+  HEAD keeps the declared `content-length` head.
+- LightRequest `bodyUsed` follows Fetch semantics: `.body`
+  access does not consume, body methods reject once used,
+  `clone()` after a read throws, `json()` parse errors reject
+  instead of throwing synchronously.
+- `set-cookie` response heads are never retained in the JS
+  head/raw-response caches. Target/peer decode caches populate
+  only on second sighting; raw-repeat probing keeps its
+  16-then-1/64 backoff and resets on a hit; raw head parts get a
+  last-seen slot. Dead `peers` WeakMap / `respView` removed.
+- Flush default is batch-end (`YATTA_NATIVE_FLUSH_EVERY=N`
+  overrides; async completions still flush every 32). Zig
+  workers auto-size to `clamp(availableParallelism, 2, 32)`
+  when unset. Idle release splits: cheap cache/buffer drop at
+  ~120ms quiet, full GC + native trim at >=2s quiet.
+- Handler workers: stop during module import answers `stopped`;
+  a live worker that dies respawns with capped exponential
+  backoff (100ms→5s, 8 short-lived deaths per slot), while
+  never-ready workers keep fail-fast startup semantics.
+
 ### Fixed — second native audit + handler-worker audit (2026-12-28)
 - Framing: HEAD/204/304/1xx never leak a body on raw, classic,
   worker or handler-worker lanes (worker-lane raw responses were

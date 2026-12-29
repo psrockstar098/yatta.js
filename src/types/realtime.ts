@@ -515,6 +515,14 @@ export interface SSEOptions {
    */
   maxBufferedEvents?: number; // Slow consumer backpressure limit
   /**
+   * Maximum bytes buffered for a slow consumer before backpressure is
+   * triggered. The event-count cap alone lets a few huge frames queue
+   * unbounded memory; this bounds the bytes. A single frame larger
+   * than the cap is still delivered when the buffer is empty.
+   * @default 4194304 (4 MiB)
+   */
+  maxBufferedBytes?: number;
+  /**
    * Number of recent events to retain for `Last-Event-ID` reconnection replay.
    * Applies per-channel, not per-client.
    * @default 100
@@ -525,6 +533,42 @@ export interface SSEOptions {
    * If not provided, the client connection is terminated automatically.
    */
   onBackpressure?: (client: SSEClient) => void;
+}
+
+/*
+ * Shared heartbeat timers, one per distinct interval: a thousand SSE
+ * clients used to mean a thousand setIntervals all firing the same
+ * keep-alive comment. Clients register on construction and unregister
+ * on close; the timer clears when its last client leaves.
+ */
+const heartbeatRegistry = new Map<
+  number,
+  { timer: ReturnType<typeof setInterval>; clients: Set<SSEClient<any>> }
+>();
+
+function registerHeartbeat(client: SSEClient<any>, interval: number): void {
+  let entry = heartbeatRegistry.get(interval);
+  if (!entry) {
+    const clients = new Set<SSEClient<any>>();
+    const timer = setInterval(() => {
+      // Copy: a comment write can close a backpressured client, which
+      // unregisters it mid-iteration.
+      for (const c of [...clients]) c.heartbeatPing();
+    }, interval);
+    entry = { timer, clients };
+    heartbeatRegistry.set(interval, entry);
+  }
+  entry.clients.add(client);
+}
+
+function unregisterHeartbeat(client: SSEClient<any>, interval: number): void {
+  const entry = heartbeatRegistry.get(interval);
+  if (!entry) return;
+  entry.clients.delete(client);
+  if (entry.clients.size === 0) {
+    clearInterval(entry.timer);
+    heartbeatRegistry.delete(interval);
+  }
 }
 
 /**
@@ -546,9 +590,11 @@ export interface SSEOptions {
  */
 export class SSEClient<TData = Record<string, unknown>> {
   private isClosed = false;
-  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private heartbeatIntervalMs = 0;
   /** Events written to this stream. Kept for metrics, not for the limit check. */
   private bufferedEventCount = 0;
+  /** Estimated bytes queued for this consumer (see writeBytes). */
+  private bufferedBytes = 0;
   /** `AbortSignal` that fires when the client disconnects. Use to clean up resources. */
   readonly signal: AbortSignal;
   /** Unique UUID assigned to this SSE connection. */
@@ -588,16 +634,20 @@ export class SSEClient<TData = Record<string, unknown>> {
 
     const interval = options.heartbeatInterval ?? 15_000;
     if (interval > 0) {
-      this.heartbeatTimer = setInterval(() => {
-        if (this.isClosed) return;
-        this.comment("keep-alive ping");
-      }, interval);
+      this.heartbeatIntervalMs = interval;
+      registerHeartbeat(this as SSEClient<any>, interval);
     }
 
     // Fix 6: Supports retry: 0
     if (options.retry !== undefined) {
       this.write(`retry: ${options.retry}\n\n`);
     }
+  }
+
+  /** Shared-timer heartbeat tick (see heartbeatRegistry). */
+  heartbeatPing(): void {
+    if (this.isClosed) return;
+    this.comment("keep-alive ping");
   }
 
   private write(payload: string): boolean {
@@ -619,11 +669,21 @@ export class SSEClient<TData = Record<string, unknown>> {
      * internal queue is full.
      */
     const maxQueue = this.options.maxBufferedEvents ?? 1024;
-    const queued = this.controller.desiredSize === null ? 0 : -this.controller.desiredSize;
+    const desired = this.controller.desiredSize;
+    const queued = desired === null ? 0 : -desired;
+    // Byte estimate: drain is not directly observable, but a positive
+    // desiredSize means the queue emptied below the high-water mark,
+    // so the estimate resets. While desiredSize stays <= 0 every
+    // enqueued frame is still queued and its bytes accumulate.
+    if (desired !== null && desired > 0) this.bufferedBytes = 0;
+    const maxBytes = this.options.maxBufferedBytes ?? 4 * 1024 * 1024;
+    const byteOverflow =
+      this.bufferedBytes > 0 &&
+      this.bufferedBytes + bytes.byteLength > maxBytes;
 
-    if (queued >= maxQueue) {
+    if (queued >= maxQueue || byteOverflow) {
       this.logger?.warn(
-        `[SSEClient:${this.id}] Backpressure limit exceeded (${queued}/${maxQueue}).`,
+        `[SSEClient:${this.id}] Backpressure limit exceeded (${queued}/${maxQueue} events, ${this.bufferedBytes}/${maxBytes} bytes).`,
       );
       if (this.options.onBackpressure) {
         this.options.onBackpressure(this as unknown as SSEClient);
@@ -638,6 +698,7 @@ export class SSEClient<TData = Record<string, unknown>> {
 
     try {
       this.controller.enqueue(bytes);
+      this.bufferedBytes += bytes.byteLength;
       this.bufferedEventCount++;
       this.metrics?.recordSent(bytes.byteLength);
       return true;
@@ -850,7 +911,10 @@ export class SSEClient<TData = Record<string, unknown>> {
   close(): void {
     if (this.isClosed) return;
     this.isClosed = true;
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.heartbeatIntervalMs > 0) {
+      unregisterHeartbeat(this as SSEClient<any>, this.heartbeatIntervalMs);
+      this.heartbeatIntervalMs = 0;
+    }
     try {
       this.controller.close();
     } catch {}
@@ -877,8 +941,23 @@ export class SSEChannel<
   TEvents extends Record<string, unknown> = RegisteredEvents,
 > {
   private subscribers = new Set<SSEClient<any>>();
-  private messageHistory: Array<{ id: string; event: string; data: unknown }> =
-    [];
+  // Ring buffer: push/shift on an array memmoved the whole history on
+  // every broadcast past the cap. Fixed slots, head index, count.
+  private historyRing: Array<
+    { id: string; event: string; data: unknown } | undefined
+  > = [];
+  private historyHead = 0;
+  private historyCount = 0;
+
+  private historyInOrder(): Array<{ id: string; event: string; data: unknown }> {
+    const out: Array<{ id: string; event: string; data: unknown }> = [];
+    for (let i = 0; i < this.historyCount; i++) {
+      const entry =
+        this.historyRing[(this.historyHead + i) % this.maxHistory];
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
 
   /**
    * @param name Channel name — used as the pub/sub topic identifier.
@@ -933,11 +1012,10 @@ export class SSEChannel<
    * @param lastEventId The `Last-Event-ID` header value from the client's reconnect request.
    */
   replayHistory(client: SSEClient<any>, lastEventId: string): void {
-    const lastIndex = this.messageHistory.findIndex(
-      (m) => m.id === lastEventId,
-    );
+    const history = this.historyInOrder();
+    const lastIndex = history.findIndex((m) => m.id === lastEventId);
     if (lastIndex !== -1) {
-      const missed = this.messageHistory.slice(lastIndex + 1);
+      const missed = history.slice(lastIndex + 1);
       for (const msg of missed) {
         // One unserializable history entry must not abort the rest of replay.
         try {
@@ -1010,9 +1088,15 @@ export class SSEChannel<
     const frame = buildSseFrame(event, serializedData ?? data, eventId);
 
     if (this.maxHistory > 0) {
-      this.messageHistory.push({ id: eventId, event, data });
-      if (this.messageHistory.length > this.maxHistory) {
-        this.messageHistory.shift();
+      const entry = { id: eventId, event, data };
+      if (this.historyCount < this.maxHistory) {
+        this.historyRing[
+          (this.historyHead + this.historyCount) % this.maxHistory
+        ] = entry;
+        this.historyCount++;
+      } else {
+        this.historyRing[this.historyHead] = entry;
+        this.historyHead = (this.historyHead + 1) % this.maxHistory;
       }
     }
 

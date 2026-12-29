@@ -467,6 +467,12 @@ export interface WorkerOptions {
   onFailed?: (job: JobRecord, err: Error) => void;
   /** Callback fired when a job exhausts all retries and is moved to the dead-letter queue. */
   onDead?: (job: JobRecord, err: Error) => void;
+  /**
+   * Retention for terminal jobs, pruned on the stale-recovery tick:
+   * completed/dead jobs older than these durations are deleted.
+   * Opt-in — unset keeps terminal jobs until an explicit purge.
+   */
+  retention?: { completed?: Duration; dead?: Duration };
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1049,6 +1055,14 @@ export interface JobStore {
   replayDead(id: string): Promise<boolean>;
   /** Purges jobs from a queue, optionally filtered by state. */
   purgeQueue(queue: string, state?: JobState): Promise<number>;
+  /**
+   * Retention prune: delete completed/dead jobs last updated before
+   * the cutoffs. Optional for custom stores.
+   */
+  pruneJobs?(cutoffs: {
+    completedBefore?: number;
+    deadBefore?: number;
+  }): Promise<number>;
   /** Closes storage connections and releases resources. */
   close(): Promise<void>;
 }
@@ -1623,6 +1637,28 @@ export class SQLiteJobStore implements JobStore {
     return res.changes;
   }
 
+  /** Retention prune: terminal jobs older than the cutoffs. */
+  async pruneJobs(cutoffs: {
+    completedBefore?: number;
+    deadBefore?: number;
+  }): Promise<number> {
+    const conditions: string[] = [];
+    const params: number[] = [];
+    if (cutoffs.completedBefore !== undefined) {
+      conditions.push(`(state = 'completed' AND updated_at < ?)`);
+      params.push(cutoffs.completedBefore);
+    }
+    if (cutoffs.deadBefore !== undefined) {
+      conditions.push(`(state = 'dead' AND updated_at < ?)`);
+      params.push(cutoffs.deadBefore);
+    }
+    if (conditions.length === 0) return 0;
+    const res = this.db
+      .query(`DELETE FROM "_yatta_jobs" WHERE ${conditions.join(" OR ")}`)
+      .run(...params);
+    return res.changes;
+  }
+
   /**
    * Closes the SQLite database connection.
    */
@@ -1933,6 +1969,29 @@ export class MemoryJobStore implements JobStore {
         }
         removed++;
       }
+    }
+    return removed;
+  }
+
+  /** Retention prune: terminal jobs older than the cutoffs. */
+  async pruneJobs(cutoffs: {
+    completedBefore?: number;
+    deadBefore?: number;
+  }): Promise<number> {
+    let removed = 0;
+    for (const [id, j] of this.jobs.entries()) {
+      const cutoff =
+        j.state === "completed"
+          ? cutoffs.completedBefore
+          : j.state === "dead"
+            ? cutoffs.deadBefore
+            : undefined;
+      if (cutoff === undefined || j.updatedAt >= cutoff) continue;
+      this.jobs.delete(id);
+      if (j.uniqueKey && this.uniqueKeys.get(`${j.queue}:${j.uniqueKey}`) === id) {
+        this.uniqueKeys.delete(`${j.queue}:${j.uniqueKey}`);
+      }
+      removed++;
     }
     return removed;
   }
@@ -2404,6 +2463,12 @@ export class WorkerPool {
     duration(options.lockDuration, 60_000);
     duration(options.staleRecoveryInterval, 30_000);
     duration(options.shutdownTimeout, 10_000);
+    if (options.retention?.completed !== undefined) {
+      duration(options.retention.completed);
+    }
+    if (options.retention?.dead !== undefined) {
+      duration(options.retention.dead);
+    }
   }
 
   /**
@@ -2419,6 +2484,21 @@ export class WorkerPool {
     this.staleTimer = setInterval(async () => {
       try {
         await this.store.reclaimStaleJobs(staleInterval);
+        // Retention prune rides the same tick when configured.
+        const retention = this.options.retention;
+        if (retention && this.store.pruneJobs) {
+          const now = Date.now();
+          await this.store.pruneJobs({
+            completedBefore:
+              retention.completed !== undefined
+                ? now - duration(retention.completed)
+                : undefined,
+            deadBefore:
+              retention.dead !== undefined
+                ? now - duration(retention.dead)
+                : undefined,
+          });
+        }
       } catch (err) {
         console.error(
           `[WorkerPool:${this.queue}] Error reclaiming stale jobs:`,
@@ -2511,9 +2591,14 @@ export class WorkerPool {
     const abortController = new AbortController();
     this.inFlightJobs.set(job.id, abortController);
 
-    // Active Lease Heartbeat
+    // Active Lease Heartbeat, delayed-arm: the interval is only
+    // created once the first heartbeat is actually due. Most jobs
+    // finish well inside one interval and never pay for a timer that
+    // would only be created and cleared. First heartbeat timing is
+    // unchanged (one interval after start).
     const heartbeatInterval = Math.max(1_000, Math.floor(lockDuration / 3));
-    const heartbeatTimer = setInterval(async () => {
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    const beat = async () => {
       try {
         const renewed = await this.store.heartbeat(
           job.id,
@@ -2530,6 +2615,10 @@ export class WorkerPool {
           new QueueError("Heartbeat network error", "LEASE_LOST"),
         );
       }
+    };
+    const heartbeatArm = setTimeout(() => {
+      void beat();
+      heartbeatTimer = setInterval(() => void beat(), heartbeatInterval);
     }, heartbeatInterval);
 
     /*
@@ -2615,7 +2704,8 @@ export class WorkerPool {
       handlerError = err;
     }
 
-    clearInterval(heartbeatTimer);
+    clearTimeout(heartbeatArm);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (timeoutTimer) clearTimeout(timeoutTimer);
 
     if (!handlerFailed) {
@@ -2946,6 +3036,27 @@ export class JobQueueManager {
    */
   async metrics(queue?: string): Promise<QueueMetrics> {
     return this.store.getMetrics(queue);
+  }
+
+  /**
+   * Retention prune on demand: delete completed/dead jobs older than
+   * the given durations. Returns how many were removed (0 when the
+   * store does not support pruning).
+   */
+  async prune(retention: {
+    completed?: Duration;
+    dead?: Duration;
+  }): Promise<number> {
+    if (!this.store.pruneJobs) return 0;
+    const now = Date.now();
+    return this.store.pruneJobs({
+      completedBefore:
+        retention.completed !== undefined
+          ? now - duration(retention.completed)
+          : undefined,
+      deadBefore:
+        retention.dead !== undefined ? now - duration(retention.dead) : undefined,
+    });
   }
 }
 

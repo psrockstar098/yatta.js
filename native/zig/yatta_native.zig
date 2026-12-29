@@ -467,6 +467,23 @@ var events_mutex: SpinMutex = .{};
 var metrics_mutex: SpinMutex = .{};
 const galloc = std.heap.c_allocator;
 
+/// Next power of two >= n (geometric buffer growth). Inputs are
+/// bounded by max_body/config caps far below the shift limit.
+fn pow2Ceil(n: usize) usize {
+    if (n <= 1) return 1;
+    if (n > (@as(usize, 1) << 62)) return n;
+    return @as(usize, 1) << @intCast(64 - @clz(n - 1));
+}
+
+/// Idle-buffer trim tiers: huge buffers go at 500ms (RSS after a
+/// burst), >=8KiB at 2s, everything after 10s idle. Small retained
+/// buffers survive short keep-alive gaps without realloc churn.
+fn idleTrimWanted(cap: usize, idle_for_ms: i64) bool {
+    return idle_for_ms > 10_000 or
+        (cap >= 8192 and idle_for_ms > 2000) or
+        (cap > 65536 and idle_for_ms > 500);
+}
+
 fn slice(ptr: ?[*]const u8, len: usize) ?[]const u8 {
     if (len == 0) return &.{};
     const p = ptr orelse return null;
@@ -1562,9 +1579,24 @@ const Item = struct {
         self.chunk_mutex.unlock();
         if (self.loop_conn) |c| c.releaseRef();
         if (self.cache_key.len > 0) galloc.free(self.cache_key);
+        // Shrink retained copy buffers past 64KiB: one huge
+        // response must not pin megabytes in every pooled item.
+        shrinkRetained(&self.head_buf);
+        shrinkRetained(&self.body_buf);
+        shrinkRetained(&self.resp_head_buf);
+        shrinkRetained(&self.resp_body_buf);
         // Field-wise: refs/owner_done/slot/gen/buffers/chunks and
         // chunk_mutex survive (stale getters touch refs).
         self.initRequest(.http, 0);
+    }
+    fn shrinkRetained(buf: *[]u8) void {
+        if (buf.len <= 65536) return;
+        if (galloc.realloc(buf.*, 65536)) |nb| {
+            buf.* = nb;
+        } else |_| {
+            galloc.free(buf.*);
+            buf.* = &.{};
+        }
     }
     /// Free retained buffers for graveyard parking. The struct
     /// itself is never destroyed (stale slot pointers).
@@ -1638,8 +1670,11 @@ const FastRoute = struct {
     // 200 response is stored here and served from Zig until TTL.
     cache_ttl_ms: u32 = 0,
     vary: []u8 = &.{}, // comma-separated header names in cache key
+    vary_auth: bool = false, // precomputed at install
+    vary_cookie: bool = false,
     cache_mutex: SpinMutex = .{},
     cache_map: std.StringHashMapUnmanaged(*RespCacheEntry) = .empty,
+    cache_bytes: usize = 0, // under cache_mutex; byte budget
     cache_hits: std.atomic.Value(u64) = .init(0),
     cache_misses: std.atomic.Value(u64) = .init(0),
 };
@@ -1647,8 +1682,15 @@ const FastRoute = struct {
 const RespCacheEntry = struct {
     full_keep: []u8,
     full_close: []u8,
+    head_keep_len: usize, // HEAD serves only the head part
+    head_close_len: usize,
+    bytes: usize, // key + both full responses (budget accounting)
     expires_ms: i64,
 };
+
+/// Per-route response-cache byte budget (approx eviction: whole
+/// generation drops, same as the 4096-entry cap).
+const max_resp_cache_bytes = 16 * 1024 * 1024;
 
 const FastTable = struct {
     map: std.StringHashMapUnmanaged(*FastRoute) = .empty,
@@ -1701,6 +1743,30 @@ fn matchFastPattern(route: *FastRoute, method: []const u8, path: []const u8) ?Fa
     }
     if (ait.next() != null) return null;
     return m;
+}
+
+/// Install-time pattern validation: matchFastPattern captures
+/// at most 8 params and only a trailing * wildcard matches, so
+/// a route past either limit would silently misbehave (dropped
+/// params / never matching). Skip that route at install (it
+/// falls through to the JS handler); valid siblings still serve.
+fn validFastPattern(key: []const u8) bool {
+    const sp = std.mem.indexOfScalar(u8, key, ' ') orelse return true;
+    const path = key[sp + 1 ..];
+    if (std.mem.indexOf(u8, path, "/:") == null and
+        std.mem.indexOf(u8, path, "/*") == null) return true;
+    var params: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "*")) {
+            params += 1;
+            if (it.peek() != null) return false; // mid-path *
+        } else if (seg.len > 0 and seg[0] == ':') {
+            params += 1;
+        }
+        if (params > 8) return false;
+    }
+    return true;
 }
 
 fn headValue(head: []const u8, name: []const u8) []const u8 {
@@ -1825,7 +1891,7 @@ fn prefixHead(conn: *Conn, prefix: []const u8, body_len: usize, keep_alive: bool
     };
 }
 
-fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: bool, out: *std.ArrayList(u8)) bool {
+fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: bool, is_head: bool, out: *std.ArrayList(u8)) bool {
     const coarse = server.coarse_ms.load(.monotonic);
     const now = if (coarse != 0) coarse else std.Io.Clock.real.now(globalIo()).toMilliseconds();
     route.cache_mutex.lock();
@@ -1833,20 +1899,24 @@ fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: 
     const entry = route.cache_map.get(key) orelse return false;
     if (entry.expires_ms <= now) return false;
     out.clearRetainingCapacity();
-    out.appendSlice(galloc, if (keep_alive) entry.full_keep else entry.full_close) catch return false;
+    const full = if (keep_alive) entry.full_keep else entry.full_close;
+    const head_len = if (keep_alive) entry.head_keep_len else entry.head_close_len;
+    // HEAD: stored content-length describes the GET body, but no
+    // body bytes may follow (they would corrupt the next response).
+    out.appendSlice(galloc, if (is_head) full[0..head_len] else full) catch return false;
     return true;
 }
 
 /// Cache hit -> full response in conn.render_buf. Miss -> key
 /// left in conn.key_buf for the JS-lane item to store under.
-fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, keep_alive: bool, conn: *Conn) bool {
+fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, keep_alive: bool, has_auth: bool, has_cookie: bool, conn: *Conn) bool {
     // Personalized requests never read or populate the shared
     // response cache unless the route explicitly varies on the
-    // credential header (then it is part of the key).
-    const vary_auth = containsIgnoreCase(route.vary, "authorization");
-    const vary_cookie = containsIgnoreCase(route.vary, "cookie");
-    if ((!vary_auth and headValue(head, "authorization").len > 0) or
-        (!vary_cookie and headValue(head, "cookie").len > 0))
+    // credential header (then it is part of the key). Presence
+    // flags come from parseHead; vary_* precomputed at install,
+    // so the common no-vary path scans no headers at all.
+    if ((!route.vary_auth and has_auth) or
+        (!route.vary_cookie and has_cookie))
     {
         conn.key_buf.clearRetainingCapacity(); // empty key = no store
         return false;
@@ -1857,17 +1927,20 @@ fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []co
         kbuf[method.len] = ' ';
         @memcpy(kbuf[method.len + 1 .. method.len + 1 + target.len], target);
         const key = kbuf[0 .. method.len + 1 + target.len];
-        if (cacheLookup(server, route, key, keep_alive, &conn.render_buf)) return true;
+        if (cacheLookup(server, route, key, keep_alive, std.ascii.eqlIgnoreCase(method, "HEAD"), &conn.render_buf)) return true;
         conn.key_buf.clearRetainingCapacity();
         conn.key_buf.appendSlice(galloc, key) catch {};
         return false;
     }
     buildCacheKey(route, method, target, head, &conn.key_buf);
-    return cacheLookup(server, route, conn.key_buf.items, keep_alive, &conn.render_buf);
+    return cacheLookup(server, route, conn.key_buf.items, keep_alive, std.ascii.eqlIgnoreCase(method, "HEAD"), &conn.render_buf);
 }
 
 fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8, body: []const u8) void {
     if (status != 200 or route.cache_ttl_ms == 0 or key.len == 0) return;
+    // Byte budget: a single entry larger than the whole budget is
+    // never stored (approx size: key + two head+body copies).
+    if (key.len + (head.len + body.len + 128) * 2 > max_resp_cache_bytes) return;
     {
         var lit = std.mem.splitSequence(u8, head, "\r\n");
         while (lit.next()) |line| {
@@ -1912,11 +1985,16 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
     entry.* = .{
         .full_keep = full_keep,
         .full_close = full_close,
+        .head_keep_len = full_keep.len - body.len,
+        .head_close_len = full_close.len - body.len,
+        .bytes = key.len + full_keep.len + full_close.len,
         .expires_ms = std.Io.Clock.real.now(globalIo()).toMilliseconds() + route.cache_ttl_ms,
     };
     route.cache_mutex.lock();
     defer route.cache_mutex.unlock();
-    if (route.cache_map.count() >= 4096) {
+    if (route.cache_map.count() >= 4096 or
+        route.cache_bytes + entry.bytes > max_resp_cache_bytes)
+    {
         // Bounded: drop the whole generation rather than grow.
         var it = route.cache_map.iterator();
         while (it.next()) |e| {
@@ -1926,8 +2004,10 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
             galloc.destroy(e.value_ptr.*);
         }
         route.cache_map.clearRetainingCapacity();
+        route.cache_bytes = 0;
     }
     if (route.cache_map.fetchRemove(key)) |old| {
+        route.cache_bytes -= old.value.bytes;
         galloc.free(old.key);
         galloc.free(old.value.full_keep);
         galloc.free(old.value.full_close);
@@ -1944,7 +2024,9 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
         galloc.free(entry.full_keep);
         galloc.free(entry.full_close);
         galloc.destroy(entry);
+        return;
     };
+    route.cache_bytes += entry.bytes;
 }
 
 /// One inflight shard: enqueue/respond/remove used to serialize on
@@ -2425,6 +2507,8 @@ const Conn = struct {
     requests: u32 = 0,
     quantum: u32 = 0,
     registered: bool = false,
+    streams_tracked: bool = false, // present in server.conn_streams
+    epoll_out_armed: bool = false, // EPOLLOUT currently registered
     handshaked: bool = false,
     last_active_ms: i64 = 0,
     // Epoll-loop lane state (Linux plain HTTP only).
@@ -2454,7 +2538,7 @@ const Conn = struct {
     pc_target_off: u32 = 0,
     pc_target_len: u32 = 0,
     pc_body_len: i64 = -1, // -1 = no content-length
-    pc_flags: u8 = 0, // bit0 keep_alive bit1 chunked bit2 upgrade bit3 expect
+    pc_flags: u8 = 0, // bit0 keep_alive bit1 chunked bit2 upgrade bit3 expect bit4 auth bit5 cookie
     key_buf: std.ArrayList(u8) = .empty, // cache key build
     head_scan_from: usize = 0, // incremental CRLFCRLF scan offset
     head_scan_rstart: usize = 0,
@@ -2512,6 +2596,9 @@ const Conn = struct {
                 std.c.write(self.stream.socket.handle, data.ptr + off, data.len - off);
             if (n <= 0) return error.WriteFailed;
             off += @intCast(n);
+            // Write progress is activity: a slow reader draining
+            // a large response must not idle-expire mid-body.
+            self.last_active_ms = serverNowMs(self.server);
         }
     }
     /// Head+body in one syscall (plain lane; TLS encrypts separately).
@@ -2530,6 +2617,7 @@ const Conn = struct {
             if (iov[idx].len == 0) { idx += 1; continue; }
             const n = writevNoSignal(self.stream.socket.handle, iov[idx..]);
             if (n <= 0) return error.WriteFailed;
+            self.last_active_ms = serverNowMs(self.server);
             var left: usize = @intCast(n);
             while (left > 0 and idx < iov.len) {
                 if (left >= iov[idx].len) { left -= iov[idx].len; idx += 1; }
@@ -2546,9 +2634,24 @@ const Conn = struct {
         if (self.tls) |t| return t.writePlain(self, data);
         return self.rawWriteAll(data);
     }
+    /// Grow rbuf to at least min_len, preserving buffered bytes
+    /// and rstart/rend. Retained across keep-alive requests (idle
+    /// trim tiers reclaim it). OOM keeps the old buffer.
+    fn growRbuf(self: *Conn, min_len: usize) void {
+        if (self.rbuf.len >= min_len) return;
+        const nb = galloc.alloc(u8, min_len) catch return;
+        @memcpy(nb[0..self.rend], self.rbuf[0..self.rend]);
+        if (self.rbuf.len > 0 and self.rbuf.ptr != &self.rbuf_storage)
+            galloc.free(self.rbuf);
+        self.rbuf = nb;
+    }
     /// Buffered plaintext byte source for HTTP/WS parsing.
+    /// First fill grows the 256-byte inline buffer to 8KiB once:
+    /// worker/TLS reads were 256-byte bites (a syscall + TLS
+    /// record copy per bite) for every head/body.
     fn fill(self: *Conn) !bool {
         if (self.rstart < self.rend) return true;
+        self.growRbuf(8192);
         self.rstart = 0;
         self.rend = try self.read(self.rbuf);
         return self.rend > 0;
@@ -2561,17 +2664,74 @@ const Conn = struct {
                 @memcpy(out[off .. off + n], self.rbuf[self.rstart .. self.rstart + n]);
                 self.rstart += n;
                 off += n;
+            } else if (out.len - off >= 4096) {
+                // Large remainder, nothing buffered: read straight
+                // into out instead of bouncing through rbuf copies.
+                const n = try self.read(out[off..]);
+                if (n == 0) return error.EndOfStream;
+                off += n;
             } else if (!try self.fill()) return error.EndOfStream;
         }
     }
+    /// One LF-terminated line into buf (LF excluded, CR kept),
+    /// scanning buffered bytes instead of readExact per byte.
+    /// error.BadRequest past buf capacity, EndOfStream on EOF.
+    fn readLineCapped(self: *Conn, buf: []u8) !usize {
+        var llen: usize = 0;
+        while (true) {
+            if (self.rstart >= self.rend) {
+                if (!try self.fill()) return error.EndOfStream;
+                continue;
+            }
+            const avail = self.rbuf[self.rstart..self.rend];
+            if (std.mem.indexOfScalar(u8, avail, '\n')) |idx| {
+                if (llen + idx > buf.len) return error.BadRequest;
+                @memcpy(buf[llen .. llen + idx], avail[0..idx]);
+                self.rstart += idx + 1;
+                return llen + idx;
+            }
+            if (llen + avail.len > buf.len) return error.BadRequest;
+            @memcpy(buf[llen .. llen + avail.len], avail);
+            llen += avail.len;
+            self.rstart = self.rend;
+        }
+    }
+    /// Discard one LF-terminated line; returns its non-CR length
+    /// (trailer lines: only emptiness + a cap matter).
+    fn discardLineCapped(self: *Conn, max_non_cr: usize) !usize {
+        var count: usize = 0;
+        while (true) {
+            if (self.rstart >= self.rend) {
+                if (!try self.fill()) return error.EndOfStream;
+                continue;
+            }
+            const avail = self.rbuf[self.rstart..self.rend];
+            const idx = std.mem.indexOfScalar(u8, avail, '\n') orelse avail.len;
+            for (avail[0..idx]) |ch| {
+                if (ch != '\r') {
+                    count += 1;
+                    if (count > max_non_cr) return error.BadRequest;
+                }
+            }
+            self.rstart += idx;
+            if (idx < avail.len) {
+                self.rstart += 1; // consume LF
+                return count;
+            }
+        }
+    }
     fn close(self: *Conn) void {
+        // Sole-ref destroy path: plain close() already sends FIN,
+        // the extra shutdown() was a wasted syscall per conn.
+        // TLS keeps shutdown after close_notify so the peer sees
+        // an orderly TLS + TCP teardown.
         if (self.tls) |t| {
             t.sendCloseNotify(self);
             t.deinit();
             galloc.destroy(t);
             self.tls = null;
+            self.stream.shutdown(self.server.io, .both) catch {};
         }
-        self.stream.shutdown(self.server.io, .both) catch {};
         self.stream.close(self.server.io);
     }
 };
@@ -2718,6 +2878,10 @@ const HeadResult = struct {
     chunked: bool,
     upgrade_ws: bool,
     expect_continue: bool,
+    // First authorization/cookie header present with a value:
+    // cache bypass check without rescanning the head.
+    has_auth: bool = false,
+    has_cookie: bool = false,
     head_owned: bool = true,
 };
 
@@ -2748,6 +2912,10 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     var upgrade_ws = false;
     var has_ws_key = false;
     var expect_continue = false;
+    var has_auth = false;
+    var has_cookie = false;
+    var seen_auth = false;
+    var seen_cookie = false;
     var pos: usize = if (line_end < head.len) line_end + 2 else head.len;
     while (pos < head.len) {
         const eol = std.mem.indexOfPos(u8, head, pos, "\r\n") orelse head.len;
@@ -2812,8 +2980,22 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
             7 => if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
                 upgrade_ws = std.ascii.eqlIgnoreCase(value, "websocket");
             },
-            6 => if (std.ascii.eqlIgnoreCase(name, "expect")) {
-                expect_continue = std.ascii.eqlIgnoreCase(value, "100-continue");
+            6 => {
+                if (std.ascii.eqlIgnoreCase(name, "expect")) {
+                    expect_continue = std.ascii.eqlIgnoreCase(value, "100-continue");
+                } else if (std.ascii.eqlIgnoreCase(name, "cookie")) {
+                    // First occurrence decides (matches headValue).
+                    if (!seen_cookie) {
+                        seen_cookie = true;
+                        has_cookie = value.len > 0;
+                    }
+                }
+            },
+            13 => if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+                if (!seen_auth) {
+                    seen_auth = true;
+                    has_auth = value.len > 0;
+                }
             },
             else => {},
         }
@@ -2830,6 +3012,8 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         .chunked = chunked,
         .upgrade_ws = upgrade_ws and has_ws_key,
         .expect_continue = expect_continue,
+        .has_auth = has_auth,
+        .has_cookie = has_cookie,
         .head_owned = head_owned,
     };
 }
@@ -2873,7 +3057,11 @@ fn readHead(conn: *Conn) !?HeadResult {
             const head_len = end + 4;
             const leftover = acc.items[head_len..];
             if (leftover.len > conn.rbuf.len) {
-                conn.rbuf = galloc.realloc(conn.rbuf, leftover.len) catch return error.HeadTooLarge;
+                // Alloc + copy: rbuf may be the inline storage,
+                // which realloc must never touch.
+                const nb = galloc.alloc(u8, pow2Ceil(@max(leftover.len, 8192))) catch return error.HeadTooLarge;
+                if (conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
+                conn.rbuf = nb;
             }
             @memcpy(conn.rbuf[0..leftover.len], leftover);
             conn.rstart = 0;
@@ -2903,30 +3091,15 @@ fn readBody(conn: *Conn, hr: *const HeadResult, max_body: usize) !BodyResult {
         errdefer body.deinit(galloc);
         var line_buf: [128]u8 = undefined;
         while (true) {
-            // chunk-size line
-            var llen: usize = 0;
-            while (true) {
-                var byte: [1]u8 = undefined;
-                try conn.readExact(&byte);
-                if (byte[0] == '\n') break;
-                if (llen >= line_buf.len) return error.BadRequest;
-                line_buf[llen] = byte[0];
-                llen += 1;
-            }
+            // chunk-size line: buffered scan, not byte-at-a-time
+            const llen = try conn.readLineCapped(&line_buf);
             const line = std.mem.trim(u8, line_buf[0..llen], "\r \t");
             const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
             const size = std.fmt.parseInt(usize, line[0..semi], 16) catch return error.BadRequest;
             if (size == 0) {
                 // trailers: lines until an empty line
                 while (true) {
-                    var tlen: usize = 0;
-                    while (true) {
-                        var b2: [1]u8 = undefined;
-                        try conn.readExact(&b2);
-                        if (b2[0] == '\n') break;
-                        if (b2[0] != '\r') tlen += 1;
-                        if (tlen > 8192) return error.BadRequest;
-                    }
+                    const tlen = try conn.discardLineCapped(8192);
                     if (tlen == 0) break;
                 }
                 break;
@@ -2974,9 +3147,13 @@ fn waitResponse(server: *Server, item: *Item) bool {
 fn destroyConn(conn: *Conn) void {
     const server = conn.server;
     if (conn.registered) {
-        server.streams_mutex.lock();
-        _ = server.conn_streams.remove(conn.fd());
-        server.streams_mutex.unlock();
+        // Single-thread loop conns were never inserted: skip the
+        // lock + hash remove on every destroy.
+        if (conn.streams_tracked) {
+            server.streams_mutex.lock();
+            _ = server.conn_streams.remove(conn.fd());
+            server.streams_mutex.unlock();
+        }
         _ = server.active_conns.fetchSub(1, .monotonic);
     }
     conn.close();
@@ -3018,7 +3195,9 @@ fn handleConn(server: *Server, conn: *Conn) void {
         _ = server.active_conns.fetchAdd(1, .monotonic);
         setSockOpts(server, conn.stream);
         server.streams_mutex.lock();
-        server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
+        if (server.conn_streams.put(galloc, conn.fd(), conn.stream)) {
+            conn.streams_tracked = true;
+        } else |_| {}
         server.streams_mutex.unlock();
         conn.registered = true; // peer formatted lazily on demand
     }
@@ -3031,6 +3210,9 @@ fn handleConn(server: *Server, conn: *Conn) void {
             conn.handshaked = true;
         }
     }
+    // One retained 8KiB read buffer for the worker/TLS lane
+    // (preserves any pipelined leftover from a loop handoff).
+    conn.growRbuf(8192);
     switch (processConn(server, conn)) {
         .idle => if (registerIdle(server, conn)) return,
         .requeue => {
@@ -3045,8 +3227,6 @@ fn handleConn(server: *Server, conn: *Conn) void {
 
 fn processConn(server: *Server, conn: *Conn) ConnOutcome {
     while (!server.stopping.load(.acquire)) {
-        conn.requests += 1;
-        if (conn.requests > 10000) return .destroy;
         if (builtin.os.tag == .linux) {
             // Picked from the queue but the client has not sent yet
             // and others are waiting: park on epoll instead of
@@ -3069,6 +3249,11 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             return .destroy;
         };
         var hr = hr_opt orelse break;
+        conn.requests += 1;
+        conn.last_active_ms = serverNowMs(server);
+        // 10000th request is served with connection: close
+        // instead of consuming and dropping the 10001st.
+        if (conn.requests >= 10000) hr.keep_alive = false;
         if (hr.expect_continue) {
             conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n") catch {
                 freeHead(&hr);
@@ -3116,7 +3301,7 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 if (fmatch) |fm| {
                     const r = fm.route;
                     if (r.cache_ttl_ms > 0) {
-                        if (cacheTry(server, r, hr.method, hr.target, hr.head, hr.keep_alive, conn)) {
+                        if (cacheTry(server, r, hr.method, hr.target, hr.head, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
                             _ = r.cache_hits.fetchAdd(1, .monotonic);
                             const ok = blk: {
                                 conn.writeAll(conn.render_buf.items) catch break :blk false;
@@ -3152,9 +3337,11 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                         var ebuf: [1024]u8 = undefined;
                         const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
                         const ehead = prefixHead(conn, prefix, body.len, hr.keep_alive, &ebuf);
+                        const is_head_e = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                         const ok = blk: {
                             if (ehead == null) break :blk false;
-                            conn.writeHeadBody(ehead.?, body) catch break :blk false;
+                            // HEAD: content-length of the echo, no body.
+                            conn.writeHeadBody(ehead.?, if (is_head_e) &.{} else body) catch break :blk false;
                             break :blk true;
                         };
                         noteServed(server);
@@ -3410,6 +3597,7 @@ fn writeChunk(conn: *Conn, data: []const u8) bool {
             if (iov[idx].len == 0) { idx += 1; continue; }
             const n = writevNoSignal(conn.stream.socket.handle, iov[idx..]);
             if (n <= 0) return false;
+            conn.last_active_ms = serverNowMs(conn.server);
             var left: usize = @intCast(n);
             while (left > 0 and idx < iov.len) {
                 if (left >= iov[idx].len) { left -= iov[idx].len; idx += 1; }
@@ -3625,7 +3813,11 @@ extern fn mallopt(param: c_int, value: c_int) c_int;
 /// Copy src into a retained buffer, growing only when needed.
 fn copyInto(buf: *[]u8, src: []const u8) ?[]u8 {
     if (buf.len < src.len) {
-        const nb = galloc.alloc(u8, src.len) catch return null;
+        // Geometric growth (pow2, min 512) up to 64KiB so a
+        // growing response does not realloc every request;
+        // exact above that (recycle shrinks past 64KiB anyway).
+        const cap = if (src.len <= 65536) pow2Ceil(@max(src.len, 512)) else src.len;
+        const nb = galloc.alloc(u8, cap) catch return null;
         if (buf.len > 0) galloc.free(buf.*);
         buf.* = nb;
     }
@@ -3661,12 +3853,22 @@ const Loop = struct {
     /// Queue conn for the loop thread (response ready / continue).
     /// Deduped: at most one queue entry per connection.
     fn queueDone(self: *Loop, conn: *Conn) void {
-        self.queueDoneQuiet(conn);
-        self.wake();
+        // Wake only on the 0->1 transition: a nonempty queue
+        // means the loop is already awake or a wake is pending,
+        // and the swap in loopIteration drains everything queued
+        // by then (later appends see an empty queue and wake).
+        // Single-thread: the JS thread drives the loop and
+        // loopIteration refuses to sleep with done work queued,
+        // so the eventfd write is pure overhead there.
+        if (self.queueDoneQuiet(conn) and !self.server.single_thread)
+            self.wake();
     }
     /// Batch version for respond(): one mutex + appendSlice per
     /// loop for the whole response batch (was lock+append per item).
-    fn queueDoneBatch(self: *Loop, conns: []*Conn) void {
+    /// Returns true when the done queue transitioned 0->nonempty
+    /// (caller wakes the loop; see queueDone).
+    fn queueDoneBatch(self: *Loop, conns: []*Conn) bool {
+        var transitioned = false;
         // Chunked flush: respond batches hold up to 256 conns,
         // the stack staging buffer holds 128.
         var fresh: [128]*Conn = undefined;
@@ -3677,23 +3879,27 @@ const Loop = struct {
             fresh[n_fresh] = conn;
             n_fresh += 1;
             if (n_fresh == fresh.len) {
-                self.flushDoneBatch(fresh[0..n_fresh]);
+                if (self.flushDoneBatch(fresh[0..n_fresh])) transitioned = true;
                 n_fresh = 0;
             }
         }
-        if (n_fresh > 0) self.flushDoneBatch(fresh[0..n_fresh]);
+        if (n_fresh > 0 and self.flushDoneBatch(fresh[0..n_fresh]))
+            transitioned = true;
+        return transitioned;
     }
-    fn flushDoneBatch(self: *Loop, batch: []*Conn) void {
+    fn flushDoneBatch(self: *Loop, batch: []*Conn) bool {
         self.mutex.lock();
+        const was_empty = self.done.items.len == 0;
         self.done.appendSlice(galloc, batch) catch {
             self.mutex.unlock();
             for (batch) |conn| {
                 conn.done_queued.store(false, .release);
                 conn.releaseRef();
             }
-            return;
+            return false;
         };
         self.mutex.unlock();
+        return was_empty;
     }
     fn acquireCached(self: *Loop) ?*Item {
         if (self.item_cache_len == 0) {
@@ -3777,17 +3983,20 @@ const Loop = struct {
         if (self.done.items.len == 0) self.done.clearAndFree(galloc);
         self.mutex.unlock();
     }
-    fn queueDoneQuiet(self: *Loop, conn: *Conn) void {
-        if (conn.done_queued.swap(true, .acq_rel)) return;
+    /// Queue without waking; true = queue went 0->1.
+    fn queueDoneQuiet(self: *Loop, conn: *Conn) bool {
+        if (conn.done_queued.swap(true, .acq_rel)) return false;
         conn.retain();
         self.mutex.lock();
+        const was_empty = self.done.items.len == 0;
         self.done.append(galloc, conn) catch {
             self.mutex.unlock();
             conn.done_queued.store(false, .release);
             conn.releaseRef();
-            return;
+            return false;
         };
         self.mutex.unlock();
+        return was_empty;
     }
 };
 
@@ -3799,11 +4008,17 @@ const EPOLLRDHUP: u32 = 0x2000;
 
 fn loopEpollMod(loop: *Loop, conn: *Conn) void {
     if (builtin.os.tag != .linux) return;
+    // MOD only when EPOLLOUT arming actually flips: flush/write
+    // paths call this per response, and an unchanged MOD is a
+    // wasted syscall on the hot lane.
+    const want_out = conn.out_off < conn.out.items.len;
+    if (want_out == conn.epoll_out_armed) return;
     var ev: std.c.epoll_event = .{
-        .events = EPOLLIN | (if (conn.out_off < conn.out.items.len) EPOLLOUT else @as(u32, 0)),
+        .events = EPOLLIN | (if (want_out) EPOLLOUT else @as(u32, 0)),
         .data = .{ .ptr = @intFromPtr(conn) },
     };
-    _ = std.c.epoll_ctl(loop.epfd, 3, conn.stream.socket.handle, &ev); // MOD
+    if (std.c.epoll_ctl(loop.epfd, 3, conn.stream.socket.handle, &ev) == 0)
+        conn.epoll_out_armed = want_out;
 }
 
 /// Remove from loop ownership and destroy (owner ref released).
@@ -3814,6 +4029,7 @@ fn loopDestroy(loop: *Loop, conn: *Conn) void {
     // readable dead conn would spin level-triggered epoll.
     if (builtin.os.tag == .linux and conn.refs.load(.acquire) > 1)
         _ = std.c.epoll_ctl(loop.epfd, 2, conn.stream.socket.handle, null); // DEL
+    conn.epoll_out_armed = false;
     if (conn.loop_index >= 0) {
         const idx: usize = @intCast(conn.loop_index);
         if (idx < loop.conns.items.len and loop.conns.items[idx] == conn) {
@@ -3855,6 +4071,7 @@ fn loopDestroy(loop: *Loop, conn: *Conn) void {
 fn loopHandoff(loop: *Loop, conn: *Conn) void {
     const server = conn.server;
     _ = std.c.epoll_ctl(loop.epfd, 2, conn.stream.socket.handle, null);
+    conn.epoll_out_armed = false;
     if (conn.loop_index >= 0) {
         const idx: usize = @intCast(conn.loop_index);
         if (idx < loop.conns.items.len and loop.conns.items[idx] == conn) {
@@ -3868,15 +4085,18 @@ fn loopHandoff(loop: *Loop, conn: *Conn) void {
     // Single-thread accepts skip conn_streams (force-stop walks
     // loop.conns); a handed-off conn leaves the loop, so register
     // it or force-stop cannot shut its socket down.
-    server.streams_mutex.lock();
-    const tracked = blk: {
-        server.conn_streams.put(galloc, conn.fd(), conn.stream) catch break :blk false;
-        break :blk true;
-    };
-    server.streams_mutex.unlock();
-    if (!tracked) {
-        conn.releaseRef();
-        return;
+    if (!conn.streams_tracked) {
+        server.streams_mutex.lock();
+        const tracked = blk: {
+            server.conn_streams.put(galloc, conn.fd(), conn.stream) catch break :blk false;
+            break :blk true;
+        };
+        server.streams_mutex.unlock();
+        if (!tracked) {
+            conn.releaseRef();
+            return;
+        }
+        conn.streams_tracked = true;
     }
     const flags = std.c.fcntl(conn.stream.socket.handle, 3, @as(c_int, 0));
     if (flags >= 0) _ = std.c.fcntl(conn.stream.socket.handle, 4, flags & ~@as(c_int, 0o4000));
@@ -3922,6 +4142,7 @@ fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool 
             }
             if (n == 0) break;
             sent += @intCast(n);
+            conn.last_active_ms = serverNowMs(conn.server);
         }
         if (sent < body.len) {
             conn.out.clearRetainingCapacity();
@@ -3952,6 +4173,7 @@ fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool 
             return false;
         }
         if (n == 0) break;
+        conn.last_active_ms = serverNowMs(conn.server);
         var left: usize = @intCast(n);
         while (left > 0 and idx < iov.len) {
             if (left >= iov[idx].len) {
@@ -3993,9 +4215,13 @@ fn loopFlushOut(loop: *Loop, conn: *Conn) bool {
         }
         if (n == 0) break;
         conn.out_off += @intCast(n);
+        conn.last_active_ms = serverNowMs(conn.server);
     }
     if (conn.out_off >= conn.out.items.len) {
-        if (conn.out.capacity > 4096) conn.out.clearAndFree(galloc) else conn.out.clearRetainingCapacity();
+        // Retain up to 64KiB for the next response (idle trim
+        // tiers reclaim it); freeing past 4KiB realloc'd per
+        // large response on keep-alive connections.
+        if (conn.out.capacity > 65536) conn.out.clearAndFree(galloc) else conn.out.clearRetainingCapacity();
         conn.out_off = 0;
         loopEpollMod(loop, conn);
         return true;
@@ -4037,7 +4263,9 @@ fn loopEnsureRoom(server: *Server, conn: *Conn) bool {
     }
     const cap = server.max_body +| 128 * 1024;
     if (conn.rbuf.len >= cap) return false;
-    const new_len = @min(conn.rbuf.len * 2, cap);
+    // Geometric, min 4KiB, power of two: 256->512->1K doubling
+    // paid an alloc+copy per step on every large request.
+    const new_len = @min(pow2Ceil(@max(conn.rbuf.len * 2, 4096)), cap);
     const nb = galloc.alloc(u8, new_len) catch return false;
     @memcpy(nb[0..conn.rend], conn.rbuf[0..conn.rend]);
     if (conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
@@ -4128,6 +4356,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
     var ok = true;
     if (state == 3) {
         // respond() direct-wrote the whole response from JS thread.
+        conn.last_active_ms = serverNowMs(server);
     } else if (item.resp_flags & 24 != 0) {
         // Raw full response prebuilt by JS (bit4) or raw remainder
         // of a partial direct write (bit3): one write, no head build.
@@ -4174,6 +4403,10 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
             if (ok) {
                 conn.stream_item = item; // released by pump at final
                 loopPumpStream(loop, conn);
+                // Initial chunk may sit in out with no pump write
+                // (no JS chunk yet): flush/arm EPOLLOUT now.
+                if (conn.out_off < conn.out.items.len)
+                    _ = loopFlushOut(loop, conn);
                 noteServed(server);
                 if (close_after) conn.close_after = true;
                 return;
@@ -4290,7 +4523,7 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
         // Head-parse cache hit: identical head bytes on this
         // connection (the keep-alive fleet shape) reuse the parsed
         // offsets/flags; memcmp replaces the header scan.
-        const hr: HeadResult = if (conn.pc_head.items.len == head_end and head_end > 0 and
+        var hr: HeadResult = if (conn.pc_head.items.len == head_end and head_end > 0 and
             std.mem.eql(u8, conn.pc_head.items, buf[0..head_end]))
         .{
             .method = @constCast(buf[conn.pc_method_off .. conn.pc_method_off + conn.pc_method_len]),
@@ -4302,6 +4535,8 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             .chunked = conn.pc_flags & 2 != 0,
             .upgrade_ws = conn.pc_flags & 4 != 0,
             .expect_continue = conn.pc_flags & 8 != 0,
+            .has_auth = conn.pc_flags & 16 != 0,
+            .has_cookie = conn.pc_flags & 32 != 0,
             .head_owned = false,
         } else blk: {
             const parsed = parseHead(@constCast(buf[0..head_end]), false) catch {
@@ -4327,7 +4562,9 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     conn.pc_flags = (if (parsed.keep_alive) @as(u8, 1) else 0) |
                         (if (parsed.chunked) @as(u8, 2) else 0) |
                         (if (parsed.upgrade_ws) @as(u8, 4) else 0) |
-                        (if (parsed.expect_continue) @as(u8, 8) else 0);
+                        (if (parsed.expect_continue) @as(u8, 8) else 0) |
+                        (if (parsed.has_auth) @as(u8, 16) else 0) |
+                        (if (parsed.has_cookie) @as(u8, 32) else 0);
                 }
             }
             break :blk parsed;
@@ -4365,7 +4602,7 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                 conn.head_scan_rstart = 0;
             }
             if (conn.rbuf.len < eager_total) {
-                const nb = galloc.alloc(u8, eager_total) catch return;
+                const nb = galloc.alloc(u8, pow2Ceil(@max(eager_total, 4096))) catch return;
                 @memcpy(nb[0..conn.rend], conn.rbuf[0..conn.rend]);
                 if (conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
                 conn.rbuf = nb;
@@ -4376,11 +4613,10 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
         const body_slice = buf[head_end + 4 .. total];
         var pending_cache_route: ?*FastRoute = null;
         conn.requests += 1;
-        if (conn.requests > 10000) {
-            conn.dead = true;
-            return;
-        }
-        if (conn.requests & 63 == 0) conn.last_active_ms = serverNowMs(server);
+        conn.last_active_ms = serverNowMs(server);
+        // 10000th request served with connection: close instead
+        // of consuming and dropping the next pipelined request.
+        if (conn.requests >= 10000) hr.keep_alive = false;
         // Fast lane: prebuilt bytes, zero JS, inline writev.
         const fast_raw = server.fast_ptr.load(.acquire);
         if (fast_raw != 0) {
@@ -4414,7 +4650,7 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                 if (fmatch) |fm| {
                     const r = fm.route;
                     if (r.cache_ttl_ms > 0) {
-                        if (cacheTry(server, r, hr.method, hr.target, head_slice, hr.keep_alive, conn)) {
+                        if (cacheTry(server, r, hr.method, hr.target, head_slice, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
                             _ = r.cache_hits.fetchAdd(1, .monotonic);
                             const ok = loopWrite(loop, conn, conn.render_buf.items, &.{});
                             noteServed(server);
@@ -4447,7 +4683,8 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                         var ebuf: [1024]u8 = undefined;
                         const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
                         const ehead = prefixHead(conn, prefix, body_slice.len, hr.keep_alive, &ebuf);
-                        const ok = ehead != null and loopWrite(loop, conn, ehead.?, body_slice);
+                        const is_head_e = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                        const ok = ehead != null and loopWrite(loop, conn, ehead.?, if (is_head_e) &.{} else body_slice);
                         noteServed(server);
                         conn.rstart += total;
                         if (conn.rstart >= conn.rend) {
@@ -4545,6 +4782,19 @@ fn loopReadable(loop: *Loop, conn: *Conn) void {
         if (conn.dead) return;
     }
     if (conn.waiting != null) return; // response pending; rbuf slices live in the item
+    if (conn.stream_item != null) {
+        // Streaming: the item's head/body slice rbuf, so reading
+        // (compact/grow in loopEnsureRoom) would dangle them and
+        // swallow pipelined bytes. Pump only; read resumes once
+        // the final chunk releases the item. Level-triggered
+        // epoll refires for anything the peer sent meanwhile.
+        loopPumpStream(loop, conn);
+        if (conn.dead or conn.loopPtr() != loop) return;
+        if (conn.stream_item != null) return;
+        loopProcess(loop, conn); // pipelined bytes already buffered
+        if (conn.dead or conn.loopPtr() != loop) return;
+        if (conn.waiting != null or conn.stream_item != null) return;
+    }
     // Read once per event (level-triggered: epoll re-fires if more
     // remains), bounded so one flooding socket cannot starve others.
     var reads: u32 = 0;
@@ -4568,6 +4818,7 @@ fn loopReadable(loop: *Loop, conn: *Conn) void {
             if (conn.waiting == null and conn.stream_item == null) conn.dead = true;
             conn.close_after = true;
             _ = std.c.epoll_ctl(loop.epfd, 2, conn.stream.socket.handle, null);
+            conn.epoll_out_armed = false;
             return;
         }
         conn.rend += @intCast(n);
@@ -4658,7 +4909,20 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
     const done = &loop.done_local;
     var epoll_n: c_int = 0;
     {
-        const n = epollWaitUs(loop.epfd, &events, timeout_us);
+        // Single-thread queueDone skips the eventfd wake, so a
+        // full pass must not sleep while done work is queued.
+        var wait_us = timeout_us;
+        if (full and server.single_thread) {
+            const has_done = if (server.solo())
+                loop.done.items.len > 0
+            else blk: {
+                loop.mutex.lock();
+                defer loop.mutex.unlock();
+                break :blk loop.done.items.len > 0;
+            };
+            if (has_done) wait_us = 0;
+        }
+        const n = epollWaitUs(loop.epfd, &events, wait_us);
         epoll_n = n;
         // Retain every conn in the event batch up front: done/fresh
         // handling below may destroy a conn that also appears in
@@ -4749,7 +5013,9 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                         // for the multi-thread lanes.
                         if (!server.single_thread) {
                             server.streams_mutex.lock();
-                            server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
+                            if (server.conn_streams.put(galloc, conn.fd(), conn.stream)) {
+                                conn.streams_tracked = true;
+                            } else |_| {}
                             server.streams_mutex.unlock();
                         }
                         conn.registered = true; // peer lazy
@@ -4782,6 +5048,13 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                     if (loopFlushOut(loop, conn)) {
                         if (conn.stream_item != null) loopPumpStream(loop, conn);
                         if (conn.out_off < conn.out.items.len) _ = loopFlushOut(loop, conn);
+                        // Stream just finished with pipelined bytes
+                        // already in rbuf: no EPOLLIN will fire for
+                        // bytes the kernel no longer holds.
+                        if (conn.loopPtr() == loop and !conn.dead and
+                            conn.stream_item == null and conn.waiting == null and
+                            conn.rstart < conn.rend)
+                            loopProcess(loop, conn);
                     }
                 }
                 if (conn.loopPtr() == loop and !conn.dead and ev.events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0) {
@@ -4821,23 +5094,31 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                 {
                     loopDestroy(loop, conn); // swap-removes at i
                 } else {
-                    // Idle >500ms: drop retained per-conn buffers
-                    // so thousands of held sockets track live
-                    // state, not their historical peak (realloc
-                    // on reuse; a held socket's next request pays
-                    // one small alloc, not a resident buffer).
+                    // Idle trim tiers (see idleTrimWanted): huge
+                    // buffers at 500ms for RSS, >=8KiB at 2s, all
+                    // at 10s. Small retained buffers survive short
+                    // keep-alive gaps without realloc churn.
+                    const idle_for = now - conn.last_active_ms;
                     if (conn.waiting == null and conn.stream_item == null and
-                        now - conn.last_active_ms > 500)
+                        idle_for > 500)
                     {
-                        if (conn.out.capacity > 0 and conn.out_off >= conn.out.items.len) {
+                        if (conn.out.capacity > 0 and conn.out_off >= conn.out.items.len and
+                            idleTrimWanted(conn.out.capacity, idle_for))
+                        {
                             conn.out.clearAndFree(galloc);
                             conn.out_off = 0;
                         }
-                        if (conn.head_acc.capacity > 0) conn.head_acc.clearAndFree(galloc);
-                        if (conn.render_buf.capacity > 0) conn.render_buf.clearAndFree(galloc);
-                        if (conn.key_buf.capacity > 0) conn.key_buf.clearAndFree(galloc);
-                        if (conn.pc_head.capacity > 0) conn.pc_head.clearAndFree(galloc);
-                        if (conn.rbuf.ptr != &conn.rbuf_storage and conn.rstart >= conn.rend) {
+                        if (conn.head_acc.capacity > 0 and idleTrimWanted(conn.head_acc.capacity, idle_for))
+                            conn.head_acc.clearAndFree(galloc);
+                        if (conn.render_buf.capacity > 0 and idleTrimWanted(conn.render_buf.capacity, idle_for))
+                            conn.render_buf.clearAndFree(galloc);
+                        if (conn.key_buf.capacity > 0 and idleTrimWanted(conn.key_buf.capacity, idle_for))
+                            conn.key_buf.clearAndFree(galloc);
+                        if (conn.pc_head.capacity > 0 and idleTrimWanted(conn.pc_head.capacity, idle_for))
+                            conn.pc_head.clearAndFree(galloc);
+                        if (conn.rbuf.ptr != &conn.rbuf_storage and conn.rstart >= conn.rend and
+                            idleTrimWanted(conn.rbuf.len, idle_for))
+                        {
                             galloc.free(conn.rbuf);
                             conn.rbuf = &conn.rbuf_storage;
                             conn.rstart = 0;
@@ -4987,6 +5268,7 @@ fn ioMain(server: *Server) void {
     _ = std.c.epoll_ctl(epfd, 1, wake, &wake_ev); // EPOLL_CTL_ADD
     var idle_list: std.ArrayList(*Conn) = .empty;
     defer idle_list.deinit(galloc);
+    var last_trim_scan_ms: i64 = 0;
     var fresh: std.ArrayList(*Conn) = .empty;
     defer fresh.deinit(galloc);
     var earliest_idle_ms: i64 = std.math.maxInt(i64);
@@ -5058,10 +5340,43 @@ fn ioMain(server: *Server) void {
                 }
             }
         }
+        const now = std.Io.Clock.real.now(server.io).toMilliseconds();
+        // Idle trim tiers for worker-lane buffers (retained 8KiB
+        // rbuf, render/key/head scratch): same policy as the loop
+        // lane, scanned at most 1/s and only when some conn has
+        // been idle past the first tier.
+        if (idle_list.items.len > 0 and now - earliest_idle_ms > 500 and now - last_trim_scan_ms > 1000) {
+            last_trim_scan_ms = now;
+            for (idle_list.items) |conn| {
+                const idle_for = now - conn.last_active_ms;
+                if (idle_for <= 500) continue;
+                if (conn.rbuf.ptr != &conn.rbuf_storage and conn.rstart >= conn.rend and
+                    idleTrimWanted(conn.rbuf.len, idle_for))
+                {
+                    galloc.free(conn.rbuf);
+                    conn.rbuf = &conn.rbuf_storage;
+                    conn.rstart = 0;
+                    conn.rend = 0;
+                }
+                if (conn.head_acc.capacity > 0 and idleTrimWanted(conn.head_acc.capacity, idle_for))
+                    conn.head_acc.clearAndFree(galloc);
+                if (conn.render_buf.capacity > 0 and idleTrimWanted(conn.render_buf.capacity, idle_for))
+                    conn.render_buf.clearAndFree(galloc);
+                if (conn.key_buf.capacity > 0 and idleTrimWanted(conn.key_buf.capacity, idle_for))
+                    conn.key_buf.clearAndFree(galloc);
+                if (conn.pc_head.capacity > 0 and idleTrimWanted(conn.pc_head.capacity, idle_for))
+                    conn.pc_head.clearAndFree(galloc);
+                if (conn.out.capacity > 0 and conn.out_off >= conn.out.items.len and
+                    idleTrimWanted(conn.out.capacity, idle_for))
+                {
+                    conn.out.clearAndFree(galloc);
+                    conn.out_off = 0;
+                }
+            }
+        }
         // Idle expiry, gated on the earliest deadline: no O(n) scan
         // of thousands of idle sockets every 250ms when none can
         // possibly have expired yet.
-        const now = std.Io.Clock.real.now(server.io).toMilliseconds();
         if (now - earliest_idle_ms > @as(i64, @intCast(server.idle_ms))) {
             earliest_idle_ms = std.math.maxInt(i64);
             var i: usize = 0;
@@ -5144,7 +5459,9 @@ fn acceptorMain(server: *Server) void {
             for (batch[0..n_batch]) |conn| {
                 _ = server.active_conns.fetchAdd(1, .monotonic);
                 server.streams_mutex.lock();
-                server.conn_streams.put(galloc, conn.fd(), conn.stream) catch {};
+                if (server.conn_streams.put(galloc, conn.fd(), conn.stream)) {
+                    conn.streams_tracked = true;
+                } else |_| {}
                 server.streams_mutex.unlock();
                 conn.registered = true; // peer lazy
                 conn.last_active_ms = serverNowMs(server);
@@ -5153,6 +5470,7 @@ fn acceptorMain(server: *Server) void {
                 const loop = server.loops[li].?;
                 conn.setLoop(loop);
                 loop.mutex.lock();
+                const fresh_was_empty = loop.fresh.items.len == 0;
                 loop.fresh.append(galloc, conn) catch {
                     loop.mutex.unlock();
                     conn.setLoop(null);
@@ -5160,7 +5478,9 @@ fn acceptorMain(server: *Server) void {
                     continue;
                 };
                 loop.mutex.unlock();
-                loop.wake();
+                // Wake only on 0->1 (same argument as queueDone):
+                // a 256-conn accept batch was 256 eventfd writes.
+                if (fresh_was_empty) loop.wake();
             }
             continue;
         }
@@ -6301,18 +6621,19 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
             }
             flushLoopPending(server.loops[0].?);
         } else {
-            for (done_loops[0..n_done]) |loop| {
-                for (server.loops[0..server.loop_count], 0..) |maybe, li| {
-                    if (maybe == loop) wake_mask |= @as(u8, 1) << @intCast(li);
-                }
-            }
             // Group by loop (usually one) for queueDoneBatch.
+            // Wake only loops whose done queue went 0->nonempty.
             var gi: usize = 0;
             while (gi < n_done) {
                 var gj = gi + 1;
                 while (gj < n_done and done_loops[gj] == done_loops[gi]) gj += 1;
                 // Non-contiguous same-loop entries just form another group.
-                done_loops[gi].queueDoneBatch(done_conns[gi..gj]);
+                if (done_loops[gi].queueDoneBatch(done_conns[gi..gj])) {
+                    for (server.loops[0..server.loop_count], 0..) |maybe, li| {
+                        if (maybe == done_loops[gi])
+                            wake_mask |= @as(u8, 1) << @intCast(li);
+                    }
+                }
                 gi = gj;
             }
         }
@@ -6512,6 +6833,10 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         const body = d[off + key_len + head_len .. off + key_len + head_len + body_len];
         const vary = d[off + key_len + head_len + body_len .. off + key_len + head_len + body_len + vary_len];
         off += key_len + head_len + body_len + vary_len;
+        if (!validFastPattern(key)) {
+            installed += 1;
+            continue;
+        }
         const route = galloc.create(FastRoute) catch break;
         route.* = .{
             .head_keep = &.{},
@@ -6523,6 +6848,8 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         route.echo = route_flags & 1 != 0;
         if (route_flags & 4 != 0) route.cache_ttl_ms = ttl_ms;
         route.vary = galloc.dupe(u8, vary) catch &.{};
+        route.vary_auth = containsIgnoreCase(route.vary, "authorization");
+        route.vary_cookie = containsIgnoreCase(route.vary, "cookie");
         if (route_flags & 3 != 0) {
             // Echo/template: build only the prefix heads (length
             // printed per request); no static full responses.

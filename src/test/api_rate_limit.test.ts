@@ -126,11 +126,15 @@ describe("rateLimit cannot be expanded past its key cap by forged keys", () => {
 
   it("shares one bucket among new keys once the cap is reached", async () => {
     const api = cappedApp();
-    const req = (key: string) =>
-      api.handle(
-        new Request("http://localhost/x", { headers: { "x-forwarded-for": key } }),
-        {},
-      ).then((r) => r.status);
+    // handle() is sync-propagating (Response | Promise<Response>), so
+    // await it rather than chaining .then off the result.
+    const req = async (key: string) =>
+      (
+        await api.handle(
+          new Request("http://localhost/x", { headers: { "x-forwarded-for": key } }),
+          {},
+        )
+      ).status;
 
     // Two live keys are allowed their own buckets; the flow below reaches the
     // shared fallback via Keys past the cap, and the shared budget runs out.

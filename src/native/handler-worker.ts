@@ -43,6 +43,10 @@ self.onmessage = async (event: MessageEvent) => {
     self.postMessage({ stopped: true });
     return;
   }
+  if (stopped) {
+    self.postMessage({ stopped: true });
+    return;
+  }
   // One start only: a second message must not spawn a second
   // poll loop racing the first on the same handle.
   if (starting || impl) return;
@@ -53,7 +57,13 @@ self.onmessage = async (event: MessageEvent) => {
       throw new Error("handler worker start message is missing fields");
     }
     const mod = await import(modulePath);
-    if (stopped) return; // stop landed during import: never poll
+    if (stopped) {
+      // Stop landed during import: never poll, and answer stopped
+      // again so a parent that swapped its message handler while
+      // the import was in flight still sees the acknowledgement.
+      self.postMessage({ stopped: true });
+      return;
+    }
     const fetch = mod.fetch ?? mod.default;
     if (typeof fetch !== "function") {
       throw new Error(`handler module ${modulePath} must export fetch`);
@@ -78,6 +88,10 @@ self.onmessage = async (event: MessageEvent) => {
     });
     self.postMessage({ ready: true });
   } catch (err) {
+    if (stopped) {
+      self.postMessage({ stopped: true });
+      return;
+    }
     self.postMessage({
       ready: false,
       error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
