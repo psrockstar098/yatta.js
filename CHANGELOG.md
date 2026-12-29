@@ -6,6 +6,52 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — native audit wave (2026-12-29, pasted audit verified claim-by-claim)
+- **Use-after-free:** unread request bodies are snapshotted before
+  any mid-batch response flush can reuse the connection buffer;
+  the response buffer now starts at 256 KiB, matching the poll
+  batch.
+- **WebSocket/chunked deadlock:** the worker pool is no longer
+  clamped to 8 on the plain-HTTP lane (floor 32, cap 512, lazy
+  spawn on demand) — the 9th concurrent WebSocket no longer
+  waits forever. 12 WebSockets + 10 TLS connections proven at
+  `workers: 2`.
+- **Permanent 429 lockout:** rate-limit buckets evict when idle
+  or refilled, in Zig and the JS twin (90k unique keys tested,
+  fresh clients never denied); delimiter collisions in bucket
+  keys are gone.
+- **Auto-promotion cache:** reinstalling fast routes no longer
+  leaks the old table or wipes live response caches/counters
+  (shared refcounted cache adopted across reinstalls), and
+  safe mode no longer caches `public, max-age=0` for 60s
+  (token-parsed Cache-Control, `must-revalidate` respected).
+- **Framing/smuggling:** non-ASCII response headers no longer
+  truncate HTTP framing; bare CR/LF, unsupported or duplicated
+  Transfer-Encoding, non-`tchar` header names and missing
+  upgrade tokens are rejected; WebSocket `101` no longer carries
+  a duplicate `connection: keep-alive`.
+- **Cache poisoning:** cache keys always include the lowercased
+  Host, and responses with uncovered `Vary:` or `max-age=0` /
+  `s-maxage=0` are never stored, in both lanes.
+- **TLS/WebSocket hardening:** plaintext change-cipher-spec is
+  validated and count-capped, fragmented post-handshake
+  KeyUpdate is reassembled and keys rotate, server control
+  frames are capped at 125 bytes, `Expect: 100-continue` is
+  answered only after the body-size check, and `httpsGet`
+  rejects a `caPem` with no PEM header (it replaces system
+  roots; it does not add to them).
+- **Perf:** lazy EPOLLIN disarm removes two `epoll_ctl` syscalls
+  per dynamic request, contiguous responses take plain `send()`
+  instead of `sendmsg()`, auto-promotion no longer re-encodes
+  every dynamic GET 200, publish encodes once per topic, and
+  `malloc_trim` waits for 2s of quiet. The process-wide glibc
+  arena cap is removed (musl builds link again).
+- Verified: Zig harness 43/43 (ReleaseSafe + ReleaseFast),
+  cross-builds for Windows/macOS/musl, native tests 64/64,
+  full suite 2071 pass / 10 skip / 0 fail. Not built, named:
+  io_uring loop, nonblocking WebSocket/TLS on the epoll loop,
+  radix-trie routing, BEAT connection pooling.
+
 ### Fixed — native JS lane audit parity (2026-12-29)
 - `observability.histogram` returned `null` for large-magnitude
   values (256-byte snapshot buffer vs Zig's 1600); `inc` no longer
@@ -14,8 +60,8 @@ All notable changes to Yatta JS are documented here. The format follows
   silently dropping writes.
 - JS twins now match Zig exactly: `reliability.backoffMs` includes
   the deterministic jitter, and `jsonCount` uses a token scanner
-  (duplicate keys count per occurrence; BOM, lone surrogates and
-  invalid UTF-8 are rejected like the native scanner).
+  (duplicate object keys, BOM, lone surrogates and invalid
+  UTF-8 are rejected like the native scanner).
 - Delimiter-framed batch/event APIs (`nativeEvents.emit`,
   `nativeBatch.jobPushMany`/`eventEmitMany`/`metricIncMany`) throw
   on inputs that would silently corrupt framing (newlines, empty

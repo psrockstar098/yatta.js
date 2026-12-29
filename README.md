@@ -56,6 +56,8 @@ Each engine imports on its own: `yatta.js/api`, `yatta.js/db`, `yatta.js/auth`, 
 OAuth 2.0 + OIDC (`/oauth/*`) mounts before your routes, but only when
 configured: set `OAUTH_CLIENTS` (JSON list) or `OAUTH_ENABLED=1`.
 Details: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md).
+MCP, WebDAV, gRPC-Web, DNS-over-HTTPS and WebFinger were removed in
+1.1.0 (breaking) — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -130,7 +132,8 @@ Per-driver limits: [docs/adapters.md](docs/adapters.md) ·
 
 ## Benchmarks
 
-`GET /json` head-to-head, 20,000 requests at 100 concurrent connections.
+`GET /json` head-to-head, 100,000 requests at 100 concurrent connections
+(CI runner; laptop numbers below).
 Full method and results: [BENCHMARKS.md](BENCHMARKS.md).
 
 <!-- BENCHMARKS:START -->
@@ -180,9 +183,15 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - No PostgreSQL server adapter and no ScyllaDB; embedded drivers only.
 - DuckDB cascade deletes are not atomic; SurrealDB has no foreign keys;
   PGlite is single-connection with a slow first open.
-- Raw Bun, Hono and Elysia medians were above Yatta's on a bare `GET /json`,
-  within run-to-run spread — not separated by that benchmark. Yatta's win is
-  the full system (DB, auth, jobs, realtime) in one package.
+- Bare-route medians sit inside run-to-run spread on shared runners —
+  read the Spread column in [BENCHMARKS.md](BENCHMARKS.md) before ranking
+  anyone. On Dominic's 2-core laptop (2026-12-29, separate load client):
+  Yatta Native Fast 33,154 req/s, Native Auto 32,647, Native 31,967,
+  Raw Bun 29,741, Elysia 29,631 — the native lanes lead, the gap over
+  Raw Bun/Elysia is still inside spread. Yatta's win is the full system
+  (DB, auth, jobs, realtime) in one package.
+- 1.1.0 (native lane, protocol cut) is in the repo, not yet on npm —
+  npm still serves 1.0.6 until Dominic publishes.
 
 ## Documentation
 
@@ -190,6 +199,7 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - API Reference: [Yatta JS Reference API](https://yatta-js-reference-api-docs.octri.dev) — generated SDKs, MCP server and monitoring by [Octri](https://octri.dev)
 - DB drivers: [docs/adapters.md](docs/adapters.md) · [docs/db-comparison.md](docs/db-comparison.md)
 - Protocols: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md)
+- Native (Zig + Drak + BEAT): [docs/native.md](docs/native.md)
 - Reliability: [docs/reliability.md](docs/reliability.md)
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

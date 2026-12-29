@@ -54,7 +54,7 @@ checksum(bigBuffer);                   // FNV-1a 64 bigint
 await beatPipeline("127.0.0.1", 5555, ["SET k v", "GET k"]);
 // ["+OK", "$v"]
 
-// HTTPS with TLS in Zig (system CA verified; private CA optional):
+// HTTPS with TLS in Zig (system CA verified; caPem REPLACES system roots):
 await httpsGet("https://example.com/");
 await httpsGet("https://internal.local/", { caPem: myCaPem });
 ```
@@ -107,7 +107,7 @@ one path at a time with benchmarks. Claiming otherwise would be fake.
 |---|---|---|
 | `sha256`, `hmacSha256` | node:crypto hardware lane (fastest single call, measured) | same |
 | `sha256Many` | Zig batch, one FFI call for many hashes | per-item node:crypto |
-| `jsonCount` | Zig JSON scanner (no allocation of objects) | JSON.parse + walk |
+| `jsonCount` | Zig JSON scanner (no allocation of objects) | token scanner, same rejects (duplicate keys, BOM, bad UTF-8) |
 | `vectorScores` | Zig SIMD dot products | JS loop |
 | `checksum` | Zig FNV-1a; Drak helper proves the Drak lane | JS loop |
 | `beatPipeline` | Zig TCP client, BEAT v1 wire protocol (same port as v2) | Bun socket, identical bytes |
@@ -753,3 +753,24 @@ Phase 2 native HTTP/WebSocket server (shipped, above) → Phase 3
 vectors/uploads → Phase 4 Drak graphics pack → Phase 5 Drak
 AI/world. Each phase ships alone, fallback always works, claims
 only with measured numbers.
+
+## Audit hardening (2026-12-29)
+
+A pasted full-stack audit was verified claim-by-claim against the
+code; the real bugs were fixed and the false ones rejected with
+evidence (full list in [CHANGELOG.md](../CHANGELOG.md)). Headlines:
+unread bodies snapshot before mid-batch flush (use-after-free),
+worker pool no longer clamped to 8 (9th WebSocket deadlock),
+rate-limit buckets evict (permanent 429 lockout), auto-promotion
+reinstalls keep live caches, `public, max-age=0` is never cached,
+smuggling guards (bare CR/LF, Transfer-Encoding, header `tchar`),
+cache keys always include Host, TLS change-cipher-spec/KeyUpdate
+hardening, and two fewer `epoll_ctl` syscalls per dynamic request.
+
+Laptop check the same day (2 cores, separate load client, 100k
+requests): Native Fast 33,154 req/s, Native Auto 32,647, Native
+31,967, Raw Bun 29,741, Elysia 29,631. Scheduler + graph overhead
+0.0088 ms/op, 50k x 2KB JSON at 133,822 ops/s, peak RSS 74.7 MB.
+Still not built, named honestly: io_uring loop (VM seccomp blocks
+the probe), nonblocking WebSocket/TLS on the epoll loop, radix
+trie routing, BEAT connection pooling, AVX2 vector dispatch.
