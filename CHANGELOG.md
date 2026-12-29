@@ -6,6 +6,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — observability dashboard (2026-12-29)
+- **Issues and Logs now populate for real handler failures.**
+  `API.handle` converts a throw into a 500 response, so the observer
+  only saw a finished Response and Issues stayed empty. The router
+  now reports unrecognized failures to the observer sink
+  (`src/types/error_reporter.ts`), with stack, route and trace id.
+- **SSE stream no longer dies at ~10s on a standalone
+  `observeDashboard` mount:** mounting starts the observer
+  (idempotent) and the heartbeat is 5s, under Bun's default idle
+  timeout. Hardware sampling also runs on standalone mounts.
+- Dashboard health memory row judges RSS against system memory
+  (Bun heap % flapped down/up); requests/min shows one decimal
+  under 60/hour instead of `0/min`.
+
 ### Simplified — two lanes only (2026-12-29)
 - **Removed the separate Yatta Native Fast and Yatta Native
   Auto lanes.** There are now two lanes: **Yatta** (app API)

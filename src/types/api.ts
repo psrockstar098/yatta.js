@@ -7,6 +7,7 @@
 import path from "node:path";
 import { peerAddress } from "../func/peer";
 import { isExplicitDevelopment, isProductionLike } from "./env_mode";
+import { reportError } from "./error_reporter";
 
 // ──────────────────────────────────────────────────────────────────────────
 // Public types
@@ -1617,6 +1618,12 @@ export class API<TParams extends RouteParams = RouteParams> {
     isMounted = false,
   ): Response | Promise<Response> {
     if (this.errorHandler) {
+      // A custom handler answering an unrecognized failure still leaves
+      // an issue for the dashboard; capture dedupes if this falls
+      // through to errorResponse below.
+      if (!(error instanceof HttpError) && httpStatusOf(error) === undefined) {
+        reportError(error, ctx.req);
+      }
       try {
         const result = this.errorHandler(error, ctx);
         if (isThenable(result)) {
@@ -1627,7 +1634,7 @@ export class API<TParams extends RouteParams = RouteParams> {
                 "Error within custom onError handler:",
                 handlerErr,
               );
-              return this.errorResponse(error, isMounted);
+              return this.errorResponse(error, isMounted, ctx);
             },
           );
         }
@@ -1639,11 +1646,15 @@ export class API<TParams extends RouteParams = RouteParams> {
         );
       }
     }
-    return this.errorResponse(error, isMounted);
+    return this.errorResponse(error, isMounted, ctx);
   }
 
   /** The default error response, when no custom handler answered. */
-  private errorResponse(error: unknown, isMounted: boolean): Response {
+  private errorResponse(
+    error: unknown,
+    isMounted: boolean,
+    ctx?: Context<TParams>,
+  ): Response {
     if (isMounted) throw error;
 
     if (error instanceof HttpError) {
@@ -1669,6 +1680,10 @@ export class API<TParams extends RouteParams = RouteParams> {
     // An unrecognized error is answered with a 500 but never swallowed: a
     // handler failure that reaches nobody's eyes is undebuggable. errorLog
     // decides where the report goes; it does not change the response.
+    // The observer sink also gets it: instrument() wrapping this router
+    // only sees the finished 500 Response, so without this the dashboard
+    // Issues view never populated for the framework's own routing path.
+    reportError(error, ctx?.req);
     (this.errorLog ?? console.error)(error);
     return API.json({ error: "Internal Server Error" }, { status: 500 });
   }

@@ -28,6 +28,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { setErrorReporter } from "./error_reporter";
 
 /** Malformed % escapes must 404, not throw URIError as a 500. */
 function decodeSegment(raw: string): string {
@@ -2316,6 +2317,25 @@ export class Observer {
     this.log = new Logger(this);
     this.hardware = new HardwareEngine(this);
 
+    // Router-answered 500s report here (see error_reporter.ts):
+    // instrument() only sees the finished Response, so without this
+    // sink Issues/Logs stayed empty for real handler failures.
+    setErrorReporter((error, request) => {
+      this.errors.capture(error, { request, handled: true });
+      // Record the log line without Logger's stderr echo: the router
+      // still console.errors the original error itself.
+      this.recordLog({
+        timestamp: performance.timeOrigin + performance.now(),
+        level: "error",
+        message: error instanceof Error ? error.message : String(error),
+        traceId: this.tracer.activeTraceId,
+        spanId: this.tracer.active?.spanId,
+        context: request
+          ? { method: request.method, url: sanitizeUrlString(request.url) }
+          : {},
+      });
+    });
+
     this.router = new ObserverRouter(this, {
       basePath: config.dashboardPath || "/_yatta",
       apiKey: config.dashboardApiKey,
@@ -2491,6 +2511,9 @@ export class Observer {
 
     // Heartbeat keeps SSE streams alive through proxies that drop idle
     // connections, and lets clients distinguish "idle" from "dead".
+    // 5s, not 25s: Bun.serve's default idleTimeout is ~10s, so a
+    // standalone observeDashboard mount died with
+    // ERR_INCOMPLETE_CHUNKED_ENCODING before the first heartbeat.
     this.heartbeatTimer = setInterval(() => {
       if (this.sseSubscribers.size === 0) return;
       const bytes = new TextEncoder().encode(": hb " + Date.now() + "\n\n");
@@ -2501,7 +2524,7 @@ export class Observer {
           this.sseSubscribers.delete(controller);
         }
       }
-    }, 25_000);
+    }, 5_000);
     this.heartbeatTimer.unref?.();
 
     /*
@@ -4578,6 +4601,11 @@ export function report(error: unknown, request?: Request): void {
 }
 
 export function observeDashboard(obs: Observer = getDefaultObserver()) {
+  // Mounting the dashboard starts the observer (idempotent): a
+  // standalone mount that never called start() had no SSE heartbeat
+  // and no hardware sampling, so the stream died at Bun's ~10s idle
+  // timeout and Hardware stayed frozen.
+  obs.start();
   return async (req: Request): Promise<Response | null> => {
     return obs.router.handle(req);
   };
@@ -5869,7 +5897,7 @@ function renderApplicationConsole(observer: Observer): string {
       var slowest = (state.endpoints || []).slice().sort(function (a, b) { return b.p95Ms - a.p95Ms; })[0];
       function hs(label, val, sub) { return '<div class="card"><div class="card-b"><div class="kpi-label">' + label + '</div><div class="kpi-val" style="font-size:19px">' + val + '</div><div class="kpi-sub">' + sub + '</div></div></div>'; }
       $('#health-strip').innerHTML =
-        hs('Requests (1h)', fmtNum(tot), tot ? Math.round(tot / 60) + '/min avg' : 'no traffic yet') +
+        hs('Requests (1h)', fmtNum(tot), tot ? (tot < 60 ? (tot / 60).toFixed(1) : Math.round(tot / 60)) + '/min avg' : 'no traffic yet') +
         hs('Error Rate', '<span style="color:' + (errRate > 5 ? 'var(--rose)' : errRate > 1 ? 'var(--amber)' : 'var(--emerald)') + '">' + errRate.toFixed(2) + '%</span>', fmtNum(tot5) + ' server errors') +
         hs('Status Mix', tot ? Math.round((tot2 / tot) * 100) + '% 2xx' : '—', '<div class="mixbar" role="img" aria-label="status mix"><i style="width:' + (tot ? (tot2 / tot) * 100 : 0) + '%;background:var(--emerald)"></i><i style="width:' + (tot ? (tot4 / tot) * 100 : 0) + '%;background:var(--amber)"></i><i style="width:' + (tot ? (tot5 / tot) * 100 : 0) + '%;background:var(--rose)"></i></div>' + fmtNum(tot4) + ' 4xx · ' + fmtNum(tot5) + ' 5xx') +
         hs('Slowest Endpoint', slowest ? fmtMs(slowest.p95Ms) : '—', slowest ? esc(slowest.method + ' ' + slowest.operationId) : 'no endpoints yet') +
@@ -5943,13 +5971,16 @@ function renderApplicationConsole(observer: Observer): string {
         return '<tr><td><span style="color:' + (ok ? 'var(--accent)' : 'var(--rose)') + '">●</span> <strong>' + name + '</strong></td>' +
           '<td class="mono" style="font-size:11px">' + (ok ? 'up' : 'down') + '</td><td class="mono faint" style="font-size:11px">' + esc(detail) + '</td></tr>';
       }
-      var heapPct = hw.memory.heapTotalMb ? Math.round((hw.memory.heapUsedMb / hw.memory.heapTotalMb) * 100) : 0;
+      // Bun heapTotal ~= heapUsed, so heap % flapped down/up on a tiny
+      // heap; judge memory by RSS against total system memory, like
+      // the server-side health() indicator.
+      var heapPct = hw.memory.totalMb ? Math.round((hw.memory.rssMb / hw.memory.totalMb) * 100) : 0;
       $('#health-tbody').innerHTML =
         row('Process', true, 'uptime ' + fmtUptime(state.uptimeSeconds || 0)) +
         row('Database', !!(state.database && state.database.path), (state.database && state.database.journalMode) || 'not attached') +
         row('Cache', true, Math.round((c.hitRatio || 0) * 100) + '% hit · ' + fmtNum(c.size || 0) + ' entries') +
         row('Jobs', !(q.dead > 0), fmtNum(q.queued || 0) + ' queued · ' + fmtNum(q.dead || 0) + ' dead') +
-        row('Memory', heapPct < 90, heapPct + '% heap · rss ' + fmtNum(hw.memory.rssMb) + ' MB') +
+        row('Memory', heapPct < 95, heapPct + '% of system · rss ' + fmtNum(hw.memory.rssMb) + ' MB') +
         row('Event loop', !hw.eventLoop.isBlocked, hw.eventLoop.delayMs + ' ms delay');
     }
     function renderThroughput(buckets) {

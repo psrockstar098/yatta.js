@@ -1006,3 +1006,28 @@ describe("observeDashboard handler", () => {
     expect(html).toContain('id="rt-redact"');
   });
 });
+
+describe("router-answered 500s reach Issues and Logs", () => {
+  it("captures a handler throw that API.handle converts to a 500", async () => {
+    const { createAPI } = await import("../types/api");
+    const observer = new Observer({ service: "test-500", environment: "development" });
+    const api = createAPI("/api");
+    api.get("/boom", () => {
+      throw new Error("kaboom-500");
+    });
+    const handler = observer.instrument((req) => api.handle(req, {}));
+    const res = await handler(new Request("http://x/api/boom"));
+    expect(res.status).toBe(500);
+
+    const issues = [...observer.errors.issues.values()];
+    expect(issues.length).toBe(1);
+    expect(issues[0]!.message).toBe("kaboom-500");
+    expect(issues[0]!.count).toBe(1);
+    expect(observer.logs.all().some((l) => l.level === "error" && l.message === "kaboom-500")).toBe(true);
+
+    const dash = observeDashboard(observer);
+    const body = await (await dash(new Request("http://x/_yatta/api/errors")))!.json() as any;
+    expect(body.stats.total).toBe(1);
+    expect(body.issues[0].message).toBe("kaboom-500");
+  });
+});
