@@ -7,11 +7,20 @@ All notable changes to Yatta JS are documented here. The format follows
 ## [1.1.0]
 
 ### Changed — worker runtime tuning from laptop benchmarks (2026-12-29)
-- **Low-core default topology is now 1 CPU + 1 IO** on hosts with
-  <=2 cores (was 1+2; benchmarks hardcoded 2+2). A 2-core laptop
-  sweep measured 1+1 at 128,491 ops/s vs 111,465 for 2+2 —
-  extra threads fight the main thread for cores. Explicit
-  `cpuWorkers`/`ioWorkers` still override.
+- **Low-core default topology is now 2 CPU + 1 IO** on exactly
+  2-core hosts (1+1 on 1 core). Two laptop sweeps bracketed it:
+  before the scheduler fix 1+1 won (128,491 vs 111,465 ops/s for
+  2+2); after it, 2+1 won (194,539 vs 146,163 for 1+1) — the
+  runtime became worker-parallelism bound. `src/main.ts` no
+  longer hardcodes 2+2. Explicit `cpuWorkers`/`ioWorkers`
+  still override (IO-heavy fleets may prefer `ioWorkers: 2`).
+- Deep-backlog dispatch batches grow to 128 tasks (was 64),
+  cutting postMessage hops for burst JSON workloads.
+- Native dynamic lane: minor-GC cadence default tightened
+  (`YATTA_NATIVE_GC_BATCHES` 4000 -> 1000) to cut RSS held by
+  dead JS objects; `bench:comparison` adds a labeled
+  Yatta Native Auto (autoFastRoutes) entry, and
+  `tbenchmark` rotates topology order over two rounds.
 - **One shared deadline timer** replaces per-task `setTimeout`
   in the scheduler; sync subsystem handlers reply in the same
   worker turn with no promise hop. Burst dispatch measured

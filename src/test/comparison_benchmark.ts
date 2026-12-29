@@ -106,6 +106,27 @@ async function startYattaNativeFast(port: number): Promise<Server> {
   };
 }
 
+/**
+ * Native dynamic handler + autoFastRoutes: the identical public
+ * GET 200 promotes to Zig after 3 hits, so this measures the
+ * zero-JS lane a real app gets by opting in — labeled, because
+ * it is not the pure dynamic workload above.
+ */
+async function startYattaNativeAuto(port: number): Promise<Server> {
+  const { nativeServe } = await import("../native/server");
+  const server = nativeServe({
+    port,
+    hostname: "127.0.0.1",
+    autoFastRoutes: true,
+    fetch: () => Response.json(PAYLOAD),
+  } as any);
+  return {
+    name: "Yatta Native Auto",
+    url: `http://127.0.0.1:${port}/json`,
+    close: () => server.stop(true),
+  };
+}
+
 async function startExpress(port: number): Promise<Server> {
   const { default: express } = await import("express");
   const app = express();
@@ -168,6 +189,7 @@ const STARTERS: Record<string, (port: number) => Promise<Server>> = {
   yatta: startYatta,
   "yatta-native": startYattaNative,
   "yatta-native-fast": startYattaNativeFast,
+  "yatta-native-auto": startYattaNativeAuto,
   raw: startRawBun,
   hono: startHono,
   elysia: startElysia,

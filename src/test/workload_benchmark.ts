@@ -102,7 +102,7 @@ async function runSuite() {
     "=========================================================================\n",
   );
 
-  const runtime = new FrameworkRuntime(); // default topology (1+1 on <=2 cores)
+  const runtime = new FrameworkRuntime(); // default topology (2 CPU + 1 IO on 2 cores)
   await runtime.start();
 
   const ioGraph = await runtime.registerSubsystem({
@@ -122,6 +122,12 @@ async function runSuite() {
   // Warmup: JIT + worker pools at steady state before measuring.
   await Promise.all(
     Array.from({ length: 2_000 }, () => runtime.execute(ioGraph, "fastPing", null)),
+  );
+  // Warm the JSON clone path too, or the 1k tier measures JIT.
+  await Promise.all(
+    Array.from({ length: 2_000 }, (_, i) =>
+      runtime.execute(ioGraph, "jsonPayload", { ...SAMPLE_PAYLOAD, id: i }),
+    ),
   );
   Bun.gc(true);
 

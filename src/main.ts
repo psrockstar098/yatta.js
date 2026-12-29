@@ -47,8 +47,11 @@ const clusterId = isCluster ? rawClusterId : "0";
 const isLeader = !isCluster || clusterId === "0";
 
 export const runtime = createRuntime({
-  cpuWorkers: isCluster ? 1 : 2,
-  ioWorkers: isCluster ? 1 : 2,
+  // Cluster child: 1+1 (the cluster provides parallelism).
+  // Otherwise the scheduler's hardware topology decides
+  // (2 cores = 2 CPU + 1 IO; see core_runtime/scheduler.ts) —
+  // hardcoding 2+2 here oversubscribed 2-core hosts.
+  ...(isCluster ? { cpuWorkers: 1, ioWorkers: 1 } : {}),
   silent: !isLeader,
   // Fail any task that outlives this, so no promise is pinned in memory forever.
   taskTimeoutMs: 30_000,

@@ -527,7 +527,10 @@ export class NativeServerImpl implements NativeServer {
   // Minor-GC cadence in dispatch batches (0 = never): request
   // churn grows the JSC heap to a high-water mark; periodic minor
   // GC keeps RSS nearer live work at a small pause cost.
-  private gcBatches = Number(process.env.YATTA_NATIVE_GC_BATCHES ?? 4000) || 0;
+  // 1000, not 4000: at 4000 batches of 64-256 the dynamic lane
+  // held ~250k-1M dead JS objects before a minor GC — most of
+  // its ~50MB RSS vs ~36MB fast lane (Google Studio audit).
+  private gcBatches = Number(process.env.YATTA_NATIVE_GC_BATCHES ?? 1000) || 0;
   // Pointer-dispatch descriptors: 512 x 96 bytes, reused per batch.
   private descBuf = new Uint8Array(0);
   private desc32 = new Uint32Array(0);

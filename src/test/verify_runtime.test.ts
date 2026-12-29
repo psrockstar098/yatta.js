@@ -20,12 +20,12 @@ describe("Worker Runtime Verification", () => {
     expect(topology.cpuWorkers).toBeGreaterThanOrEqual(1);
     expect(topology.ioWorkers).toBeGreaterThanOrEqual(1);
 
-    // If <=2 cores: 1 CPU + 1 IO (2 total). Oversubscribing a
-    // 2-core host measured ~13% slower on Dominic's laptop sweep.
-    if (topology.cpuCores <= 2) {
-      expect(topology.cpuWorkers).toBe(1);
+    // Exactly 2 cores: 2 CPU + 1 IO — after the scheduler fix the
+    // laptop sweep put 2+1 first (194,539 ops/s vs 1+1 146,163).
+    if (topology.cpuCores === 2) {
+      expect(topology.cpuWorkers).toBe(2);
       expect(topology.ioWorkers).toBe(1);
-      expect(topology.totalWorkers).toBe(2);
+      expect(topology.totalWorkers).toBe(3);
     }
   });
 

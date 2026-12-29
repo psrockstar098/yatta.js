@@ -358,13 +358,19 @@ export class HardwareAwareScheduler {
 
   public computeTopology(options?: SchedulerOptions): HardwareTopology {
     const cores = navigator.hardwareConcurrency || 2;
+    // Low-core hosts: exactly 2 cores = 2 CPU + 1 IO; 1 core = 1 + 1.
+    // Dominic's 2-core laptop, after the scheduler-overhead fix
+    // (76us -> 8.3us): topology sweep 2+1 = 194,539 ops/s,
+    // 2+2 = 184,813, 1+2 = 182,366, 1+1 = 146,163. The faster
+    // scheduler flipped the optimum: the runtime is now
+    // worker-parallelism bound, and CPU-pool tasks (micro-compute,
+    // JSON transforms registered as cpu) need both cores. Caveat:
+    // the sweep ran configs in fixed order, so tbenchmark now
+    // rotates order over two rounds to confirm on the laptop.
+    // IO-heavy fleets can still pass ioWorkers: 2 explicitly.
     const cpuWorkers =
       nonNegInt("cpuWorkers", options?.cpuWorkers) ??
-      (cores <= 2 ? 1 : Math.max(1, Math.floor(cores * 0.35)));
-    // Low-core hosts (2-vCPU containers/laptops): 1 CPU + 1 IO.
-    // Dominic's 2-core laptop sweep: 1+1 = 128,491 ops/s vs the old
-    // oversubscribed pools (1+2 default, 2+2 in benches) at
-    // 111,465 ops/s — extra threads fight the main thread for cores.
+      (cores === 2 ? 2 : cores < 2 ? 1 : Math.max(1, Math.floor(cores * 0.35)));
     const ioWorkers =
       nonNegInt("ioWorkers", options?.ioWorkers) ??
       (cores <= 2 ? 1 : Math.min(16, Math.floor(cores * 0.8)));
@@ -1107,7 +1113,10 @@ export class HardwareAwareScheduler {
       worker.queue.length > 0
     ) {
       const availableSlots = worker.maxConcurrency - worker.activeTasks;
-      const targetBatch = worker.queue.length > 256 ? 64 : 32;
+      // Deep backlog (burst of 2KB JSON tasks): bigger batches cut
+      // postMessage hops; clone cost per task is unchanged.
+      const targetBatch =
+        worker.queue.length > 1024 ? 128 : worker.queue.length > 256 ? 64 : 32;
       const batch = worker.queue.shiftBatch(
         Math.min(targetBatch, availableSlots, worker.queue.length),
       );

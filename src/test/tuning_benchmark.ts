@@ -30,7 +30,7 @@ async function testTopology(
 
   // Warmup + GC so topology order doesn't measure JIT state.
   await Promise.all(
-    Array.from({ length: 1_000 }, () => runtime.execute(ioGraph, "fastPing", null)),
+    Array.from({ length: 5_000 }, () => runtime.execute(ioGraph, "fastPing", null)),
   );
   Bun.gc(true);
   const latencies: number[] = [];
@@ -64,7 +64,7 @@ async function runTuningSuite() {
 
   // 1. TOPOLOGY MATRIX (10,000 Tasks)
   console.log(
-    "[1] Hardware Topology Matrix Sweep (10,000 tasks on 2 physical cores):",
+    `[1] Hardware Topology Matrix Sweep (10,000 tasks, ${navigator.hardwareConcurrency} cores, 2 rounds rotated order, median):`,
   );
   console.log(
     "| Configuration | Threads | Duration  | Throughput (ops/s) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |",
@@ -80,8 +80,24 @@ async function runTuningSuite() {
     { cpu: 2, io: 2 },
   ];
 
+  // Fixed order measures warmup/thermal state, not topology
+  // (the first sweep's ranking inverted after a scheduler fix).
+  // Two rounds, second reversed; report the median ops/s.
+  const runs = new Map<string, Awaited<ReturnType<typeof testTopology>>[]>();
+  for (const order of [configs, [...configs].reverse()]) {
+    for (const c of order) {
+      const res = await testTopology(c.cpu, c.io, 10_000);
+      const key = `${c.cpu}+${c.io}`;
+      runs.set(key, [...(runs.get(key) ?? []), res]);
+      console.log(`  round ${key}: ${res.ops} ops/s`);
+    }
+  }
   for (const c of configs) {
-    const res = await testTopology(c.cpu, c.io, 10_000);
+    const list = runs.get(`${c.cpu}+${c.io}`)!;
+    const sorted = [...list].sort(
+      (a, b) => Number(a.ops.replace(/,/g, "")) - Number(b.ops.replace(/,/g, "")),
+    );
+    const res = sorted[Math.floor(sorted.length / 2)]!;
     console.log(
       `| ${res.config.padEnd(13)} | ${res.threads.toString().padStart(7)} | ${res.duration.padStart(9)} | ${res.ops.padStart(18)} | ${res.p50.padStart(8)} | ${res.p95.padStart(8)} | ${res.p99.padStart(8)} | ${res.max.padStart(8)} |`,
     );
