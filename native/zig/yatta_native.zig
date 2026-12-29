@@ -1865,13 +1865,27 @@ fn buildCacheKey(route: *FastRoute, method: []const u8, target: []const u8, head
     out.appendSlice(galloc, method) catch {};
     out.append(galloc, ' ') catch {};
     out.appendSlice(galloc, target) catch {};
+    out.append(galloc, 0) catch {};
+    out.appendSlice(galloc, headValue(head, "host")) catch {};
     if (route.vary.len > 0) {
         var it = std.mem.splitScalar(u8, route.vary, ',');
         while (it.next()) |name| {
             const nm = std.mem.trim(u8, name, " \t");
             if (nm.len == 0) continue;
-            out.append(galloc, 0) catch {};
-            out.appendSlice(galloc, headValue(head, nm)) catch {};
+            // All occurrences: repeated vary headers must not
+            // collapse to the first value in the key.
+            var hit = std.mem.splitSequence(u8, head, "\r\n");
+            _ = hit.next();
+            var any = false;
+            while (hit.next()) |line| {
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), nm)) {
+                    out.append(galloc, 0) catch {};
+                    out.appendSlice(galloc, std.mem.trim(u8, line[colon + 1 ..], " \t")) catch {};
+                    any = true;
+                }
+            }
+            if (!any) out.append(galloc, 0) catch {};
         }
     }
 }
@@ -2509,6 +2523,7 @@ const Conn = struct {
     registered: bool = false,
     streams_tracked: bool = false, // present in server.conn_streams
     epoll_out_armed: bool = false, // EPOLLOUT currently registered
+    epoll_in_armed: bool = true, // EPOLLIN currently registered
     handshaked: bool = false,
     last_active_ms: i64 = 0,
     // Epoll-loop lane state (Linux plain HTTP only).
@@ -2984,18 +2999,13 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
                 if (std.ascii.eqlIgnoreCase(name, "expect")) {
                     expect_continue = std.ascii.eqlIgnoreCase(value, "100-continue");
                 } else if (std.ascii.eqlIgnoreCase(name, "cookie")) {
-                    // First occurrence decides (matches headValue).
-                    if (!seen_cookie) {
-                        seen_cookie = true;
-                        has_cookie = value.len > 0;
-                    }
+                    seen_cookie = true;
+                    if (value.len > 0) has_cookie = true;
                 }
             },
             13 => if (std.ascii.eqlIgnoreCase(name, "authorization")) {
-                if (!seen_auth) {
-                    seen_auth = true;
-                    has_auth = value.len > 0;
-                }
+                seen_auth = true;
+                if (value.len > 0) has_auth = true;
             },
             else => {},
         }
@@ -4012,13 +4022,19 @@ fn loopEpollMod(loop: *Loop, conn: *Conn) void {
     // paths call this per response, and an unchanged MOD is a
     // wasted syscall on the hot lane.
     const want_out = conn.out_off < conn.out.items.len;
-    if (want_out == conn.epoll_out_armed) return;
+    // While a handler/stream owns the conn, readable pipelined
+    // bytes (or HUP) would refire level-triggered EPOLLIN forever
+    // and spin the loop at 100% CPU: disarm IN until done.
+    const want_in = conn.waiting == null and conn.stream_item == null;
+    if (want_out == conn.epoll_out_armed and want_in == conn.epoll_in_armed) return;
     var ev: std.c.epoll_event = .{
-        .events = EPOLLIN | (if (want_out) EPOLLOUT else @as(u32, 0)),
+        .events = (if (want_in) EPOLLIN else @as(u32, 0)) | (if (want_out) EPOLLOUT else @as(u32, 0)),
         .data = .{ .ptr = @intFromPtr(conn) },
     };
-    if (std.c.epoll_ctl(loop.epfd, 3, conn.stream.socket.handle, &ev) == 0)
+    if (std.c.epoll_ctl(loop.epfd, 3, conn.stream.socket.handle, &ev) == 0) {
         conn.epoll_out_armed = want_out;
+        conn.epoll_in_armed = want_in;
+    }
 }
 
 /// Remove from loop ownership and destroy (owner ref released).
@@ -4324,6 +4340,7 @@ fn loopPumpStream(loop: *Loop, conn: *Conn) void {
                 return;
             };
             conn.stream_item = null;
+            loopEpollMod(loop, conn); // re-arm EPOLLIN
             server.inflightClearItem(item);
             server.releaseItem(item);
             wrote = true;
@@ -4345,6 +4362,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
     const state = item.resp_state.load(.acquire);
     if (state == 0 or state == 4) return; // spurious/claimed; respond re-queues
     conn.waiting = null;
+    loopEpollMod(loop, conn); // re-arm EPOLLIN
     if (state == 2) { // aborted (force stop)
         server.inflightClearItem(item);
         loop.releaseDeferred(item);
@@ -4402,6 +4420,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
             }
             if (ok) {
                 conn.stream_item = item; // released by pump at final
+                loopEpollMod(loop, conn);
                 loopPumpStream(loop, conn);
                 // Initial chunk may sit in out with no pump write
                 // (no JS chunk yet): flush/arm EPOLLOUT now.
@@ -4769,6 +4788,7 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             conn.rend = 0;
         }
         conn.waiting = item;
+        loopEpollMod(loop, conn); // disarm EPOLLIN while in flight
         server.publishItem(item);
         loopEnqueue(loop, item);
         return; // one in-flight per connection (HTTP/1.1 order)
@@ -6843,13 +6863,27 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
             .head_close = &.{},
             .body = galloc.dupe(u8, body) catch &.{},
         };
+        // 1xx/204/304 must not carry a body or content-length:
+        // drop it at install so every lane stays framed.
+        if (status < 200 or status == 204 or status == 304) {
+            galloc.free(route.body);
+            route.body = &.{};
+        }
         route.pattern = galloc.dupe(u8, key) catch &.{};
         route.template = route_flags & 2 != 0;
         route.echo = route_flags & 1 != 0;
         if (route_flags & 4 != 0) route.cache_ttl_ms = ttl_ms;
         route.vary = galloc.dupe(u8, vary) catch &.{};
-        route.vary_auth = containsIgnoreCase(route.vary, "authorization");
-        route.vary_cookie = containsIgnoreCase(route.vary, "cookie");
+        // Exact tokens only: "x-cookie" must not count as varying
+        // on Cookie (that bypassed the credential cache guard).
+        {
+            var vit = std.mem.splitScalar(u8, route.vary, ',');
+            while (vit.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t");
+                if (std.ascii.eqlIgnoreCase(t, "authorization")) route.vary_auth = true;
+                if (std.ascii.eqlIgnoreCase(t, "cookie")) route.vary_cookie = true;
+            }
+        }
         if (route_flags & 3 != 0) {
             // Echo/template: build only the prefix heads (length
             // printed per request); no static full responses.
@@ -6878,8 +6912,10 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
                         buf.appendSlice(galloc, hd) catch {};
                         if (!std.mem.endsWith(u8, hd, "\r\n")) buf.appendSlice(galloc, "\r\n") catch {};
                     }
-                    buf.print(galloc, "content-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
-                        blen, if (close) "close" else "keep-alive",
+                    if (!(st < 200 or st == 204 or st == 304))
+                        buf.print(galloc, "content-length: {d}\r\n", .{blen}) catch {};
+                    buf.print(galloc, "connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                        if (close) "close" else "keep-alive",
                     }) catch {};
                     return buf.toOwnedSlice(galloc) catch &.{};
                 }
@@ -6918,7 +6954,7 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         // OOM dupes installed empty pattern/body/vary: fail the
         // whole install and keep the old table instead.
         if ((key.len > 0 and route.pattern.len == 0) or
-            (body.len > 0 and route.body.len == 0) or
+            (body.len > 0 and route.body.len == 0 and !(status < 200 or status == 204 or status == 304)) or
             (vary.len > 0 and route.vary.len == 0) or
             route.head_keep.len == 0)
         {

@@ -6,6 +6,20 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — native audit wave 3 (2026-12-29)
+- Epoll: EPOLLIN disarms while a handler/stream owns the conn
+  (pipelined bytes/HUP no longer spin the loop at 100% CPU).
+- Response cache: vary matching is exact-token (`x-cookie` no
+  longer bypasses the Cookie guard), credential flags scan every
+  occurrence, cache keys include Host and all vary values.
+- Fast routes: 1xx/204/304 drop body + content-length at install.
+- JS lane: async non-Response answers 500 (was a hang), one bad
+  batch item cannot poison siblings/flush state, stream pump
+  stops on terminal chunk errors and splits >1MiB chunks,
+  respBuf alignment, option range checks (port wrap), topic
+  sets freed when empty, encode cache never retains
+  values/payloads/heads.
+
 ### Improved — full-code speed/scale pass (2026-12-29)
 - Zig engine: worker/TLS conns retain an 8KiB read buffer and
   large reads go direct into the destination (no 256-byte

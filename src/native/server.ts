@@ -650,7 +650,8 @@ export class NativeServerImpl implements NativeServer {
     set.add(ws);
   }
   topicLeave(topic: string, ws: NativeWebSocketImpl): void {
-    this.topics.get(topic)?.delete(ws);
+    const set = this.topics.get(topic);
+    if (set) { set.delete(ws); if (set.size === 0) this.topics.delete(topic); }
   }
   topicPublish(topic: string, data: any, exclude: NativeWebSocketImpl): number {
     const subs = this.topics.get(topic);
@@ -859,7 +860,7 @@ export class NativeServerImpl implements NativeServer {
         const peer = flags & 16 ? prevPeer : this.decodeCached(buf.subarray(cOff, cOff + cLen), "peer");
         prevTarget = target;
         prevPeer = peer;
-        prevParsed = this.handleHttp(
+        try { prevParsed = this.handleHttp(
           u32[w + 1]!,
           u32[w + 2]!,
           flags,
@@ -869,7 +870,7 @@ export class NativeServerImpl implements NativeServer {
           flags & 4 ? null : buf.subarray(headOff, headOff + headLen),
           bodyLen > 0 ? buf.subarray(bodyOff, bodyOff + bodyLen) : EMPTY_BODY,
           flags & 4 ? prevParsed : null,
-        );
+        ); } catch (err) { logError("[native-server:dispatch]", err); try { this.queueResponse(u32[w+1]!, u32[w+2]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {} }
       } else {
         const id = BigInt(u32[w + 1]!) + (BigInt(u32[w + 2]!) << 32n);
         this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
@@ -922,7 +923,7 @@ export class NativeServerImpl implements NativeServer {
         const peer = flags & 16 ? prevPeer : this.decodeCached(sliceAt(off, 2), "peer");
         prevTarget = target;
         prevPeer = peer;
-        prevParsed = this.handleHttp(
+        try { prevParsed = this.handleHttp(
           d32[off / 4 + 2]!,
           d32[off / 4 + 3]!,
           flags,
@@ -932,7 +933,7 @@ export class NativeServerImpl implements NativeServer {
           flags & 4 ? null : sliceAt(off, 3),
           sliceAt(off, 4),
           flags & 4 ? prevParsed : null,
-        );
+        ); } catch (err) { logError("[native-server:dispatch]", err); try { this.queueResponse(d32[off/4+2]!, d32[off/4+3]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {} }
       } else {
         const id = BigInt(d32[off / 4 + 2]!) + (BigInt(d32[off / 4 + 3]!) << 32n);
         this.handleWsEvent(kind, flags, id, sliceAt(off, 4));
@@ -1198,7 +1199,7 @@ export class NativeServerImpl implements NativeServer {
       }
     }
     const status = res.status;
-    const peeked = (globalThis as any).Bun?.peek?.((res as any).bytes());
+    let peeked: any; try { peeked = (globalThis as any).Bun?.peek?.((res as any).bytes()); } catch { return false; }
     if (peeked instanceof Uint8Array) {
       this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive, isHead);
     } else if (peeked && typeof peeked.then === "function") {
@@ -1389,7 +1390,15 @@ export class NativeServerImpl implements NativeServer {
       this.queueResponse(idLo, idHi, 404, "content-type: text/plain", encoder.encode("not found"), 0);
       return;
     }
-    if (!this.inlineFinish(idLo, idHi, res, keepAlive, isHead)) this.sendResponse(idLo, idHi, res, keepAlive, isHead);
+    // Async handlers (and error handlers) can resolve to a
+    // non-Response: answer 500 instead of hanging the client.
+    if (!(res instanceof Response)) res = this.errorResponse(new Error("fetch handler returned a non-Response value"));
+    try {
+      if (!this.inlineFinish(idLo, idHi, res, keepAlive, isHead)) this.sendResponse(idLo, idHi, res, keepAlive, isHead);
+    } catch (err) {
+      logError("[native-server:finish]", err);
+      try { this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
+    }
   }
 
   private singleHeadCache = new Map<string, string>();
@@ -1637,14 +1646,20 @@ export class NativeServerImpl implements NativeServer {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.length > 0) {
-          // -4: bounded chunk queue full. Backpressure: pause
-          // reading the stream until the worker drains, instead
-          // of buffering without limit in native memory.
-          while (
-            this.running &&
-            this.lib.yatta_server_chunk(this.handle, id, value, BigInt(value.length), 0) === -4
-          ) {
-            await new Promise((r) => setTimeout(r, 1));
+          // Split oversized chunks (Zig caps at 16MiB; a bigger
+          // chunk would -4 forever) and stop on terminal rc
+          // (-2 client gone / -3): reading an infinite generator
+          // for a dead client leaks forever.
+          for (let o = 0; o < value.length; o += 1048576) {
+            const part = value.subarray(o, Math.min(value.length, o + 1048576));
+            let rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
+            let wait = 1;
+            while (this.running && rc === -4) {
+              await new Promise((r) => setTimeout(r, wait));
+              wait = Math.min(wait * 2, 50);
+              rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
+            }
+            if (rc !== 0) { try { await reader.cancel(); } catch {} return; }
           }
         }
       }
@@ -1702,7 +1717,7 @@ export class NativeServerImpl implements NativeServer {
       const headBytes = this.respHeadBytes(head);
       const maxBody = text.length * 3;
       const recMax = 20 + headBytes.length + maxBody;
-      if (this.respLen + recMax > this.respBuf.length) {
+      if (this.respLen + recMax + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recMax > this.respBuf.length) {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
@@ -1730,7 +1745,7 @@ export class NativeServerImpl implements NativeServer {
     const last = this.lastRaw;
     if (cacheable && !isHead && last && last.status === status && last.head === head && last.text === text && last.keepAlive === keepAlive) {
       const recMax2 = 20 + last.bytes.length;
-      if (this.respLen + recMax2 > this.respBuf.length) {
+      if (this.respLen + recMax2 + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recMax2 > this.respBuf.length) {
           const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2));
@@ -1761,7 +1776,7 @@ export class NativeServerImpl implements NativeServer {
     const guessHeadLen = parts.pre.length + digits(text.length) + parts.post.length;
     const maxBody = text.length * 3;
     const recMax = 20 + guessHeadLen + 8 + maxBody;
-    if (this.respLen + recMax > this.respBuf.length) {
+    if (this.respLen + recMax + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recMax > this.respBuf.length) {
         const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax));
@@ -2155,6 +2170,16 @@ function defaultWorkerCount(): number {
  * mode). Same handler either way; `server.native` tells the truth.
  */
 export function nativeServe(opts: NativeServeOptions): NativeServer {
+  // Range-check before FFI: u16/u32 wrap would silently bind a
+  // different port or size than asked.
+  if (opts.port !== undefined && (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535))
+    throw new Error("port must be an integer between 0 and 65535");
+  if (opts.workers !== undefined && (!Number.isInteger(opts.workers) || opts.workers < 1 || opts.workers > 1024))
+    throw new Error("workers must be an integer between 1 and 1024");
+  if (opts.idleTimeout !== undefined && (!Number.isFinite(opts.idleTimeout) || opts.idleTimeout < 0 || opts.idleTimeout > 86400))
+    throw new Error("idleTimeout must be between 0 and 86400 seconds");
+  if (opts.maxRequestBodySize !== undefined && (!Number.isSafeInteger(opts.maxRequestBodySize) || opts.maxRequestBodySize < 0))
+    throw new Error("maxRequestBodySize must be a non-negative safe integer");
   const mode = opts.native ?? (process.env.YATTA_NATIVE === "off" ? "off" : "auto");
   const handlerWorkers = opts.handlerWorkers ?? 0;
   if (

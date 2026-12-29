@@ -590,6 +590,11 @@ const encCache = new Map<string, [Uint8Array, bigint]>();
 function enc(s: string): Uint8Array {
   return encPair(s)[0];
 }
+/** Values/payloads/heads may carry secrets: never retain them
+ *  in the encode cache. */
+function encFresh(s: string): Uint8Array {
+  return encoder.encode(s);
+}
 /** Encoded bytes + cached BigInt length (BigInt() per FFI call adds up). */
 function encPair(s: string): [Uint8Array, bigint] {
   let hit = encCache.get(s);
@@ -687,7 +692,7 @@ export const nativeCache = {
   set(key: string, value: string, ttlMs = 0): void {
     const lib = loadZig(false);
     if (lib) {
-      const k = enc(key), v = enc(value);
+      const k = enc(key), v = encFresh(value);
       lib.yatta_cache_set(k, BigInt(k.length), v, BigInt(v.length), BigInt(ttlMs), nowMs());
       return;
     }
@@ -737,7 +742,7 @@ export const nativeJobs = {
   push(runAtMs: number, payload: string): number {
     const lib = loadZig(false);
     if (lib) {
-      const p = enc(payload);
+      const p = encFresh(payload);
       return Number(lib.yatta_job_push(BigInt(runAtMs), p, BigInt(p.length)));
     }
     const id = jsNextJob++;
@@ -777,7 +782,7 @@ export const nativeEvents = {
   emit(topic: string, payload: string): number {
     const lib = loadZig(false);
     if (lib) {
-      const t = enc(topic), p = enc(payload);
+      const t = enc(topic), p = encFresh(payload);
       return Number(lib.yatta_event_emit(t, BigInt(t.length), p, BigInt(p.length)));
     }
     const seq = jsNextSeq++;
@@ -911,7 +916,7 @@ export function httpParse(head: string): {
 } | null {
   const lib = loadZig(false);
   if (lib) {
-    const h = enc(head);
+    const h = encFresh(head);
     const out = out64k;
     const len = lib.yatta_http_parse(h, BigInt(h.length), out, BigInt(out.length));
     if (len < 0n) return null;
@@ -1069,7 +1074,7 @@ export const nativeBatch = {
   jobPushMany(runAtMs: number, payloads: string[]): number {
     const lib = loadZig(false);
     if (lib) {
-      const p = enc(payloads.join("\n"));
+      const p = encFresh(payloads.join("\n"));
       return Number(lib.yatta_job_push_many(BigInt(runAtMs), p, BigInt(p.length)));
     }
     for (const payload of payloads) nativeJobs.push(runAtMs, payload);
@@ -1078,7 +1083,7 @@ export const nativeBatch = {
   eventEmitMany(events: [string, string][]): number {
     const lib = loadZig(false);
     if (lib) {
-      const l = enc(events.map(([t, p]) => `${t}\t${p}`).join("\n"));
+      const l = encFresh(events.map(([t, p]) => `${t}\t${p}`).join("\n"));
       return Number(lib.yatta_event_emit_many(l, BigInt(l.length)));
     }
     let seq = -1;

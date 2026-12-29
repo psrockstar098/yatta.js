@@ -686,6 +686,47 @@ describe("native server", () => {
     }
   });
 
+  test("audit wave 3: vary x-cookie, dup credential, fast 204, async non-Response, port wrap", async () => {
+    expect(() => nativeServe({ port: 65536, fetch: () => new Response("x") } as any)).toThrow(/port/);
+    let hits = 0;
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      fastRoutes: {
+        "GET /vary-x": { cache: { ttlMs: 60_000, varyHeaders: ["x-cookie"] } },
+        "GET /fast-204": { status: 204, body: "HELLO" },
+      },
+      async fetch(req: Request) {
+        const path = new URL(req.url).pathname;
+        if (path === "/bad-async") return "not-a-response" as any;
+        hits++;
+        return Response.json({ hit: hits, cookie: req.headers.get("cookie") });
+      },
+    } as any);
+    try {
+      const a = await fetch(`http://127.0.0.1:${server.port}/vary-x`, { headers: { cookie: "s=alice", "x-cookie": "1" } });
+      expect((await a.json()).cookie).toBe("s=alice");
+      const b = await fetch(`http://127.0.0.1:${server.port}/vary-x`, { headers: { cookie: "s=bob", "x-cookie": "1" } });
+      expect((await b.json()).cookie).toBe("s=bob"); // not Alice's cached response
+      const bad = await fetch(`http://127.0.0.1:${server.port}/bad-async`);
+      expect(bad.status).toBe(500);
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write("GET /fast-204 HTTP/1.1\r\nHost: x\r\n\r\nGET /vary-x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        });
+        let data = "";
+        sock.on("data", (c) => (data += c.toString()));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("timeout")), 5000);
+      });
+      expect(raw).toContain("204");
+      expect(raw).not.toContain("HELLO");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("HEAD/204/304 keep-alive framing stays aligned (raw socket)", async () => {
     const server = nativeServe({
       port: 0,
