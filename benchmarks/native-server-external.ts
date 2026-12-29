@@ -44,7 +44,19 @@ if (mode === "server") {
                 "POST /echo": { echo: true },
               },
             }
-          : {}),
+          : lane === "shape"
+            ? {
+                fastRoutes: {
+                  "GET /hello": {
+                    jsonShape: { ok: true, path: "{{path}}", n: 42 },
+                    validate: { query: { q: { type: "string", max: 64 } } },
+                  },
+                  "POST /echo": { echo: true },
+                },
+              }
+            : lane === "auto"
+              ? { autoFastRoutes: { after: 2, ttlMs: 600_000 }, fastRoutes: { "POST /echo": { echo: true } } }
+              : {}),
     fetch(req: Request) {
       const url = new URL(req.url);
       if (url.pathname === "/echo") return req.text().then((b) => new Response(b));

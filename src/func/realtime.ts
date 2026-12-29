@@ -101,6 +101,18 @@ export function defaultRealtimeJoinAllowed(
 }
 
 export const realtime = createRealtime<{ userId: string }>({
+  /*
+   * Default inbound rate limit for the shipped /realtime endpoint:
+   * 100 messages per client per 10s window; past that the engine
+   * closes the socket with code 1008. Without this, one signed-in
+   * client could flood the echo handler (and every topic it joined)
+   * as fast as it could send. Apps with chattier legitimate traffic
+   * should build their own createRealtime({ rateLimit: ... }) with a
+   * budget that fits, instead of removing the limit. (WebSocket
+   * messages only — SSE is server-to-client and has nothing to cap.)
+   */
+  rateLimit: { messages: 100, windowMs: 10_000 },
+
   authorize: {
     join: (client, topic) =>
       defaultRealtimeJoinAllowed(client.data.userId, topic),

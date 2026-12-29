@@ -53,10 +53,9 @@ built in, no extra services to run.
 
 Each engine imports on its own: `yatta.js/api`, `yatta.js/db`, `yatta.js/auth`, …
 
-Wire protocols mount before your routes: gRPC-Web (`/grpc-web`), WebDAV
-(`/dav`, session required by default), DNS-over-HTTPS (`/dns-query`),
-WebFinger, OAuth 2.0 + OIDC (`/oauth/*`), MCP (`/mcp`, off by default —
-set `MCP_ENABLED=1`). Details: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md).
+OAuth 2.0 + OIDC (`/oauth/*`) mounts before your routes, but only when
+configured: set `OAUTH_CLIENTS` (JSON list) or `OAUTH_ENABLED=1`.
+Details: [docs/protocols-1.0.5.md](docs/protocols-1.0.5.md).
 
 ## Quick Start
 

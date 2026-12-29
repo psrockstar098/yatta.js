@@ -21,12 +21,27 @@ function tokenRequest() {
 }
 
 describe("default router OAuth wiring", () => {
-  it("limits /oauth/token to 5 requests per minute per client", async () => {
-    const statuses: number[] = [];
-    for (let i = 0; i < 7; i++) {
-      statuses.push((await routers(tokenRequest(), fakeServer)).status);
+  // The OAuth mount is off unless OAUTH_CLIENTS is non-empty or
+  // OAUTH_ENABLED=1; enable it for the limiter proof and restore.
+  async function withOAuthEnabled<T>(fn: () => Promise<T>): Promise<T> {
+    const saved = process.env.OAUTH_ENABLED;
+    process.env.OAUTH_ENABLED = "1";
+    try {
+      return await fn();
+    } finally {
+      if (saved === undefined) delete process.env.OAUTH_ENABLED;
+      else process.env.OAUTH_ENABLED = saved;
     }
-    expect(statuses.slice(0, 5)).toEqual([401, 401, 401, 401, 401]);
-    expect(statuses.slice(5)).toEqual([429, 429]);
+  }
+
+  it("limits /oauth/token to 5 requests per minute per client", async () => {
+    await withOAuthEnabled(async () => {
+      const statuses: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        statuses.push((await routers(tokenRequest(), fakeServer)).status);
+      }
+      expect(statuses.slice(0, 5)).toEqual([401, 401, 401, 401, 401]);
+      expect(statuses.slice(5)).toEqual([429, 429]);
+    });
   });
 });

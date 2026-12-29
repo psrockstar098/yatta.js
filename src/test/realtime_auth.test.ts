@@ -165,4 +165,13 @@ describe("default realtime export requires a session", () => {
     // Don't leave the stream open: it would hold the test process.
     await (res as Response).body?.cancel();
   });
+
+  it("ships a default inbound rate limit", () => {
+    // The shipped /realtime endpoint must not accept unbounded
+    // messages from one client; func/realtime.ts sets the budget.
+    expect((realtime as any).config.rateLimit).toEqual({
+      messages: 100,
+      windowMs: 10_000,
+    });
+  });
 });

@@ -6,6 +6,19 @@ declare module "../types/storage" {
   }
 }
 
+/*
+ * Safe default: with no `authorize` callback and no
+ * `publicReads: true`, the /storage mount serves nothing publicly —
+ * the explorer UI and direct GET /storage/files/<key> reads answer
+ * 403, while signed URLs (storage.sign(key) / disk.signedUrl(key))
+ * keep working because the signature is the credential.
+ *
+ * To open it up, pick one:
+ *   publicReads: true   acknowledge that file reads are public
+ *                       (the explorer stays closed), or
+ *   authorize: (ctx) => ...   decide per action/key (also unlocks
+ *                       the explorer, list, upload, delete, sign).
+ */
 export const storage = createStorage({
   default: "local",
   disks: {

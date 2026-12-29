@@ -25,6 +25,46 @@ import { availableParallelism } from "node:os";
 import { pathToFileURL } from "node:url";
 import { zigServerSymbols } from "./index";
 
+export type FastRouteFieldType =
+  | "string"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "uuid";
+
+export interface FastRouteFieldRule {
+  /** Default "string". number/integer/boolean/uuid parse strictly;
+   *  boolean accepts true/false/1/0 (case-insensitive). */
+  type?: FastRouteFieldType;
+  /** Missing field → 400. Present-but-empty still type-checks. */
+  required?: boolean;
+  /** Numeric bound for number/integer; length bound for string. */
+  min?: number;
+  max?: number;
+  /** Allowed values (compared as strings). */
+  enum?: string[];
+}
+
+export interface FastRouteValidate {
+  params?: Record<string, FastRouteFieldRule>;
+  query?: Record<string, FastRouteFieldRule>;
+  headers?: Record<string, FastRouteFieldRule>;
+  /** Fields of a JSON object request body. */
+  body?: Record<string, FastRouteFieldRule>;
+}
+
+export interface FastRouteRateLimit {
+  /** Token bucket size (burst). Must be finite and >= 1. */
+  capacity: number;
+  /** Tokens refilled per second. Must be finite and >= 0
+   *  (0 = fixed quota, never refills). */
+  refillPerSec: number;
+  /** Bucket identity: "ip" (default, peer address) or a header
+   *  name (case-insensitive, e.g. "x-api-key"); a missing/empty
+   *  header shares one "global" bucket for the route. */
+  key?: "ip" | (string & {});
+}
+
 export interface FastRouteResponse {
   status?: number;
   headers?: Record<string, string>;
@@ -50,6 +90,39 @@ export interface FastRouteResponse {
    * Opt-in only — use for cacheable dynamic routes.
    */
   cache?: { ttlMs: number; varyHeaders?: string[] };
+  /**
+   * Request validation checked before the route is served (in
+   * Zig on the native lane, in JS on the Bun fallback): a bad
+   * request gets `400 {"error":"validation failed","issues":
+   * [{"source","name","message"}, ...]}` and never reaches the
+   * template/cache/static body or your handler. `body` rules
+   * read fields of a JSON object body.
+   */
+  validate?: FastRouteValidate;
+  /**
+   * Token-bucket rate limit checked before validation and
+   * before the route is served (in Zig on the native lane, in
+   * JS on the Bun fallback): over the limit gets
+   * `429 {"error":"rate_limited"}` and never reaches the
+   * template/cache/static body or your handler. One bucket per
+   * route pattern + identity (peer IP by default, or the `key`
+   * header value). Bad capacity/refillPerSec/key throws at
+   * startup.
+   */
+  rateLimit?: FastRouteRateLimit;
+  /**
+   * JSON response shape with placeholder strings, compiled to a
+   * template internally (wins over `template`):
+   * `{ id: "{{params.id:number}}", q: "{{query.q}}",
+   *    ua: "{{headers.user-agent}}", raw: "{{body}}" }`.
+   * `:number`/`:integer`/`:boolean` render unquoted (canonical
+   * value, or `null` when missing/invalid); plain placeholders
+   * render as JSON-escaped strings; `{{body}}` (or `:json`)
+   * embeds the raw request body. Placeholders inside longer
+   * strings interpolate as escaped string content. Content-Type
+   * defaults to application/json.
+   */
+  jsonShape?: unknown;
 }
 
 export interface NativeServeOptions {
@@ -63,6 +136,19 @@ export interface NativeServeOptions {
    * checked in JS first (template rendered / cache held in JS).
    */
   fastRoutes?: Record<string, FastRouteResponse>;
+  /**
+   * Auto-promote hot exact routes to Zig fast routes: after
+   * `after` identical (status + head + body) sync/async GET 200
+   * responses with no query string, no auth/cookie request
+   * headers, and no Set-Cookie/private/no-store response, the
+   * exact route is served from Zig (zero JS) until `ttlMs`
+   * expires, then your handler runs again and can re-promote.
+   * Bodies over 64KiB, streaming, credentialed, and
+   * pattern-shaped paths are never promoted. `true` =
+   * `{ after: 3, ttlMs: 60_000, maxRoutes: 128 }`. Native lane
+   * only (no-op on Bun fallback and with handlerWorkers).
+   */
+  autoFastRoutes?: boolean | { after?: number; ttlMs?: number; maxRoutes?: number };
   port?: number;
   hostname?: string;
   fetch: (req: Request, server: NativeServer) => Response | Promise<Response> | undefined;
@@ -154,6 +240,14 @@ export interface NativeServer {
   publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number;
   subscriberCount(topic: string): number;
   stats(): string | null;
+}
+
+/** Per-request autoFastRoutes observation context: created in
+ *  handleHttp only for promotable-shaped requests (exact GET,
+ *  no query, no credential headers) and threaded through the
+ *  response choke points; null everywhere else. */
+interface AutoObserveCtx {
+  key: string; // "GET /path"
 }
 
 const encoder = new TextEncoder();
@@ -440,6 +534,17 @@ export class NativeServerImpl implements NativeServer {
   private pointerDispatch = false;
   private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
   private upgrades = new WeakMap<Request, PendingUpgrade>();
+  // autoFastRoutes state (null config = off). Candidates hold
+  // only a hash + repeat count; the promoting response itself
+  // supplies the stored head/body copy.
+  private autoCfg: { after: number; ttlMs: number; maxRoutes: number } | null = null;
+  private autoCandidates = new Map<string, { hash: string; count: number }>();
+  private autoPromoted = new Map<
+    string,
+    { route: FastRouteResponse; bytes: number; timer: ReturnType<typeof setTimeout> }
+  >();
+  private autoPromotedBytes = 0;
+  private autoInstalling = false;
   private sockets = new Map<bigint, NativeWebSocketImpl>();
   private topics = new Map<string, Set<NativeWebSocketImpl>>();
   // Responses serialize straight into one reusable buffer (u32
@@ -516,6 +621,13 @@ export class NativeServerImpl implements NativeServer {
     this.pointerDispatch =
       (opts.pointerDispatch ?? process.env.YATTA_NATIVE_POINTER_DISPATCH === "1") &&
       !opts.handlerWorkers;
+    // Handler workers each own an impl over one shared Zig table:
+    // promotion from several threads would race table reinstalls,
+    // so autoFastRoutes is main-lane only.
+    this.autoCfg =
+      !opts._workerLane && typeof lib.yatta_server_set_fast_routes === "function"
+        ? normalizeAutoFastRoutes(opts.autoFastRoutes)
+        : null;
     if (this.pointerDispatch) {
       try {
         this.ptrToArrayBuffer = require("bun:ffi").toArrayBuffer;
@@ -597,6 +709,10 @@ export class NativeServerImpl implements NativeServer {
     if (!this.running) return;
     this.running = false;
     this.stopping = true;
+    for (const entry of this.autoPromoted.values()) clearTimeout(entry.timer);
+    this.autoPromoted.clear();
+    this.autoPromotedBytes = 0;
+    this.autoCandidates.clear();
     this.onStop?.();
     this.onStop = undefined;
     const threads = this.handlerWorkerThreads;
@@ -1141,6 +1257,7 @@ export class NativeServerImpl implements NativeServer {
     if (isUpgrade) {
       (req as any).__yattaUpgrade = { id: BigInt(idLo) + (BigInt(idHi) << 32n), data: undefined, key: wsKey, peer } satisfies PendingUpgrade;
     }
+    const autoCtx = this.autoObserveCtx(method, target, isUpgrade, cached.headers);
     if (this.prof) this.prof.reqMs += performance.now() - profT0;
     const profT1 = this.prof ? performance.now() : 0;
     let maybe: Response | Promise<Response> | undefined;
@@ -1163,19 +1280,19 @@ export class NativeServerImpl implements NativeServer {
     if (maybe !== undefined && !(maybe instanceof Response)) {
       this.asyncPending++;
       (maybe as Promise<Response>).then(
-        (res) => { this.asyncPending--; this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0, method === "HEAD"); },
+        (res) => { this.asyncPending--; this.finishHttp(idLo, idHi, isUpgrade, req, peer, res, (flags & 32) !== 0, method === "HEAD", autoCtx); },
         (err) => {
           this.asyncPending--;
-          this.finishHttp(idLo, idHi, isUpgrade, req, peer, this.errorResponse(err), (flags & 32) !== 0, method === "HEAD");
+          this.finishHttp(idLo, idHi, isUpgrade, req, peer, this.errorResponse(err), (flags & 32) !== 0, method === "HEAD", autoCtx);
         },
       );
       if (this.prof) this.prof.finishMs += performance.now() - profT2;
       return cached!;
     }
     if (!isUpgrade && maybe) {
-      if (!this.inlineFinish(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD"))
-        this.sendResponse(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD");
-    } else this.finishHttp(idLo, idHi, isUpgrade, req, peer, maybe, (flags & 32) !== 0, method === "HEAD");
+      if (!this.inlineFinish(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD", autoCtx))
+        this.sendResponse(idLo, idHi, maybe, (flags & 32) !== 0, method === "HEAD", autoCtx);
+    } else this.finishHttp(idLo, idHi, isUpgrade, req, peer, maybe, (flags & 32) !== 0, method === "HEAD", autoCtx);
     if (this.prof) this.prof.finishMs += performance.now() - profT2;
     return cached!;
   }
@@ -1193,7 +1310,7 @@ export class NativeServerImpl implements NativeServer {
   // non-SSE body buffers whole here exactly as the old text()
   // lane did. Declared-length/stream-mark headers make hcount 2+,
   // so those shapes never reach this lane.
-  private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean, isHead = false): boolean {
+  private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean, isHead = false, autoCtx: AutoObserveCtx | null = null): boolean {
     if (!this.rawOk || typeof (res as any).bytes !== "function") return false;
     // No-body statuses: never buffer a stream just to discard it.
     if (res.status === 204 || res.status === 304 || (res.status >= 100 && res.status < 200))
@@ -1221,13 +1338,13 @@ export class NativeServerImpl implements NativeServer {
     const status = res.status;
     let peeked: any; try { peeked = (globalThis as any).Bun?.peek?.((res as any).bytes()); } catch { return false; }
     if (peeked instanceof Uint8Array) {
-      this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive, isHead);
+      this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive, isHead, autoCtx);
     } else if (peeked && typeof peeked.then === "function") {
       this.asyncPending++;
       void (peeked as Promise<Uint8Array>).then(
         (bytes) => {
           this.asyncPending--;
-          this.queueResponseBytes(idLo, idHi, status, head, bytes, keepAlive, isHead);
+          this.queueResponseBytes(idLo, idHi, status, head, bytes, keepAlive, isHead, autoCtx);
         },
         (err) => {
           this.asyncPending--;
@@ -1236,7 +1353,7 @@ export class NativeServerImpl implements NativeServer {
         },
       );
     } else {
-      this.queueResponseBytes(idLo, idHi, status, head, EMPTY_BODY, keepAlive, isHead);
+      this.queueResponseBytes(idLo, idHi, status, head, EMPTY_BODY, keepAlive, isHead, autoCtx);
     }
     return true;
   }
@@ -1282,11 +1399,11 @@ export class NativeServerImpl implements NativeServer {
     if (cacheable) this.lastRawParts = { status, head, keepAlive, parts };
     return parts;
   }
-  private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false, isHead = false): void {
+  private queueResponseBytes(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, keepAlive = false, isHead = false, autoCtx: AutoObserveCtx | null = null): void {
     if (!this.rawOk) {
       // Classic lane: Zig suppresses HEAD/no-body bodies itself and
       // needs body.len for the HEAD content-length.
-      this.queueResponse(idLo, idHi, status, head, body, 0);
+      this.queueResponse(idLo, idHi, status, head, body, 0, autoCtx);
       return;
     }
     // Raw lane writes bytes verbatim: 204/304/1xx must carry no
@@ -1306,7 +1423,7 @@ export class NativeServerImpl implements NativeServer {
         if (this.respLen + recLen + 3 > this.respBuf.length) {
           if (this.respCount > 0) this.flushResponses();
           if (4 + recLen + 3 > this.respBuf.length) {
-            const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
+            const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recLen + 3) + 3) & ~3);
             grown.set(this.respBuf.subarray(0, this.respLen));
             this.respBuf = grown;
             this.resp32 = new Uint32Array(grown.buffer);
@@ -1321,6 +1438,7 @@ export class NativeServerImpl implements NativeServer {
         this.respLen = (off + recLen + 3) & ~3;
         this.respCount += 1;
         this.afterQueue();
+        if (autoCtx) this.observeAuto(autoCtx, status, head, body);
         return;
       }
     }
@@ -1338,7 +1456,7 @@ export class NativeServerImpl implements NativeServer {
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recLen + 3 > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
+        const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recLen + 3) + 3) & ~3);
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
@@ -1372,6 +1490,7 @@ export class NativeServerImpl implements NativeServer {
     }
     this.respCount += 1;
     this.afterQueue();
+    if (autoCtx) this.observeAuto(autoCtx, status, head, body);
   }
 
   private finishHttp(
@@ -1383,6 +1502,7 @@ export class NativeServerImpl implements NativeServer {
     res: Response | undefined,
     keepAlive = false,
     isHead = false,
+    autoCtx: AutoObserveCtx | null = null,
   ): void {
     const upgrade = isUpgrade ? this.upgrades.get(req) : undefined;
     if (upgrade) {
@@ -1414,7 +1534,7 @@ export class NativeServerImpl implements NativeServer {
     // non-Response: answer 500 instead of hanging the client.
     if (!(res instanceof Response)) res = this.errorResponse(new Error("fetch handler returned a non-Response value"));
     try {
-      if (!this.inlineFinish(idLo, idHi, res, keepAlive, isHead)) this.sendResponse(idLo, idHi, res, keepAlive, isHead);
+      if (!this.inlineFinish(idLo, idHi, res, keepAlive, isHead, autoCtx)) this.sendResponse(idLo, idHi, res, keepAlive, isHead, autoCtx);
     } catch (err) {
       logError("[native-server:finish]", err);
       try { this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
@@ -1429,7 +1549,7 @@ export class NativeServerImpl implements NativeServer {
   private lastCt: string | null = null;
   private lastCtText = false;
 
-  private sendResponse(idLo: number, idHi: number, res: Response, keepAlive = false, isHead = false): void {
+  private sendResponse(idLo: number, idHi: number, res: Response, keepAlive = false, isHead = false, autoCtx: AutoObserveCtx | null = null): void {
     // Fast path: single content-type header (Response.json/text),
     // the overwhelmingly common shape. headers.count is a Bun
     // extension; fall through to forEach when unavailable.
@@ -1452,7 +1572,7 @@ export class NativeServerImpl implements NativeServer {
             this.lastSingleCtOk = false;
           }
         }
-        this.sendResponseBody(idLo, idHi, res, head, ct ?? "", 0, false, keepAlive, isHead);
+        this.sendResponseBody(idLo, idHi, res, head, ct ?? "", 0, false, keepAlive, isHead, autoCtx);
         return;
       }
     }
@@ -1494,7 +1614,7 @@ export class NativeServerImpl implements NativeServer {
     } else {
       head = headLines.join("\r\n");
     }
-    this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive, isHead);
+    this.sendResponseBody(idLo, idHi, res, head, contentType, declared, streamMark, keepAlive, isHead, autoCtx);
   }
 
   // HEAD response head with the declared content-length and no
@@ -1517,7 +1637,7 @@ export class NativeServerImpl implements NativeServer {
       if (this.respLen + recLen + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recLen + 3 > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
+          const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recLen + 3) + 3) & ~3);
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1557,6 +1677,7 @@ export class NativeServerImpl implements NativeServer {
     streamMark: boolean,
     keepAlive = false,
     isHead = false,
+    autoCtx: AutoObserveCtx | null = null,
   ): void {
     const ctLower = contentType.toLowerCase();
     const wantStream =
@@ -1587,7 +1708,7 @@ export class NativeServerImpl implements NativeServer {
       if (isHead && declared > 0) {
         this.queueHeadOnly(idLo, idHi, res.status, head, declared, keepAlive);
       } else {
-        this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 0);
+        this.queueResponse(idLo, idHi, res.status, head, new Uint8Array(0), 0, autoCtx);
       }
       return;
     }
@@ -1609,14 +1730,14 @@ export class NativeServerImpl implements NativeServer {
         const peeked = (globalThis as any).Bun?.peek?.(res.text());
         if (typeof peeked === "string") {
           if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-          this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive, isHead);
+          this.queueResponseText(idLo, idHi, status, head, peeked, keepAlive, isHead, autoCtx);
         } else {
           this.asyncPending++;
           void (peeked as Promise<string>).then(
             (text) => {
               this.asyncPending--;
               if (this.prof) this.prof.textWallMs += performance.now() - textT0;
-              this.queueResponseText(idLo, idHi, status, head, text, keepAlive, isHead);
+              this.queueResponseText(idLo, idHi, status, head, text, keepAlive, isHead, autoCtx);
             },
             (err) => {
               this.asyncPending--;
@@ -1629,13 +1750,13 @@ export class NativeServerImpl implements NativeServer {
         const status = res.status;
         const peeked = (globalThis as any).Bun?.peek?.(res.arrayBuffer());
         if (peeked instanceof ArrayBuffer) {
-          this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(peeked), keepAlive, isHead);
+          this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(peeked), keepAlive, isHead, autoCtx);
         } else {
           this.asyncPending++;
           void (peeked as Promise<ArrayBuffer>).then(
             (ab) => {
               this.asyncPending--;
-              this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(ab), keepAlive, isHead);
+              this.queueResponseBytes(idLo, idHi, status, head, new Uint8Array(ab), keepAlive, isHead, autoCtx);
             },
             (err) => {
               this.asyncPending--;
@@ -1697,13 +1818,13 @@ export class NativeServerImpl implements NativeServer {
     }
   }
 
-  private queueResponse(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, flags: number): void {
+  private queueResponse(idLo: number, idHi: number, status: number, head: string, body: Uint8Array, flags: number, autoCtx: AutoObserveCtx | null = null): void {
     const headBytes = this.respHeadBytes(head);
     const recLen = 20 + headBytes.length + body.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recLen + 3 > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recLen + 3));
+        const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recLen + 3) + 3) & ~3);
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
@@ -1718,6 +1839,9 @@ export class NativeServerImpl implements NativeServer {
     this.respLen = (off + recLen + 3) & ~3;
     this.respCount += 1;
     this.afterQueue();
+    // Stream-start records (flags 1) never carry a ctx: only
+    // whole buffered bodies are promotion candidates.
+    if (autoCtx && flags === 0) this.observeAuto(autoCtx, status, head, body);
   }
 
   private rawHeadCache = new Map<string, { pre: string; post: string }>();
@@ -1729,7 +1853,7 @@ export class NativeServerImpl implements NativeServer {
   // the split head/body for encryption and cache routes store
   // head/body separately, so those lanes keep the classic path.
   private rawOk = false;
-  private queueResponseText(idLo: number, idHi: number, status: number, head: string, text: string, keepAlive = false, isHead = false): void {
+  private queueResponseText(idLo: number, idHi: number, status: number, head: string, text: string, keepAlive = false, isHead = false, autoCtx: AutoObserveCtx | null = null): void {
     if (this.rawOk && (status === 204 || status === 304 || (status >= 100 && status < 200))) {
       this.queueResponse(idLo, idHi, status, head, EMPTY_BODY, 0);
       return;
@@ -1741,7 +1865,7 @@ export class NativeServerImpl implements NativeServer {
       if (this.respLen + recMax + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recMax + 3 > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax + 3));
+          const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recMax + 3) + 3) & ~3);
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1757,6 +1881,8 @@ export class NativeServerImpl implements NativeServer {
       this.respLen = (bodyOff + written + 3) & ~3;
       this.respCount += 1;
       this.afterQueue();
+      if (autoCtx && status === 200 && text.length <= 65536)
+        this.observeAuto(autoCtx, status, head, encoder.encode(text));
       return;
     }
     // Repeated identical response (health/JSON fleets): copy the
@@ -1769,7 +1895,7 @@ export class NativeServerImpl implements NativeServer {
       if (this.respLen + recMax2 + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recMax2 + 3 > this.respBuf.length) {
-          const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax2 + 3));
+          const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recMax2 + 3) + 3) & ~3);
           grown.set(this.respBuf.subarray(0, this.respLen));
           this.respBuf = grown;
           this.resp32 = new Uint32Array(grown.buffer);
@@ -1783,6 +1909,8 @@ export class NativeServerImpl implements NativeServer {
       this.respLen = (off2 + 20 + last.bytes.length + 3) & ~3;
       this.respCount += 1;
       this.afterQueue();
+      if (autoCtx && status === 200 && text.length <= 65536)
+        this.observeAuto(autoCtx, status, head, encoder.encode(text));
       return;
     }
     // Prebuild the full HTTP response (head+body contiguous) so
@@ -1800,7 +1928,7 @@ export class NativeServerImpl implements NativeServer {
     if (this.respLen + recMax + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recMax + 3 > this.respBuf.length) {
-        const grown = new Uint8Array(Math.max(this.respBuf.length * 2, 4 + recMax + 3));
+        const grown = new Uint8Array((Math.max(this.respBuf.length * 2, 4 + recMax + 3) + 3) & ~3);
         grown.set(this.respBuf.subarray(0, this.respLen));
         this.respBuf = grown;
         this.resp32 = new Uint32Array(grown.buffer);
@@ -1836,6 +1964,141 @@ export class NativeServerImpl implements NativeServer {
     }
     this.respCount += 1;
     this.afterQueue();
+    if (autoCtx && status === 200 && text.length <= 65536)
+      this.observeAuto(autoCtx, status, head, encoder.encode(text));
+  }
+
+  // -- autoFastRoutes --
+  /** Promotable request shape only: exact GET path, no query,
+   *  no credential headers, not already an explicit/promoted
+   *  fast route, and no pattern-shaped segment (a promoted
+   *  "/users/:id" key would match other paths in Zig). */
+  private autoObserveCtx(
+    method: string,
+    target: string,
+    isUpgrade: boolean,
+    headers: Record<string, string>,
+  ): AutoObserveCtx | null {
+    if (!this.autoCfg || method !== "GET" || isUpgrade) return null;
+    if (
+      !target.startsWith("/") ||
+      target.includes("?") ||
+      target.includes("#") ||
+      /[\s\u0000-\u001f\u007f]/.test(target)
+    )
+      return null;
+    if (
+      headers["authorization"] !== undefined ||
+      headers["cookie"] !== undefined ||
+      headers["proxy-authorization"] !== undefined ||
+      headers["x-api-key"] !== undefined
+    )
+      return null;
+    const key = `GET ${target}`;
+    if (this.opts.fastRoutes?.[key] || this.autoPromoted.has(key)) return null;
+    for (const seg of target.split("/"))
+      if (seg.startsWith(":") || seg === "*") return null;
+    return { key };
+  }
+
+  /** Count identical buffered 200s; on the Nth, promote the
+   *  exact route into the Zig table (merged with explicit
+   *  fastRoutes) for ttlMs. Called synchronously from the
+   *  queue choke points after the response is queued, so the
+   *  promoting response itself is never delayed or altered. */
+  private observeAuto(ctx: AutoObserveCtx, status: number, head: string, body: Uint8Array): void {
+    const cfg = this.autoCfg;
+    if (!cfg || this.autoInstalling || !this.running || this.stopping) return;
+    if (status !== 200 || body.length > 65536 || head.length > 8192) return;
+    const lower = head.toLowerCase();
+    if (
+      lower.includes("set-cookie:") ||
+      lower.includes("text/event-stream") ||
+      /(?:^|\r\n)cache-control:[^\r\n]*(?:private|no-store|no-cache)/.test(lower) ||
+      /(?:^|\r\n)vary:/.test(lower)
+    )
+      return;
+    if (this.autoPromoted.has(ctx.key)) return;
+    const hash = createHash("sha256")
+      .update(`${status}\0${head}\0`)
+      .update(body)
+      .digest("hex");
+    const prev = this.autoCandidates.get(ctx.key);
+    const count = prev && prev.hash === hash ? prev.count + 1 : 1;
+    this.autoCandidates.delete(ctx.key); // refresh LRU position
+    this.autoCandidates.set(ctx.key, { hash, count });
+    const candCap = Math.min(4096, Math.max(64, cfg.maxRoutes * 8));
+    while (this.autoCandidates.size > candCap) {
+      const oldest = this.autoCandidates.keys().next().value;
+      if (oldest === undefined) break;
+      this.autoCandidates.delete(oldest);
+    }
+    if (count < cfg.after) return;
+    if (this.autoPromoted.size >= cfg.maxRoutes) return; // candidate stays; a later hit promotes after an expiry
+    const bytes = head.length + body.length;
+    if (this.autoPromotedBytes + bytes > 16 * 1024 * 1024) return;
+    const headers: Record<string, string> = {};
+    for (const line of head.split("\r\n")) {
+      const i = line.indexOf(":");
+      if (i <= 0) continue;
+      const name = line.slice(0, i).trim().toLowerCase();
+      const value = line.slice(i + 1).trim();
+      headers[name] = headers[name] ? `${headers[name]}, ${value}` : value;
+    }
+    const timer = setTimeout(() => this.expireAuto(ctx.key), cfg.ttlMs);
+    (timer as any).unref?.();
+    this.autoPromoted.set(ctx.key, {
+      route: { status, headers, body: body.slice() },
+      bytes,
+      timer,
+    });
+    this.autoPromotedBytes += bytes;
+    this.autoCandidates.delete(ctx.key);
+    if (!this.reinstallAuto()) {
+      // Table unchanged in Zig: roll back and require a fresh
+      // run of identical responses before retrying.
+      clearTimeout(timer);
+      this.autoPromoted.delete(ctx.key);
+      this.autoPromotedBytes -= bytes;
+      this.autoCandidates.set(ctx.key, { hash, count: 0 });
+    }
+  }
+
+  private expireAuto(key: string): void {
+    const entry = this.autoPromoted.get(key);
+    if (!entry) return;
+    this.autoPromoted.delete(key);
+    this.autoPromotedBytes -= entry.bytes;
+    this.autoCandidates.delete(key); // re-promotion needs a fresh N
+    if (!this.running || this.stopping) return;
+    if (!this.reinstallAuto()) {
+      // Zig still holds the promoted route; keep the entry and
+      // retry the expiry reinstall shortly instead of claiming
+      // the route expired while it is still served from Zig.
+      const timer = setTimeout(() => this.expireAuto(key), 1000);
+      (timer as any).unref?.();
+      entry.timer = timer;
+      this.autoPromoted.set(key, entry);
+      this.autoPromotedBytes += entry.bytes;
+    }
+  }
+
+  /** Reinstall explicit fastRoutes + currently promoted routes.
+   *  Reentrancy-guarded; failure leaves the Zig table as it was. */
+  private reinstallAuto(): boolean {
+    if (this.autoInstalling) return false;
+    this.autoInstalling = true;
+    try {
+      const merged: Record<string, FastRouteResponse> = { ...(this.opts.fastRoutes ?? {}) };
+      for (const [key, entry] of this.autoPromoted) merged[key] = entry.route;
+      installFastRoutes(this.lib, this.handle, merged);
+      return true;
+    } catch (err) {
+      logError("[native-server:auto-fast-routes]", err);
+      return false;
+    } finally {
+      this.autoInstalling = false;
+    }
   }
 
   // Queue-side flush discipline: inside dispatch the batch loop
@@ -1952,15 +2215,315 @@ class NativeWebSocketImpl implements NativeWebSocket {
   }
 }
 
+
+// -- fast-route validation + jsonShape --
+
+const VALIDATE_SOURCES = ["params", "query", "headers", "body"] as const;
+type ValidateSource = (typeof VALIDATE_SOURCES)[number];
+
+interface ValidationIssue {
+  source: string;
+  name: string;
+  message: string;
+}
+
+const FIELD_TYPES: readonly string[] = ["string", "number", "integer", "boolean", "uuid"];
+const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const INTEGER_RE = /^[+-]?\d+$/;
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Canonical typed rendering for {{number:...}} etc: the parsed
+ *  value in canonical form, or "null" when missing/invalid, so
+ *  the surrounding JSON stays valid either way. */
+function canonicalTyped(kind: "number" | "integer" | "boolean", value: string): string {
+  const v = value.trim();
+  if (kind === "number")
+    return NUMBER_RE.test(v) && Number.isFinite(Number(v)) ? String(Number(v)) : "null";
+  if (kind === "integer") {
+    if (!INTEGER_RE.test(v)) return "null";
+    try {
+      return BigInt(v).toString();
+    } catch {
+      return "null";
+    }
+  }
+  const lower = v.toLowerCase();
+  if (lower === "true" || lower === "1") return "true";
+  if (lower === "false" || lower === "0") return "false";
+  return "null";
+}
+
+/** Validate spec lines for the Zig table payload:
+ *  `source.name|type|required|min|max|enumCsv`, one per field,
+ *  sources in params/query/headers/body order, plus one extra
+ *  `rate.limit|capacity|refillPerSec|keySource` line when the
+ *  route has a rateLimit (keySource "ip" or a lowercased header
+ *  name). Throws on a rule that cannot be encoded unambiguously
+ *  (bad name/type, min>max, separator characters in enum
+ *  values, bad rateLimit options) instead of installing a spec
+ *  Zig would misread. */
+function validateSpecLines(r: FastRouteResponse): string[] {
+  const lines: string[] = [];
+  for (const source of VALIDATE_SOURCES) {
+    const fields = r.validate?.[source];
+    if (!fields) continue;
+    for (const [rawName, rule] of Object.entries(fields)) {
+      const name = source === "headers" ? rawName.toLowerCase() : rawName;
+      const nameOk =
+        source === "headers"
+          ? /^[A-Za-z0-9-]+$/.test(name)
+          : /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name);
+      if (!nameOk) throw new Error(`validate: invalid ${source} field name "${rawName}"`);
+      const type = rule.type ?? "string";
+      if (!FIELD_TYPES.includes(type))
+        throw new Error(`validate: invalid type "${type}" for ${source}.${name}`);
+      for (const bound of [rule.min, rule.max])
+        if (bound !== undefined && !Number.isFinite(bound))
+          throw new Error(`validate: min/max must be finite for ${source}.${name}`);
+      if (rule.min !== undefined && rule.max !== undefined && rule.min > rule.max)
+        throw new Error(`validate: min > max for ${source}.${name}`);
+      const enumValues = rule.enum ?? [];
+      for (const v of enumValues)
+        if (v === "" || /[|,\r\n\0]/.test(v))
+          throw new Error(`validate: invalid enum value for ${source}.${name}`);
+      lines.push(
+        `${source}.${name}|${type}|${rule.required ? 1 : 0}|${rule.min ?? ""}|${rule.max ?? ""}|${enumValues.join(",")}`,
+      );
+    }
+  }
+  if (r.rateLimit) lines.push(rateLimitSpecLine(r.rateLimit));
+  return lines;
+}
+
+/** `rate.limit|capacity|refillPerSec|keySource` spec line;
+ *  throws on options a token bucket cannot honor (capacity
+ *  below one token would 429 forever). Also the startup check
+ *  for the Bun fallback, which reads the options directly. */
+function rateLimitSpecLine(rl: FastRouteRateLimit): string {
+  if (!Number.isFinite(rl.capacity) || rl.capacity < 1)
+    throw new Error(`rateLimit: capacity must be finite and >= 1, got ${rl.capacity}`);
+  if (!Number.isFinite(rl.refillPerSec) || rl.refillPerSec < 0)
+    throw new Error(`rateLimit: refillPerSec must be finite and >= 0, got ${rl.refillPerSec}`);
+  const keySource = (rl.key ?? "ip").toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(keySource))
+    throw new Error(`rateLimit: key must be "ip" or a header name, got "${rl.key}"`);
+  return `rate.limit|${rl.capacity}|${rl.refillPerSec}|${keySource}`;
+}
+
+function checkField(
+  source: ValidateSource,
+  name: string,
+  raw: string | undefined,
+  rule: FastRouteFieldRule,
+  issues: ValidationIssue[],
+): void {
+  const label = `${source}.${name}`;
+  if (raw === undefined) {
+    if (rule.required) issues.push({ source, name, message: `${label} is required` });
+    return;
+  }
+  const type = rule.type ?? "string";
+  if (rule.enum && rule.enum.length > 0 && !rule.enum.includes(raw))
+    issues.push({ source, name, message: `${label} must be one of ${rule.enum.join(", ")}` });
+  if (type === "number" || type === "integer") {
+    const ok =
+      type === "number"
+        ? NUMBER_RE.test(raw.trim()) && Number.isFinite(Number(raw))
+        : INTEGER_RE.test(raw.trim());
+    if (!ok) {
+      issues.push({ source, name, message: `${label} must be ${type === "number" ? "a number" : "an integer"}` });
+      return;
+    }
+    const n = Number(raw);
+    if (rule.min !== undefined && n < rule.min)
+      issues.push({ source, name, message: `${label} must be >= ${rule.min}` });
+    if (rule.max !== undefined && n > rule.max)
+      issues.push({ source, name, message: `${label} must be <= ${rule.max}` });
+  } else if (type === "boolean") {
+    if (canonicalTyped("boolean", raw) === "null")
+      issues.push({ source, name, message: `${label} must be a boolean` });
+  } else if (type === "uuid") {
+    if (!UUID_RE.test(raw.trim()))
+      issues.push({ source, name, message: `${label} must be a uuid` });
+  } else {
+    if (rule.min !== undefined && raw.length < rule.min)
+      issues.push({ source, name, message: `${label} must be at least ${rule.min} characters` });
+    if (rule.max !== undefined && raw.length > rule.max)
+      issues.push({ source, name, message: `${label} must be at most ${rule.max} characters` });
+  }
+}
+
+/** JS-side validation (Bun fallback; Zig enforces the same spec
+ *  on the native lane). `body` rules read a JSON object body. */
+function validateFastRouteRequest(
+  r: FastRouteResponse,
+  req: Request,
+  url: URL,
+  params: Record<string, string>,
+  bodyText: string,
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  if (!r.validate) return issues;
+  for (const source of VALIDATE_SOURCES) {
+    const fields = r.validate[source];
+    if (!fields || Object.keys(fields).length === 0) continue;
+    if (source === "body") {
+      let obj: Record<string, unknown> = {};
+      if (bodyText.trim() !== "") {
+        try {
+          const parsed: unknown = JSON.parse(bodyText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            throw new Error("not an object");
+          obj = parsed as Record<string, unknown>;
+        } catch {
+          issues.push({ source, name: "", message: "body must be a JSON object" });
+          continue;
+        }
+      }
+      for (const [name, rule] of Object.entries(fields)) {
+        const v = obj[name];
+        if (v === undefined || v === null) checkField(source, name, undefined, rule, issues);
+        else if (typeof v === "string") checkField(source, name, v, rule, issues);
+        else if (typeof v === "number" || typeof v === "boolean")
+          checkField(source, name, String(v), rule, issues);
+        else issues.push({ source, name, message: `body.${name} must be a scalar value` });
+      }
+      continue;
+    }
+    for (const [name, rule] of Object.entries(fields)) {
+      const raw =
+        source === "params"
+          ? params[name]
+          : source === "query"
+            ? (url.searchParams.get(name) ?? undefined)
+            : (req.headers.get(name) ?? undefined);
+      checkField(source, name, raw, rule, issues);
+    }
+  }
+  return issues;
+}
+
+// jsonShape compilation: shape -> template string. Compiled once
+// per route object (routes are install-time config).
+const jsonShapeCache = new WeakMap<FastRouteResponse, string>();
+
+function effectiveTemplate(r: FastRouteResponse): string | undefined {
+  if (r.jsonShape === undefined) return r.template;
+  let tpl = jsonShapeCache.get(r);
+  if (tpl === undefined) {
+    tpl = compileJsonShape(r.jsonShape, new Set(), 0);
+    jsonShapeCache.set(r, tpl);
+  }
+  return tpl;
+}
+
+const SHAPE_PLACEHOLDER_RE =
+  /\{\{\s*([\w.*-]+)(?::(string|number|integer|boolean|uuid|json))?\s*\}\}/g;
+
+function checkShapeExpr(expr: string): void {
+  if (expr === "body" || expr === "method" || expr === "path") return;
+  const m = /^(?:params|query|headers|body)\.([\w.*-]+)$/.exec(expr);
+  if (!m) throw new Error(`jsonShape: unknown placeholder {{${expr}}}`);
+}
+
+/** One shape string -> template fragment. A whole-string typed
+ *  placeholder renders unquoted; a whole-string plain one (and
+ *  every embedded one) renders as JSON-escaped string content;
+ *  {{body}} / :json embeds raw. Keys force string rendering. */
+function compileJsonShapeString(s: string, forceString = false): string {
+  const matches = [...s.matchAll(SHAPE_PLACEHOLDER_RE)];
+  const literal = s.replace(SHAPE_PLACEHOLDER_RE, "");
+  if (literal.includes("{{") || literal.includes("}}"))
+    throw new Error(`jsonShape: malformed placeholder in "${s}"`);
+  for (const m of matches) checkShapeExpr(m[1]!);
+  if (!forceString && matches.length === 1 && matches[0]![0] === s) {
+    const expr = matches[0]![1]!;
+    const type = matches[0]![2];
+    if (type === "number" || type === "integer" || type === "boolean")
+      return `{{${type}:${expr}}}`;
+    if (type === "json" || (expr === "body" && type === undefined)) return `{{${expr}}}`;
+    return `"{{json:${expr}}}"`;
+  }
+  let out = '"';
+  let last = 0;
+  for (const m of matches) {
+    out += JSON.stringify(s.slice(last, m.index)).slice(1, -1);
+    out += `{{json:${m[1]!}}}`;
+    last = m.index + m[0].length;
+  }
+  out += JSON.stringify(s.slice(last)).slice(1, -1);
+  return out + '"';
+}
+
+function compileJsonShape(value: unknown, seen: Set<object>, depth: number): string {
+  if (depth > 64) throw new Error("jsonShape: nested too deep");
+  if (typeof value === "string") return compileJsonShapeString(value);
+  if (value === null || typeof value === "boolean") return String(value);
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
+  if (typeof value !== "object")
+    throw new TypeError(`jsonShape: unsupported value of type ${typeof value}`);
+  const proto = Object.getPrototypeOf(value);
+  const isPlain = Array.isArray(value) || proto === Object.prototype || proto === null;
+  if (!isPlain) {
+    // Date/Map/typed arrays etc: their JSON form is a literal.
+    const json = JSON.stringify(value);
+    if (json === undefined) throw new TypeError("jsonShape: unsupported value");
+    return json;
+  }
+  if (seen.has(value)) throw new TypeError("jsonShape: circular structure");
+  seen.add(value);
+  try {
+    if (Array.isArray(value))
+      return `[${value
+        .map((item) =>
+          item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? "null"
+            : compileJsonShape(item, seen, depth + 1),
+        )
+        .join(",")}]`;
+    const parts: string[] = [];
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item === undefined || typeof item === "function" || typeof item === "symbol")
+        continue;
+      parts.push(
+        `${compileJsonShapeString(key, true)}:${compileJsonShape(item, seen, depth + 1)}`,
+      );
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeAutoFastRoutes(
+  v: NativeServeOptions["autoFastRoutes"],
+): { after: number; ttlMs: number; maxRoutes: number } | null {
+  if (!v) return null;
+  const o = v === true ? {} : v;
+  const clamp = (n: number | undefined, dflt: number, lo: number, hi: number) =>
+    n === undefined || !Number.isFinite(n)
+      ? dflt
+      : Math.min(hi, Math.max(lo, Math.floor(n)));
+  const maxRoutes = clamp(o.maxRoutes, 128, 0, 4096);
+  if (maxRoutes === 0) return null;
+  return {
+    after: clamp(o.after, 3, 1, 1000),
+    ttlMs: clamp(o.ttlMs, 60_000, 1, 2_147_483_647),
+    maxRoutes,
+  };
+}
+
 function fastRouteParts(r: FastRouteResponse): { status: number; head: string; body: Uint8Array } {
   const headers = { ...(r.headers ?? {}) };
   let body: Uint8Array;
-  if (r.template !== undefined) {
-    body = encoder.encode(r.template);
+  const tpl = effectiveTemplate(r);
+  if (tpl !== undefined) {
+    body = encoder.encode(tpl);
     if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type"))
-      headers["content-type"] = r.template.trimStart().startsWith("{")
-        ? "application/json"
-        : "text/plain; charset=utf-8";
+      headers["content-type"] =
+        r.jsonShape !== undefined || tpl.trimStart().startsWith("{")
+          ? "application/json"
+          : "text/plain; charset=utf-8";
   } else if (r.json !== undefined) {
     body = encoder.encode(JSON.stringify(r.json));
     if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type"))
@@ -1979,16 +2542,25 @@ function installFastRoutes(
   handle: bigint,
   routes: Record<string, FastRouteResponse>,
 ): void {
-  const entries = Object.entries(routes).map(([key, r]) => ({
-    key: encoder.encode(key),
-    flags:
-      (r.echo === true ? 1 : 0) |
-      (r.template !== undefined ? 2 : 0) |
-      (r.cache ? 4 : 0),
-    ttlMs: Math.min(0xffffffff, Math.max(0, Math.floor(r.cache?.ttlMs ?? 0) || 0)),
-    vary: encoder.encode((r.cache?.varyHeaders ?? []).join(",")),
-    ...fastRouteParts(r),
-  }));
+  const entries = Object.entries(routes).map(([key, r]) => {
+    // Flag 8 payload carries validate lines and/or the
+    // rate.limit line; either one sets it.
+    const spec = validateSpecLines(r);
+    const varyNames = (r.cache?.varyHeaders ?? []).join(",");
+    return {
+      key: encoder.encode(key),
+      flags:
+        (r.echo === true ? 1 : 0) |
+        (effectiveTemplate(r) !== undefined ? 2 : 0) |
+        (r.cache ? 4 : 0) |
+        (spec.length > 0 ? 8 : 0),
+      ttlMs: Math.min(0xffffffff, Math.max(0, Math.floor(r.cache?.ttlMs ?? 0) || 0)),
+      // Validate/rate spec rides after the vary names, NUL-separated:
+      // "vary1,vary2\0source.name|type|required|min|max|enumCsv\nrate.limit|capacity|refillPerSec|keySource"
+      vary: encoder.encode(spec.length > 0 ? `${varyNames}\0${spec.join("\n")}` : varyNames),
+      ...fastRouteParts(r),
+    };
+  });
   const total = entries.reduce(
     (n, e) => n + 26 + e.key.length + encoder.encode(e.head).length + e.body.length + e.vary.length,
     4,
@@ -2020,10 +2592,11 @@ function matchFastPattern(
   routes: Record<string, FastRouteResponse> | undefined,
   method: string,
   pathname: string,
-): { route: FastRouteResponse; params: Record<string, string> } | null {
+): { route: FastRouteResponse; params: Record<string, string>; key: string } | null {
   if (!routes) return null;
-  const exact = routes[`${method} ${pathname}`];
-  if (exact) return { route: exact, params: {} };
+  const exactKey = `${method} ${pathname}`;
+  const exact = routes[exactKey];
+  if (exact) return { route: exact, params: {}, key: exactKey };
   for (const [key, route] of Object.entries(routes)) {
     const sp = key.indexOf(" ");
     if (sp < 0 || key.slice(0, sp) !== method) continue;
@@ -2036,7 +2609,7 @@ function matchFastPattern(
       if (seg === "*") {
         if (i !== patSegs.length - 1) { ok = false; break; } // trailing only
         params.rest = actSegs.slice(i).join("/");
-        return { route, params };
+        return { route, params, key };
       }
       const actual = actSegs[i];
       if (actual === undefined) { ok = false; break; }
@@ -2045,7 +2618,7 @@ function matchFastPattern(
         params[seg.slice(1)] = actual;
       } else if (seg !== actual) { ok = false; break; }
     }
-    if (ok && actSegs.length === patSegs.length) return { route, params };
+    if (ok && actSegs.length === patSegs.length) return { route, params, key };
   }
   return null;
 }
@@ -2057,19 +2630,37 @@ function renderTemplateJs(
   params: Record<string, string>,
   body: string,
 ): string {
-  return tpl.replace(/\{\{\s*(json:)?\s*([\w.*-]+)\s*\}\}/g, (_m, json, expr) => {
-    let value = "";
-    if (expr.startsWith("params.")) value = params[expr.slice(7)] ?? "";
-    else if (expr.startsWith("query.")) value = url.searchParams.get(expr.slice(6)) ?? "";
-    else if (expr.startsWith("headers.")) value = req.headers.get(expr.slice(8)) ?? "";
-    else if (expr === "body") value = body;
-    else if (expr === "method") value = req.method;
-    else if (expr === "path") value = url.pathname;
-    return json ? JSON.stringify(value).slice(1, -1) : value;
-  });
+  return tpl.replace(
+    /\{\{\s*(json:|number:|integer:|boolean:)?\s*([\w.*-]+)\s*\}\}/g,
+    (_m, prefix: string | undefined, expr: string) => {
+      let value = "";
+      if (expr.startsWith("params.")) value = params[expr.slice(7)] ?? "";
+      else if (expr.startsWith("query.")) value = url.searchParams.get(expr.slice(6)) ?? "";
+      else if (expr.startsWith("headers.")) value = req.headers.get(expr.slice(8)) ?? "";
+      else if (expr === "body") value = body;
+      else if (expr === "method") value = req.method;
+      else if (expr === "path") value = url.pathname;
+      if (prefix === "json:") return JSON.stringify(value).slice(1, -1);
+      if (prefix === "number:" || prefix === "integer:" || prefix === "boolean:")
+        return canonicalTyped(prefix.slice(0, -1) as "number" | "integer" | "boolean", value);
+      return value;
+    },
+  );
 }
 
 function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
+  // Fail fast on a bad jsonShape/validate/rateLimit spec at
+  // startup, like installFastRoutes does on the native lane,
+  // not per request.
+  for (const route of Object.values(opts.fastRoutes ?? {})) {
+    effectiveTemplate(route);
+    validateSpecLines(route);
+  }
+  // Local token buckets (route pattern + "|" + identity),
+  // mirroring the Zig bucket_shards semantics. Kept in this
+  // module: reliability lives in ./index, which imports this
+  // file, so importing it here would be circular.
+  const rateBuckets = new Map<string, { tokens: number; updated: number }>();
   const MAX_JS_CACHE_BYTES = 16 * 1024 * 1024;
   const jsCache = new Map<string, { expires: number; status: number; head: string; body: Uint8Array; bytes: number }>();
   let jsCacheBytes = 0;
@@ -2085,6 +2676,53 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
       const url = new URL(req.url);
       const matched = matchFastPattern(opts.fastRoutes, req.method, url.pathname);
       const fast = matched?.route;
+      // Rate limit runs first (before validation and any
+      // fast-route serving), same order and 429 shape as Zig.
+      if (fast?.rateLimit) {
+        const rl = fast.rateLimit;
+        const keySource = (rl.key ?? "ip").toLowerCase();
+        const identity = (
+          keySource === "ip"
+            ? (srv.requestIP?.(req)?.address ?? "global")
+            : (req.headers.get(keySource) ?? "global")
+        ).slice(0, 256) || "global";
+        const bucketKey = `${matched!.key}|${identity}`;
+        const now = Date.now();
+        let bucket = rateBuckets.get(bucketKey);
+        if (!bucket) {
+          // Cap mirrors Zig max_named; a new identity past the
+          // cap is denied instead of growing the map unbounded.
+          if (rateBuckets.size >= 65_536)
+            return Response.json({ error: "rate_limited" }, { status: 429 });
+          bucket = { tokens: rl.capacity, updated: now };
+          rateBuckets.set(bucketKey, bucket);
+        }
+        bucket.tokens = Math.min(
+          rl.capacity,
+          bucket.tokens + (Math.max(now - bucket.updated, 0) / 1000) * rl.refillPerSec,
+        );
+        if (now > bucket.updated) bucket.updated = now;
+        if (bucket.tokens < 1)
+          return Response.json({ error: "rate_limited" }, { status: 429 });
+        bucket.tokens -= 1;
+      }
+      // Validation runs before any fast-route serving (cache hit,
+      // template, echo, static): a bad request gets the same 400
+      // shape the Zig lane returns and never reaches the handler.
+      // Body rules read a clone so echo/handler still see the body.
+      let preBody: string | undefined;
+      if (fast?.validate) {
+        if (fast.validate.body && Object.keys(fast.validate.body).length > 0) {
+          try {
+            preBody = await req.clone().text();
+          } catch {
+            preBody = "";
+          }
+        }
+        const issues = validateFastRouteRequest(fast, req, url, matched!.params, preBody ?? "");
+        if (issues.length > 0)
+          return Response.json({ error: "validation failed", issues }, { status: 400 });
+      }
       if (fast?.cache) {
         const varyHeaders = (fast.cache.varyHeaders ?? []).map((h) => h.toLowerCase());
         // Mirror Zig cacheTry/cacheStore: credential-bearing
@@ -2141,10 +2779,12 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
         }
         return res as any;
       }
-      if (fast?.template !== undefined) {
+      const fastTpl = fast ? effectiveTemplate(fast) : undefined;
+      if (fast && fastTpl !== undefined) {
         const bodyText =
-          req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
-        const rendered = renderTemplateJs(fast.template, req, url, matched!.params, bodyText);
+          preBody ??
+          (req.method === "GET" || req.method === "HEAD" ? "" : await req.text());
+        const rendered = renderTemplateJs(fastTpl, req, url, matched!.params, bodyText);
         const { status, head } = fastRouteParts(fast);
         const headers: Record<string, string> = {};
         for (const line of head.split("\r\n")) {
@@ -2241,6 +2881,11 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     if (opts.error) {
       console.warn(
         "[native-server] opts.error is ignored with handlerWorkers; export `error` from the handler module",
+      );
+    }
+    if (opts.autoFastRoutes) {
+      console.warn(
+        "[native-server] autoFastRoutes is ignored with handlerWorkers (shared Zig table)",
       );
     }
     // Pre-check file paths before binding: a typo must throw

@@ -972,4 +972,47 @@ describe("native server", () => {
       } as any),
     ).toThrow("not found");
   });
+
+  test("zero-JS validate + jsonShape + rateLimit + autoFastRoutes", async () => {
+    let hits = 0;
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1", autoFastRoutes: { after: 2, ttlMs: 60_000 },
+      fastRoutes: {
+        "GET /users/:id": {
+          jsonShape: { id: "{{params.id:number}}", q: "{{query.q}}", ok: "{{query.ok:boolean}}" },
+          validate: { params: { id: { type: "integer", required: true, min: 1 } }, query: { q: { type: "string", required: true, max: 10 } } },
+        },
+        "POST /orders": {
+          jsonShape: { total: "{{body.total:number}}", placed: true },
+          validate: { body: { total: { type: "number", required: true, min: 0 } } },
+        },
+        "GET /limited": { json: { ok: true }, rateLimit: { capacity: 2, refillPerSec: 0.001 } },
+      },
+      fetch(req: Request) { hits++; return Response.json({ ok: true, path: new URL(req.url).pathname }); },
+    } as any);
+    try {
+      const good = await fetch(`http://127.0.0.1:${server.port}/users/42?q=hi&ok=1`);
+      expect(await good.json()).toEqual({ id: 42, q: "hi", ok: true });
+      const bad = await fetch(`http://127.0.0.1:${server.port}/users/0?q=hi`);
+      expect(bad.status).toBe(400);
+      expect((await bad.json()).error).toBe("validation failed");
+      const badBody = await fetch(`http://127.0.0.1:${server.port}/orders`, { method: "POST", body: JSON.stringify({ total: -1 }), headers: { "content-type": "application/json" } });
+      expect(badBody.status).toBe(400);
+      const goodBody = await fetch(`http://127.0.0.1:${server.port}/orders`, { method: "POST", body: JSON.stringify({ total: 9.5 }), headers: { "content-type": "application/json" } });
+      expect(await goodBody.json()).toEqual({ total: 9.5, placed: true });
+      expect(hits).toBe(0);
+      for (let i = 0; i < 2; i++) expect((await fetch(`http://127.0.0.1:${server.port}/limited`)).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${server.port}/limited`)).status).toBe(429);
+      // Auto-promotion: 2 identical JS responses, then Zig serves.
+      await (await fetch(`http://127.0.0.1:${server.port}/auto`)).json();
+      await (await fetch(`http://127.0.0.1:${server.port}/auto`)).json();
+      const before = hits;
+      const promoted = await fetch(`http://127.0.0.1:${server.port}/auto`);
+      expect(await promoted.json()).toEqual({ ok: true, path: "/auto" });
+      if (server.native) expect(hits).toBe(before);
+      // Credentialed never promotes.
+      for (let i = 0; i < 3; i++) await (await fetch(`http://127.0.0.1:${server.port}/priv`, { headers: { authorization: "Bearer x" } })).json();
+      expect(hits).toBe(before + 3);
+    } finally { await server.stop(true); }
+  });
 });

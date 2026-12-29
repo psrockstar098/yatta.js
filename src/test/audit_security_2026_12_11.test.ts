@@ -16,8 +16,8 @@ import { createJwtVerifier } from "../types/jwt";
 /*
  * Regression tests for the 2026-12-11 security audit fixes. Each block
  * names the finding it pins; the PoCs that demonstrated them live
- * outside the repo. Env-gated behaviour (WebDAV/MCP) restores the
- * environment afterwards so test order cannot leak a setting.
+ * outside the repo. Env-gated behaviour restores the environment
+ * afterwards so test order cannot leak a setting.
  */
 
 const savedEnv: Record<string, string | undefined> = {};
@@ -33,55 +33,27 @@ afterEach(() => {
   }
 });
 
-describe("1. WebDAV mount requires a session by default", () => {
-  const srv = {} as any;
-
-  it("refuses unauthenticated PUT/GET/DELETE with 401", async () => {
-    setEnv("WEBDAV_ALLOW_ANONYMOUS", undefined);
-    setEnv("WEBDAV_ENABLED", undefined);
-    const put = await routers(
+describe("1. removed protocol mounts are not served", () => {
+  // MCP, WebDAV, gRPC-Web, DoH and WebFinger were removed in 1.1.0:
+  // their paths must fall through to file routing (404 here — no such
+  // file routes exist in this repo), never reach a built-in handler.
+  it("answers 404 for /dav, /mcp, /grpc-web, /dns-query, webfinger", async () => {
+    const srv = {} as any;
+    const requests = [
       new Request("http://app.test/dav/pwned.txt", { method: "PUT", body: "x" }),
-      srv,
-    );
-    expect(put.status).toBe(401);
-    const get = await routers(new Request("http://app.test/dav/pwned.txt"), srv);
-    expect(get.status).toBe(401);
-    const del = await routers(
-      new Request("http://app.test/dav/pwned.txt", { method: "DELETE" }),
-      srv,
-    );
-    expect(del.status).toBe(401);
-  });
-
-  it("preserves the explicit anonymous opt-in", async () => {
-    setEnv("WEBDAV_ALLOW_ANONYMOUS", "1");
-    const name = `audit-probe-${Date.now()}.txt`;
-    const put = await routers(
-      new Request(`http://app.test/dav/${name}`, { method: "PUT", body: "hi" }),
-      srv,
-    );
-    expect(put.status).toBe(201);
-    const del = await routers(
-      new Request(`http://app.test/dav/${name}`, { method: "DELETE" }),
-      srv,
-    );
-    expect(del.status).toBe(204);
-  });
-});
-
-describe("2. MCP is off by default", () => {
-  it("does not serve /mcp unless MCP_ENABLED=1", async () => {
-    setEnv("MCP_ENABLED", undefined);
-    const res = await routers(
+      new Request("http://app.test/dav/pwned.txt"),
       new Request("http://app.test/mcp", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
       }),
-      {} as any,
-    );
-    // Falls through to file routing: no tool list, no handler.
-    expect(res.status).toBe(404);
+      new Request("http://app.test/grpc-web/yatta.Echo/Echo", { method: "POST", body: "x" }),
+      new Request("http://app.test/dns-query?name=example.com&type=A"),
+      new Request("http://app.test/.well-known/webfinger?resource=acct:a@app.test"),
+    ];
+    for (const req of requests) {
+      expect((await routers(req, srv)).status).toBe(404);
+    }
   });
 });
 

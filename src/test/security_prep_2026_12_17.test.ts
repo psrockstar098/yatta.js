@@ -8,12 +8,6 @@ import {
 } from "../types/realtime";
 import { defaultRealtimeJoinAllowed } from "../func/realtime";
 import {
-  createMCPHandler,
-  surfaceFromTables,
-  mcpPrincipalCanWrite,
-  type McpTable,
-} from "../func/mcp";
-import {
   createAuth,
   MemoryAuthStore,
   MemoryChallengeStore,
@@ -22,15 +16,13 @@ import {
 import { createMailer } from "../types/mail";
 import { envMode, isProductionLike } from "../types/env_mode";
 import { fleetWorkerEnv } from "../../core_runtime/scheduler";
-import { createDoHHandler } from "../func/doh";
-import { createWebFingerHandler } from "../func/webfinger";
-import { rememberPeerAddress } from "../func/peer";
 
 /*
  * Pre-1.1.0 security decision items (2026-12-17): OAuth consent,
- * realtime topic authorization, MCP write gating, passkey enrolment
- * session binding, refresh-token CAS, fleet env allowlist,
- * fail-closed NODE_ENV, DoH/WebFinger rate limits.
+ * realtime topic authorization, passkey enrolment session binding,
+ * refresh-token CAS, fleet env allowlist, fail-closed NODE_ENV.
+ * (The MCP and DoH/WebFinger items left with those protocols in
+ * 1.1.0.)
  */
 
 const VERIFIER = "yatta-test-verifier-0123456789abcdefghijklmnop";
@@ -246,90 +238,6 @@ describe("2. Realtime topic authorization", () => {
   });
 });
 
-describe("3. MCP write gating", () => {
-  const table: McpTable = {
-    primaryKeyColumn: "id",
-    findMany: async () => [{ id: "1" }],
-    findFirst: async () => ({ id: "1" }),
-    insert: async (data) => ({ id: "2", ...data }),
-    update: async () => ({ changes: 1 }),
-    delete: async () => ({ changes: 1 }),
-  };
-
-  function handlerFor(principal: {
-    userId: string;
-    roles?: string[];
-    scopes?: string[];
-  }) {
-    return createMCPHandler({
-      resolveUser: async () => principal.userId,
-      resolvePrincipal: async () => principal,
-      canWrite: (p) => mcpPrincipalCanWrite(p),
-      getSurface: () => surfaceFromTables({ posts: table }),
-    });
-  }
-
-  async function rpc(
-    handler: ReturnType<typeof handlerFor>,
-    method: string,
-    params: Record<string, unknown> = {},
-  ) {
-    const res = await handler(
-      new Request("http://x/mcp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      }),
-    );
-    return (await res.json()) as {
-      result?: {
-        tools?: Array<{ name: string }>;
-        content?: Array<{ text: string }>;
-        isError?: boolean;
-      };
-    };
-  }
-
-  it("plain signed-in users see and call only read tools", async () => {
-    const handler = handlerFor({ userId: "u1", roles: ["user"] });
-    const list = await rpc(handler, "tools/list");
-    const names = list.result!.tools!.map((t) => t.name);
-    expect(names).toContain("list_posts");
-    expect(names).not.toContain("create_posts");
-    expect(names).not.toContain("delete_posts");
-
-    const read = await rpc(handler, "tools/call", {
-      name: "list_posts",
-      arguments: {},
-    });
-    expect(read.result?.isError).toBeUndefined();
-
-    const write = await rpc(handler, "tools/call", {
-      name: "delete_posts",
-      arguments: { id: "1" },
-    });
-    // Not listed, so the call is an unknown-tool error, never executed.
-    expect(JSON.stringify(write)).toContain("Unknown tool");
-  });
-
-  it("admin role and mcp:write scope unlock write tools", async () => {
-    for (const principal of [
-      { userId: "a", roles: ["admin"] },
-      { userId: "b", scopes: ["mcp:write"] },
-    ]) {
-      const handler = handlerFor(principal);
-      const list = await rpc(handler, "tools/list");
-      expect(list.result!.tools!.map((t) => t.name)).toContain("delete_posts");
-      const write = await rpc(handler, "tools/call", {
-        name: "create_posts",
-        arguments: { fields: { title: "hi" } },
-      });
-      expect(write.result?.isError).toBeUndefined();
-    }
-    expect(mcpPrincipalCanWrite({ userId: "x", scopes: ["openid"] })).toBe(false);
-  });
-});
-
 async function seededAuth(passkeyOptions?: {
   allowUnboundRegistration?: boolean;
 }) {
@@ -533,43 +441,5 @@ describe("7. Fail-closed NODE_ENV", () => {
       if (saved === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = saved;
     }
-  });
-});
-
-describe("8. DoH/WebFinger rate limits", () => {
-  it("DoH answers 429 past the per-IP budget, other IPs unaffected", async () => {
-    const handler = createDoHHandler(
-      async (name, type) => [{ name, type, ttl: 60, address: "192.0.2.1" }],
-      { rateLimit: { limit: 2, windowMs: 60_000 } },
-    );
-    const reqFor = (ip: string) => {
-      const req = new Request("http://x/dns-query?name=example.com&type=A");
-      rememberPeerAddress(req, ip);
-      return req;
-    };
-    expect((await handler(reqFor("198.51.100.1"))).status).toBe(200);
-    expect((await handler(reqFor("198.51.100.1"))).status).toBe(200);
-    const limited = await handler(reqFor("198.51.100.1"));
-    expect(limited.status).toBe(429);
-    expect(limited.headers.get("retry-after")).toBeTruthy();
-    expect((await handler(reqFor("198.51.100.2"))).status).toBe(200);
-  });
-
-  it("WebFinger answers 429 past the per-IP budget", async () => {
-    const handler = createWebFingerHandler(async () => null, {
-      rateLimit: { limit: 2, windowMs: 60_000 },
-    });
-    const reqFor = () => {
-      const req = new Request(
-        "http://x/.well-known/webfinger?resource=acct:a@example.com",
-      );
-      rememberPeerAddress(req, "198.51.100.3");
-      return req;
-    };
-    expect((await handler(reqFor())).status).toBe(404);
-    expect((await handler(reqFor())).status).toBe(404);
-    const limited = await handler(reqFor());
-    expect(limited.status).toBe(429);
-    expect(limited.headers.get("access-control-allow-origin")).toBe("*");
   });
 });

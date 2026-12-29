@@ -1,12 +1,8 @@
 import type { Server } from "bun";
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { API, Context, throttledReload } from "../types/api";
 import { realtime } from "./realtime";
 import { storage } from "./storage";
-import { createWebDAVHandler, createStorageDavStore } from "./webdav";
-import { createGrpcWebHandler } from "./grpcweb";
-import { createDoHHandler } from "./doh";
 import { createOAuthServer, clientsFromEnv } from "./oauth";
 import { createOIDC } from "./oidc";
 import { oauthTokenRateLimit } from "./ratelimit";
@@ -19,9 +15,9 @@ import {
 
 /*
  * Env-flag snapshot cache: the raw value is still read per request (so
- * toggling WEBDAV_ENABLED / MCP_ENABLED without a rebuild keeps
- * working, as documented below), but the comparison result is cached
- * per distinct raw value instead of re-derived on every request.
+ * toggling OAUTH_ENABLED without a rebuild keeps working), but the
+ * comparison result is cached per distinct raw value instead of
+ * re-derived on every request.
  */
 const envFlagCache = new Map<string, { raw: string | undefined; value: boolean }>();
 function envFlag(name: string, equals: string): boolean {
@@ -32,63 +28,18 @@ function envFlag(name: string, equals: string): boolean {
   envFlagCache.set(name, { raw, value });
   return value;
 }
-/** True when WEBDAV_ENABLED is anything but "0" (the mount is on). */
-function webdavEnabled(): boolean {
-  const raw = process.env.WEBDAV_ENABLED;
-  const hit = envFlagCache.get("WEBDAV_ENABLED:on");
-  if (hit && hit.raw === raw) return hit.value;
-  const value = raw !== "0";
-  envFlagCache.set("WEBDAV_ENABLED:on", { raw, value });
-  return value;
-}
-
 /** True when a params object carries any key, without allocating keys. */
 function hasParams(params: Record<string, string>): boolean {
   for (const _key in params) return true;
   return false;
 }
 
-// One shared handler so WebDAV locks survive across requests.
-// storage.disk() is the raw disk API (upload/download/head/list);
-// the manager facade on its own does not expose those methods.
-//
-// SECURITY (audit 2026-12-11): this mount used to pass no `authenticate`,
-// so anyone who could reach /dav could read, write and delete the whole
-// storage tree with no login at all. It now requires a Yatta session
-// (cookie or bearer, same check as /realtime) by default. The old open
-// behaviour is still reachable, but only as an explicit operator opt-in:
-// WEBDAV_ALLOW_ANONYMOUS=1 — for a tree that is genuinely public or
-// already behind an authenticating proxy. WEBDAV_ENABLED=0 removes the
-// mount entirely (falls through to file routing). Both are read per
-// request so they can be toggled without rebuilding the handler; the
-// auth engine is imported lazily so importing this router still never
-// pulls the DB in early, and a store error fails closed.
-const webdavHandler = createWebDAVHandler(createStorageDavStore(storage.disk()), {
-  basePath: "/dav",
-  authenticate: async (req) => {
-    if (envFlag("WEBDAV_ALLOW_ANONYMOUS", "1")) return true;
-    try {
-      const { auth } = await import("./auth");
-      const session = await auth.getSession(req, { autoRefresh: false });
-      if (!session) return false;
-      // Whole storage tree: admin by default, any-user is explicit opt-in.
-      if (envFlag("WEBDAV_ALLOW_ANY_USER", "1")) return true;
-      return session.user.roles.includes("admin");
-    } catch {
-      return false;
-    }
-  },
-});
-
-// gRPC-Web services, shared across requests.
-const grpcWebHandler = createGrpcWebHandler();
-
-// DNS over HTTPS (1.0.6) on /dns-query.
-const dohHandler = createDoHHandler();
-
-// OAuth 2.0 + OpenID Connect (1.0.6), shared across requests.
-// Clients come from OAUTH_CLIENTS (JSON) when set; more can be
-// registered in code. Authorize requires user consent by default
+// OAuth 2.0 + OpenID Connect, shared across requests. The mount is
+// OFF unless OAUTH_CLIENTS is a non-empty JSON list or
+// OAUTH_ENABLED=1 (see oauthMounted below): an app that never asked
+// to be a login server must not expose authorize/token/userinfo/
+// discovery endpoints by default. Clients come from OAUTH_CLIENTS
+// (JSON) when set. Authorize requires user consent by default
 // (built-in consent page); a client entry with "trusted": true is a
 // first-party client that skips it. The auth engine is loaded lazily
 // inside the callbacks so importing this router never pulls the DB
@@ -96,8 +47,8 @@ const dohHandler = createDoHHandler();
 const oauthIssuer = process.env.APP_URL || "http://localhost:4000";
 const oauthServer = createOAuthServer({
   issuer: oauthIssuer,
-  // Secure default: arbitrary requested scopes (e.g. mcp:write) are
-  // refused unless the operator allowlists them explicitly.
+  // Secure default: arbitrary requested scopes are refused unless
+  // the operator allowlists them explicitly.
   scopes: process.env.OAUTH_ALLOWED_SCOPES
     ? process.env.OAUTH_ALLOWED_SCOPES.split(",").map((s) => s.trim()).filter(Boolean)
     : ["openid", "profile", "email", "offline_access"],
@@ -118,25 +69,6 @@ const oidc = createOIDC({
   },
 });
 oauthServer.setIdTokenIssuer(oidc.issueIdToken);
-
-// The package version, for the MCP server info: read from package.json
-// instead of a hardcoded string that goes stale on every release (the
-// MCP endpoint reported 1.0.5 while the package was 1.0.6).
-// Read once: the old code called this on every /mcp request, and a
-// readFileSync + JSON.parse per request cost ~47µs (measured).
-let cachedPkgVersion: string | undefined;
-function pkgVersion(): string {
-  if (cachedPkgVersion !== undefined) return cachedPkgVersion;
-  try {
-    const parsed = JSON.parse(readFileSync(path.join(import.meta.dir, "../package.json"), "utf8")) as {
-      version?: unknown;
-    };
-    cachedPkgVersion = typeof parsed.version === "string" ? parsed.version : "unknown";
-  } catch {
-    cachedPkgVersion = "unknown";
-  }
-  return cachedPkgVersion;
-}
 
 // The OAuth token endpoint has no rate limiting of its own, and the
 // limiter is a Context middleware — this router is a plain handler, so
@@ -159,110 +91,30 @@ async function withOAuthTokenLimit(
   return new Response("Internal Server Error", { status: 500 });
 }
 
-// WebFinger answers account-existence questions, so it is scoped to the
-// app's own host: without `hosts`, anyone could test whether ANY email
-// address, at any domain, has an account here.
-function webFingerHosts(): string[] {
-  try {
-    return [new URL(process.env.APP_URL || "http://localhost:4000").hostname.toLowerCase()];
-  } catch {
-    return ["localhost"];
+/*
+ * Whether the OAuth/OIDC mount is on: OAUTH_ENABLED=1, or
+ * OAUTH_CLIENTS holding a non-empty JSON list. Read per request (the
+ * envFlag cache keeps it cheap) so toggling works without a rebuild.
+ * An unparseable or empty OAUTH_CLIENTS does not mount — clientsFromEnv
+ * would register no clients from it either, so serving the endpoints
+ * would only advertise a login server with nobody allowed in.
+ */
+function oauthMounted(): boolean {
+  if (envFlag("OAUTH_ENABLED", "1")) return true;
+  const raw = process.env.OAUTH_CLIENTS;
+  const hit = envFlagCache.get("OAUTH_CLIENTS:mounted");
+  if (hit && hit.raw === raw) return hit.value;
+  let value = false;
+  if (raw && raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      value = Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      value = false;
+    }
   }
-}
-
-// WebFinger and MCP handlers, built once and shared across requests.
-//
-// Both used to be constructed fresh on every request: two dynamic
-// imports each (~2.25µs apiece, measured) plus a new handler, a new
-// lookup and — for MCP — a package.json read per request. The handlers
-// are stateless — the WebFinger lookup reads the auth store per call
-// and the MCP handler rebuilds its tool surface per request inside
-// loadTools(), so sharing the handler changes no behaviour: a table
-// added by a migration still appears on the next /mcp call, because
-// getSurface runs per request, not at construction.
-//
-// Built lazily on first use, not at import time: importing this router
-// must not pull the auth engine or the MCP module in early (see #12).
-type SharedHandler = (req: Request) => Promise<Response>;
-let webfingerHandlerPromise: Promise<SharedHandler> | null = null;
-function getWebFingerHandler(): Promise<SharedHandler> {
-  if (!webfingerHandlerPromise) {
-    webfingerHandlerPromise = (async () => {
-      const { createWebFingerHandler, createUserWebFingerLookup } = await import(
-        "./webfinger"
-      );
-      const { SQLiteAuthStore } = await import("./auth");
-      return createWebFingerHandler(
-        createUserWebFingerLookup({
-          findUserByEmail: (email) => new SQLiteAuthStore().findUserByEmail(email),
-          appUrl: process.env.APP_URL || "http://localhost:4000",
-          hosts: webFingerHosts(),
-        }),
-      );
-    })();
-  }
-  return webfingerHandlerPromise;
-}
-
-let mcpHandlerPromise: Promise<SharedHandler> | null = null;
-function getMcpHandler(): Promise<SharedHandler> {
-  if (!mcpHandlerPromise) {
-    mcpHandlerPromise = (async () => {
-      const { createMCPHandler, surfaceFromTables, mcpPrincipalCanWrite } =
-        await import("./mcp");
-      const { db } = await import("./db");
-      return createMCPHandler({
-        serverVersion: pkgVersion(),
-        resolveUser: async () => null,
-        resolvePrincipal: async (req) => {
-          const { auth } = await import("./auth");
-          const user = await auth.getUser(req);
-          if (user) return { userId: user.id, roles: user.roles };
-          const bearer = (req.headers.get("authorization") ?? "").match(
-            /^Bearer\s+(.+)$/i,
-          );
-          const token = bearer?.[1];
-          if (token) {
-            const info = oauthServer.getAccessToken(token);
-            if (info?.userId) {
-              return { userId: info.userId, scopes: info.scope };
-            }
-          }
-          return null;
-        },
-        // Write tools are admin/scope-gated by default (see the /mcp
-        // mount comment). MCP_ALLOW_WRITE_FOR_ALL=1 is the operator's
-        // explicit acknowledgement that any signed-in user may write.
-        // Read per request so the env can be toggled without a rebuild.
-        canWrite: (principal) =>
-          envFlag("MCP_ALLOW_WRITE_FOR_ALL", "1") ||
-          mcpPrincipalCanWrite(principal),
-        authorize: ({ roles, scopes }) => {
-          if (envFlag("MCP_REQUIRE_ADMIN", "1")) {
-            return (
-              (roles?.includes("admin") ?? false) ||
-              (scopes?.some((scope) =>
-                ["mcp:read", "mcp:write", "mcp:admin", "mcp:*", "*"].includes(
-                  scope,
-                ),
-              ) ??
-                false)
-            );
-          }
-          return true;
-        },
-        getSurface: () => {
-          const tables: Record<string, never> = {};
-          const schema = (db as unknown as { schema?: Record<string, unknown> }).schema ?? {};
-          for (const name of Object.keys(schema)) {
-            tables[name] = (db as unknown as { table: (n: string) => never }).table(name);
-          }
-          return surfaceFromTables(tables);
-        },
-      });
-    })();
-  }
-  return mcpHandlerPromise;
+  envFlagCache.set("OAUTH_CLIENTS:mounted", { raw, value });
+  return value;
 }
 
 // Always resolve relative to this file to guarantee correct path regardless of current working directory
@@ -376,25 +228,15 @@ function withSecurityHeaders(res: Response, isHttps: boolean): Response {
 }
 
 /**
- * Exact built-in routes, looked up in one Map.get instead of a chain of
- * `===` checks on every request. The exact set is disjoint from the
- * prefix routes below (/storage, /dav, /grpc-web), so checking the map
- * before them changes no dispatch: no pathname can match both. /mcp
- * stays out of the map — it is env-gated and must fall through to file
- * routing when disabled.
+ * Exact built-in routes (OAuth/OIDC only), looked up in one Map.get
+ * instead of a chain of `===` checks on every request. The exact set
+ * is disjoint from the /storage prefix route below, so checking the
+ * map before it changes no dispatch: no pathname can match both.
+ * The whole map is gated by oauthMounted(): when OAuth is off these
+ * pathnames fall through to file routing like any other route.
  */
 type BuiltinHandler = (req: Request, isHttps: boolean) => Promise<Response>;
 const EXACT_BUILTINS = new Map<string, BuiltinHandler>([
-  [
-    "/dns-query",
-    async (req, isHttps) =>
-      withSecurityHeaders(await dohHandler(req), isHttps),
-  ],
-  [
-    "/.well-known/webfinger",
-    async (req, isHttps) =>
-      withSecurityHeaders(await (await getWebFingerHandler())(req), isHttps),
-  ],
   [
     "/oauth/authorize",
     async (req, isHttps) =>
@@ -477,59 +319,15 @@ export default function routers(
     });
   }
 
-  // 1b. Exact built-in routes (DoH, WebFinger, OAuth/OIDC): one Map
-  // lookup instead of the old chain of `===` checks.
+  // 1b. Exact built-in routes (OAuth/OIDC, only when mounted — see
+  // oauthMounted): one Map lookup instead of a chain of `===` checks.
   const builtin = EXACT_BUILTINS.get(url.pathname);
-  if (builtin) return builtin(req, isHttps);
+  if (builtin && oauthMounted()) return builtin(req, isHttps);
 
   // 2. Storage explorer UI, download links, and file streaming
   if (url.pathname.startsWith("/storage")) {
     return storage
       .handleRequest(req, "/storage")
-      .then((res) => withSecurityHeaders(res, isHttps));
-  }
-
-  // 2b. WebDAV file operations (1.0.6), backed by the storage engine.
-  // Session-authenticated by default (see webdavHandler above);
-  // WEBDAV_ENABLED=0 unmounts it.
-  if (
-    webdavEnabled() &&
-    (url.pathname === "/dav" || url.pathname.startsWith("/dav/"))
-  ) {
-    return webdavHandler(req).then((res) => withSecurityHeaders(res, isHttps));
-  }
-
-  // 2c. gRPC-Web unary calls (1.0.6).
-  if (url.pathname === "/grpc-web" || url.pathname.startsWith("/grpc-web/")) {
-    return grpcWebHandler(req).then((res) => withSecurityHeaders(res, isHttps));
-  }
-
-  // 2d. DNS over HTTPS (1.0.6).
-  // 2e. WebFinger discovery (1.0.6).
-  // 2f. OAuth 2.0 + OpenID Connect (1.0.6).
-  // (All handled by the EXACT_BUILTINS map above.)
-
-  // 2g. MCP server (1.0.6): OFF by default (audit 2026-12-11).
-  // It used to serve /mcp in every app unless MCP_ENABLED=0, and any
-  // signed-in user — no admin check, no authorize hook wired here —
-  // got full list/get/create/update/delete tools over every
-  // non-auth collection. That is an operator decision, not a default:
-  // set MCP_ENABLED=1 to turn it on. Tools come from the app's
-  // own database collections (auth tables are never exposed); the
-  // caller must be signed in with a Yatta session or an OAuth token
-  // from this same server. Signed-in users get the read tools
-  // (list/get); the write tools (create/update/delete) require an
-  // admin role or an mcp:write OAuth scope and are not listed for
-  // anyone else. MCP_ALLOW_WRITE_FOR_ALL=1 explicitly acknowledges
-  // write access for every signed-in user; MCP_REQUIRE_ADMIN=1 also
-  // gates reads. Only enable MCP at all when read access to every
-  // non-auth collection is acceptable for the app's data.
-  // The handler is built once and shared (see getMcpHandler): building
-  // it per request re-imported two modules and re-read package.json
-  // (~47µs) every time.
-  if (url.pathname === "/mcp" && envFlag("MCP_ENABLED", "1")) {
-    return getMcpHandler()
-      .then((handler) => handler(req))
       .then((res) => withSecurityHeaders(res, isHttps));
   }
 

@@ -81,31 +81,93 @@ describe("compile-time: sanitizeUrlString fast path", () => {
   });
 });
 
-// ─── Builtin Map dispatch + /mcp fall-through ─────────────────────────────
+// ─── Builtin Map dispatch + OAuth mount gate ──────────────────────────────
 
 describe("compile-time: builtin Map dispatch", () => {
-  it("still routes /.well-known/openid-configuration to the OIDC handler", async () => {
-    const res = await routers(
-      new Request("http://localhost/.well-known/openid-configuration"),
-      {} as never,
+  function withOAuthEnv<T>(
+    env: Record<string, string | undefined>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const saved = Object.fromEntries(
+      Object.keys(env).map((k) => [k, process.env[k]]),
     );
-    expect(res.status).toBe(200);
-    const doc = (await res.json()) as Record<string, unknown>;
-    expect(doc.issuer).toBe("http://localhost:4000");
-    expect(doc.token_endpoint).toBe("http://localhost:4000/oauth/token");
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    return fn().finally(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+  }
+
+  it("routes /.well-known/openid-configuration to OIDC when OAuth is enabled", async () => {
+    await withOAuthEnv({ OAUTH_ENABLED: "1" }, async () => {
+      const res = await routers(
+        new Request("http://localhost/.well-known/openid-configuration"),
+        {} as never,
+      );
+      expect(res.status).toBe(200);
+      const doc = (await res.json()) as Record<string, unknown>;
+      expect(doc.issuer).toBe("http://localhost:4000");
+      expect(doc.token_endpoint).toBe("http://localhost:4000/oauth/token");
+    });
   });
 
-  it("/mcp still falls through to file routing when MCP_ENABLED=0", async () => {
-    const prev = process.env.MCP_ENABLED;
-    process.env.MCP_ENABLED = "0";
-    try {
-      // No /mcp file route exists in this repo, so the fall-through
-      // answers 404 — the Map must NOT have claimed it.
-      const res = await routers(new Request("http://localhost/mcp"), {} as never);
-      expect(res.status).toBe(404);
-    } finally {
-      if (prev === undefined) delete process.env.MCP_ENABLED;
-      else process.env.MCP_ENABLED = prev;
+  it("does not mount OAuth/OIDC by default (no clients, not enabled)", async () => {
+    await withOAuthEnv(
+      { OAUTH_ENABLED: undefined, OAUTH_CLIENTS: undefined },
+      async () => {
+        for (const path of [
+          "/.well-known/openid-configuration",
+          "/oauth/authorize",
+          "/oauth/token",
+          "/oauth/userinfo",
+          "/oauth/jwks",
+        ]) {
+          const res = await routers(
+            new Request(`http://localhost${path}`),
+            {} as never,
+          );
+          // Falls through to file routing: no such route, so 404.
+          expect(res.status).toBe(404);
+        }
+      },
+    );
+  });
+
+  it("mounts OAuth when OAUTH_CLIENTS is a non-empty list", async () => {
+    await withOAuthEnv(
+      {
+        OAUTH_ENABLED: undefined,
+        OAUTH_CLIENTS: JSON.stringify([
+          { id: "web", redirectUris: ["https://app.example/cb"] },
+        ]),
+      },
+      async () => {
+        const res = await routers(
+          new Request("http://localhost/.well-known/openid-configuration"),
+          {} as never,
+        );
+        expect(res.status).toBe(200);
+      },
+    );
+  });
+
+  it("empty or invalid OAUTH_CLIENTS does not mount OAuth", async () => {
+    for (const clients of ["[]", "not-json", "  "]) {
+      await withOAuthEnv(
+        { OAUTH_ENABLED: undefined, OAUTH_CLIENTS: clients },
+        async () => {
+          const res = await routers(
+            new Request("http://localhost/.well-known/openid-configuration"),
+            {} as never,
+          );
+          expect(res.status).toBe(404);
+        },
+      );
     }
   });
 });

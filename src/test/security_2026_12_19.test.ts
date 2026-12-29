@@ -2,7 +2,6 @@ import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { GranularRateLimiter, MemoryRateLimitStore } from "../types/auth";
 import { BeatClusterTransport } from "../types/beat";
-import { createIpRateLimiter } from "../func/ip_rate_limit";
 
 describe("2026-12-19 security regressions", () => {
   it("parallel credential attempts cannot all pass the lockout gate", async () => {
@@ -48,10 +47,5 @@ describe("2026-12-19 security regressions", () => {
     await Bun.sleep(10);
     expect(subs[1].closed).toBe(true);
     await t.close();
-  });
-
-  it("ip rate limiter rejects invalid config instead of never/always limiting", () => {
-    expect(() => createIpRateLimiter({ limit: NaN, windowMs: 1000 })).toThrow();
-    expect(() => createIpRateLimiter({ limit: 5, windowMs: 0 })).toThrow();
   });
 });

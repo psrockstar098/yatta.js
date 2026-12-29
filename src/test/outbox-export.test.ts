@@ -85,8 +85,8 @@ describe("yatta.js/outbox subpath export", () => {
 
   it("exposes no denylisted surface", async () => {
     const ns = await import("yatta.js/outbox");
-    // The MCP denylist: these collections are never exposed over any
-    // public surface, including this subpath.
+    // Auth collections are never exposed over any public surface,
+    // including this subpath.
     for (const name of [
       "users",
       "sessions",

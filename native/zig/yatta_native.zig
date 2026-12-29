@@ -918,14 +918,10 @@ fn shardIndex(key: []const u8) usize {
     return std.hash.Wyhash.hash(0, key) & 15;
 }
 
-pub export fn yatta_rate_allow(
-    key: ?[*]const u8,
-    key_len: usize,
-    capacity: f64,
-    refill_per_sec: f64,
-    now_ms: i64,
-) i32 {
-    const k = slice(key, key_len) orelse return -1;
+/// Token-bucket core shared by yatta_rate_allow and the
+/// fast-route rate limit: 1 = allowed (token spent), 0 = over
+/// the limit, negative = bad options / map full / OOM.
+fn rateAllow(k: []const u8, capacity: f64, refill_per_sec: f64, now_ms: i64) i32 {
     if (!std.math.isFinite(capacity) or !std.math.isFinite(refill_per_sec) or capacity < 0 or refill_per_sec < 0) return -1;
     const shard = &bucket_shards[shardIndex(k)];
     shard.mutex.lock();
@@ -942,6 +938,17 @@ pub export fn yatta_rate_allow(
         return 1;
     }
     return 0;
+}
+
+pub export fn yatta_rate_allow(
+    key: ?[*]const u8,
+    key_len: usize,
+    capacity: f64,
+    refill_per_sec: f64,
+    now_ms: i64,
+) i32 {
+    const k = slice(key, key_len) orelse return -1;
+    return rateAllow(k, capacity, refill_per_sec, now_ms);
 }
 
 /// 1 = call allowed (closed or cooldown passed), 0 = open, reject fast.
@@ -1675,6 +1682,16 @@ const FastRoute = struct {
     vary: []u8 = &.{}, // comma-separated header names in cache key
     vary_auth: bool = false, // precomputed at install
     vary_cookie: bool = false,
+    // Validation spec (flag 8): lines of
+    // source.name|type|required|min|max|enumCsv, checked in Zig
+    // before cache/template/echo/static; failure is a 400. A
+    // rate.limit|capacity|refillPerSec|keySource line in the
+    // same payload is parsed out at install into the fields
+    // below (capacity 0 = no rate limit).
+    validate: []u8 = &.{},
+    rate_capacity: f64 = 0,
+    rate_refill_per_sec: f64 = 0,
+    rate_key: []u8 = &.{}, // "ip" or lowercased header name
     cache_mutex: SpinMutex = .{},
     cache_map: std.StringHashMapUnmanaged(*RespCacheEntry) = .empty,
     cache_bytes: usize = 0, // under cache_mutex; byte budget
@@ -1706,10 +1723,13 @@ const FastMatch = struct {
     vals: [8][]const u8 = @splat(&.{}),
     n: usize = 0,
     fn param(self: *const FastMatch, name: []const u8) []const u8 {
+        return self.paramOpt(name) orelse &.{};
+    }
+    fn paramOpt(self: *const FastMatch, name: []const u8) ?[]const u8 {
         for (self.names[0..self.n], self.vals[0..self.n]) |nm, v| {
             if (std.mem.eql(u8, nm, name)) return v;
         }
-        return &.{};
+        return null;
     }
 };
 
@@ -1773,6 +1793,12 @@ fn validFastPattern(key: []const u8) bool {
 }
 
 fn headValue(head: []const u8, name: []const u8) []const u8 {
+    return headValueOpt(head, name) orelse &.{};
+}
+
+/// Like headValue but distinguishes absent from present-empty
+/// (validation required checks need the difference).
+fn headValueOpt(head: []const u8, name: []const u8) ?[]const u8 {
     var it = std.mem.splitSequence(u8, head, "\r\n");
     _ = it.next(); // request line
     while (it.next()) |line| {
@@ -1781,11 +1807,15 @@ fn headValue(head: []const u8, name: []const u8) []const u8 {
             return std.mem.trim(u8, line[colon + 1 ..], " \t");
         }
     }
-    return &.{};
+    return null;
 }
 
 fn queryValue(target: []const u8, name: []const u8) []const u8 {
-    const q = std.mem.indexOfScalar(u8, target, '?') orelse return &.{};
+    return queryValueOpt(target, name) orelse &.{};
+}
+
+fn queryValueOpt(target: []const u8, name: []const u8) ?[]const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return null;
     var it = std.mem.splitScalar(u8, target[q + 1 ..], '&');
     while (it.next()) |pair| {
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
@@ -1793,7 +1823,7 @@ fn queryValue(target: []const u8, name: []const u8) []const u8 {
             return if (eq < pair.len) pair[eq + 1 ..] else &.{};
         }
     }
-    return &.{};
+    return null;
 }
 
 fn appendJsonEscaped(out: *std.ArrayList(u8), v: []const u8) void {
@@ -1813,11 +1843,423 @@ fn appendJsonEscaped(out: *std.ArrayList(u8), v: []const u8) void {
     }
 }
 
+/// ---- Fast-route validation (flag 8) + typed placeholders ----
+/// Spec lines: source.name|type|required|min|max|enumCsv
+/// source: params/query/headers/body (body = JSON top-level
+/// field, primitive only, strict JSON typing: a JSON string
+/// does not satisfy number, etc). Types: string, number,
+/// integer, boolean, uuid. min/max: numeric bounds for
+/// number/integer, byte-length bounds for string/uuid, empty
+/// = unbounded. required: 1/true/yes/required. Malformed spec
+/// lines are skipped (a JS-side spec bug must not 400 every
+/// request); a non-empty body that is not a JSON object fails
+/// its first body field. Empty body = all body fields missing,
+/// JSON null = missing, object/array field = invalid.
+const ValType = enum { string, number, integer, boolean, uuid };
+
+fn parseValType(s: []const u8) ?ValType {
+    if (std.mem.eql(u8, s, "string")) return .string;
+    if (std.mem.eql(u8, s, "number")) return .number;
+    if (std.mem.eql(u8, s, "integer")) return .integer;
+    if (std.mem.eql(u8, s, "boolean")) return .boolean;
+    if (std.mem.eql(u8, s, "uuid")) return .uuid;
+    return null;
+}
+
+/// One field value, normalized across sources. params/query/
+/// headers are raw strings; body carries its JSON kind so type
+/// checks stay strict there.
+const FieldVal = struct {
+    present: bool = false,
+    invalid: bool = false, // body object/array where primitive required
+    raw: ?[]const u8 = null, // string form (body: JSON string only)
+    body_kind: ?enum { str, boolean, number } = null, // set iff source=body
+    b: bool = false,
+    num: f64 = 0,
+    int: ?i128 = null,
+    num_raw: []const u8 = &.{}, // body number_string literal
+};
+
+fn bodyFieldVal(v: ?std.json.Value) FieldVal {
+    const val = v orelse return .{};
+    return switch (val) {
+        .null => .{},
+        .string => |s| .{ .present = true, .raw = s, .body_kind = .str },
+        .bool => |b| .{ .present = true, .body_kind = .boolean, .b = b },
+        .integer => |n| .{
+            .present = true,
+            .body_kind = .number,
+            .num = @floatFromInt(n),
+            .int = n,
+        },
+        .float => |f| .{
+            .present = true,
+            .body_kind = .number,
+            .num = f,
+            .int = if (std.math.isFinite(f) and f == @trunc(f) and
+                f > -1.0e38 and f < 1.0e38) @intFromFloat(f) else null,
+        },
+        .number_string => |s| .{
+            .present = true,
+            .body_kind = .number,
+            .num = std.fmt.parseFloat(f64, s) catch std.math.nan(f64),
+            .int = parseStrictInt(s),
+            .num_raw = s,
+        },
+        .object, .array => .{ .present = true, .invalid = true, .body_kind = .str },
+    };
+}
+
+/// Strict decimal number: no inf/nan/hex/underscores/spaces,
+/// finite result. (parseFloat alone accepts all of those.)
+fn parseStrictNumber(s: []const u8) ?f64 {
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    var digits: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) digits += 1;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) digits += 1;
+    }
+    if (digits == 0) return null;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        var exp_digits: usize = 0;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) exp_digits += 1;
+        if (exp_digits == 0) return null;
+    }
+    if (i != s.len) return null;
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+fn parseStrictInt(s: []const u8) ?i128 {
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    if (i == s.len) return null;
+    for (s[i..]) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(i128, s, 10) catch null;
+}
+
+fn parseStrictBool(s: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(s, "false") or std.mem.eql(u8, s, "0")) return false;
+    return null;
+}
+
+fn isUuid(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |c, i| {
+        switch (i) {
+            8, 13, 18, 23 => if (c != '-') return false,
+            else => if (!std.ascii.isHex(c)) return false,
+        }
+    }
+    return true;
+}
+
+const TypedVal = struct {
+    canonical: []const u8,
+    num: ?f64 = null, // number value for bounds
+    int: ?i128 = null, // integer value: exact bounds, no f64 rounding
+    len: usize = 0, // string/uuid byte length for bounds
+};
+
+/// Type-check a present field and render its canonical form
+/// (number 1.50->1.5, integer +007->7, boolean 1->true, uuid
+/// lowercased, string as-is). Null = wrong type / unparseable.
+/// `buf` (>=512) backs canonical forms that are not the raw
+/// string itself.
+fn typedValue(typ: ValType, fv: FieldVal, buf: []u8) ?TypedVal {
+    if (!fv.present or fv.invalid) return null;
+    switch (typ) {
+        .string => {
+            if (fv.body_kind != null and fv.body_kind != .str) return null;
+            const raw = fv.raw orelse return null;
+            return .{ .canonical = raw, .len = raw.len };
+        },
+        .uuid => {
+            if (fv.body_kind != null and fv.body_kind != .str) return null;
+            const raw = fv.raw orelse return null;
+            if (!isUuid(raw) or buf.len < raw.len) return null;
+            for (raw, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+            return .{ .canonical = buf[0..raw.len], .len = raw.len };
+        },
+        .boolean => {
+            const b = if (fv.body_kind != null) blk: {
+                if (fv.body_kind != .boolean) return null;
+                break :blk fv.b;
+            } else parseStrictBool(fv.raw orelse return null) orelse return null;
+            return .{ .canonical = if (b) "true" else "false" };
+        },
+        .number => {
+            if (fv.body_kind != null) {
+                if (fv.body_kind != .number) return null;
+                if (!std.math.isFinite(fv.num)) {
+                    // Huge JSON literal kept as number_string:
+                    // syntactically a number; render/compare as-is.
+                    if (fv.num_raw.len == 0) return null;
+                    return .{ .canonical = fv.num_raw, .num = fv.num };
+                }
+                if (fv.num == 0) return .{ .canonical = "0", .num = 0 };
+                const s = std.fmt.bufPrint(buf, "{d}", .{fv.num}) catch return null;
+                return .{ .canonical = s, .num = fv.num };
+            }
+            const v = parseStrictNumber(fv.raw orelse return null) orelse return null;
+            if (v == 0) return .{ .canonical = "0", .num = 0 };
+            const s = std.fmt.bufPrint(buf, "{d}", .{v}) catch return null;
+            return .{ .canonical = s, .num = v };
+        },
+        .integer => {
+            const n: i128 = if (fv.body_kind != null) blk: {
+                if (fv.body_kind != .number) return null;
+                break :blk fv.int orelse return null;
+            } else parseStrictInt(fv.raw orelse return null) orelse return null;
+            const s = std.fmt.bufPrint(buf, "{d}", .{n}) catch return null;
+            return .{ .canonical = s, .int = n };
+        },
+    }
+}
+
+fn boundsOk(min_s: []const u8, max_s: []const u8, value: f64) bool {
+    if (min_s.len > 0) {
+        if (std.fmt.parseFloat(f64, min_s)) |lo| {
+            if (value < lo) return false;
+        } else |_| {}
+    }
+    if (max_s.len > 0) {
+        if (std.fmt.parseFloat(f64, max_s)) |hi| {
+            if (value > hi) return false;
+        } else |_| {}
+    }
+    return true;
+}
+
+fn enumOk(csv: []const u8, raw: ?[]const u8, canonical: []const u8, ignore_case: bool) bool {
+    if (std.mem.trim(u8, csv, " \t").len == 0) return true;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |tok| {
+        const t = std.mem.trim(u8, tok, " \t");
+        const hit = if (ignore_case)
+            std.ascii.eqlIgnoreCase(t, canonical) or
+                (raw != null and std.ascii.eqlIgnoreCase(t, raw.?))
+        else
+            std.mem.eql(u8, t, canonical) or
+                (raw != null and std.mem.eql(u8, t, raw.?));
+        if (hit) return true;
+    }
+    return false;
+}
+
+/// Exact integer bounds: i128 compare when the bound is an
+/// integer literal (f64 would round huge values past 2^53 and
+/// let 9007199254740993 pass a max of 9007199254740992).
+fn intBoundsOk(min_s: []const u8, max_s: []const u8, n: i128) bool {
+    const bounds = [2][]const u8{ min_s, max_s };
+    for (bounds, 0..) |bound, i| {
+        if (bound.len == 0) continue;
+        if (parseStrictInt(bound)) |b| {
+            if (i == 0 and n < b) return false;
+            if (i == 1 and n > b) return false;
+        } else if (std.fmt.parseFloat(f64, bound)) |bf| {
+            if (std.math.isFinite(bf) and bf == @trunc(bf) and
+                bf > -1.0e38 and bf < 1.0e38)
+            {
+                const b: i128 = @intFromFloat(bf);
+                if (i == 0 and n < b) return false;
+                if (i == 1 and n > b) return false;
+            } else {
+                const nf: f64 = @floatFromInt(n);
+                if (i == 0 and nf < bf) return false;
+                if (i == 1 and nf > bf) return false;
+            }
+        } else |_| {}
+    }
+    return true;
+}
+
+/// Null = pass; otherwise the issue message for the 400 body.
+fn checkSpecField(typ: ValType, required: bool, min_s: []const u8, max_s: []const u8, enum_csv: []const u8, fv: FieldVal) ?[]const u8 {
+    if (!fv.present) return if (required) "is required" else null;
+    var buf: [1024]u8 = undefined;
+    const tv = typedValue(typ, fv, &buf) orelse return switch (typ) {
+        .string => "must be a string",
+        .number => "must be a number",
+        .integer => "must be an integer",
+        .boolean => "must be a boolean",
+        .uuid => "must be a valid uuid",
+    };
+    const in_bounds = switch (typ) {
+        .string, .uuid => boundsOk(min_s, max_s, @floatFromInt(tv.len)),
+        .number => boundsOk(min_s, max_s, tv.num orelse 0),
+        .integer => intBoundsOk(min_s, max_s, tv.int orelse 0),
+        .boolean => true,
+    };
+    if (!in_bounds) return switch (typ) {
+        .string, .uuid => "length out of range",
+        else => "out of range",
+    };
+    if (!enumOk(enum_csv, fv.raw, tv.canonical, typ == .uuid))
+        return "must be one of the allowed values";
+    return null;
+}
+
+const ValFail = struct {
+    source: []const u8, // slice into the spec
+    name: []const u8, // slice into the spec
+    message: []const u8,
+};
+
+/// Validate a request against route.validate. Returns the
+/// first failing field or null = pass.
+fn validateFastRoute(m: *const FastMatch, target: []const u8, head: []const u8, body: []const u8) ?ValFail {
+    var parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed) |*p| p.deinit();
+    var body_state: enum { unparsed, ok, bad } = .unparsed;
+    var lines = std.mem.splitScalar(u8, m.route.validate, '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        var fields: [6][]const u8 = @splat(&.{});
+        var fit = std.mem.splitScalar(u8, line, '|');
+        var fi: usize = 0;
+        while (fit.next()) |f| : (fi += 1) {
+            if (fi < fields.len) fields[fi] = f;
+        }
+        const field = std.mem.trim(u8, fields[0], " \t");
+        const dot = std.mem.indexOfScalar(u8, field, '.') orelse continue;
+        const source = field[0..dot];
+        const name = field[dot + 1 ..];
+        if (name.len == 0) continue;
+        // rate.limit line: parsed at install, not a field rule.
+        if (std.mem.eql(u8, source, "rate")) continue;
+        const typ = parseValType(std.mem.trim(u8, fields[1], " \t")) orelse continue;
+        const req_s = std.mem.trim(u8, fields[2], " \t");
+        const required = std.mem.eql(u8, req_s, "1") or
+            std.ascii.eqlIgnoreCase(req_s, "true") or
+            std.ascii.eqlIgnoreCase(req_s, "yes") or
+            std.ascii.eqlIgnoreCase(req_s, "required");
+        var fv = FieldVal{};
+        if (std.mem.eql(u8, source, "params")) {
+            if (m.paramOpt(name)) |v| fv = .{ .present = true, .raw = v };
+        } else if (std.mem.eql(u8, source, "query")) {
+            if (queryValueOpt(target, name)) |v| fv = .{ .present = true, .raw = v };
+        } else if (std.mem.eql(u8, source, "headers")) {
+            if (headValueOpt(head, name)) |v| fv = .{ .present = true, .raw = v };
+        } else if (std.mem.eql(u8, source, "body")) {
+            if (body_state == .unparsed) {
+                if (std.mem.trim(u8, body, " \t\r\n").len == 0) {
+                    body_state = .ok; // no body: fields missing
+                } else if (std.json.parseFromSlice(std.json.Value, galloc, body, .{})) |p| {
+                    parsed = p;
+                    body_state = if (p.value == .object) .ok else .bad;
+                } else |_| body_state = .bad;
+            }
+            if (body_state == .bad)
+                return .{ .source = source, .name = name, .message = "must be a valid JSON object" };
+            if (parsed) |p| fv = bodyFieldVal(p.value.object.get(name));
+        } else continue;
+        if (checkSpecField(
+            typ,
+            required,
+            std.mem.trim(u8, fields[3], " \t"),
+            std.mem.trim(u8, fields[4], " \t"),
+            fields[5],
+            fv,
+        )) |message| return .{ .source = source, .name = name, .message = message };
+    }
+    return null;
+}
+
+/// Full 400 validation response into `out` (cleared first);
+/// returns head length so HEAD can send head only. Keep-alive
+/// aware, unlike writeSimple/loopSimple which always close.
+/// Body shape matches the JS bunFallback:
+/// {"error":"validation failed","issues":[{"source":..,
+/// "name":..,"message":..}]}
+fn buildValidationResponse(out: *std.ArrayList(u8), fail: ValFail, keep_alive: bool) usize {
+    out.clearRetainingCapacity();
+    var escaped_len: usize = 0;
+    for ([_][]const u8{ fail.source, fail.name, fail.message }) |part| {
+        for (part) |c| {
+            escaped_len += switch (c) {
+                '"', '\\', '\n', '\r', '\t' => 2,
+                else => if (c < 0x20) 6 else 1,
+            };
+        }
+    }
+    const body_len = "{\"error\":\"validation failed\",\"issues\":[{\"source\":\"\",\"name\":\"\",\"message\":\"\"}]}".len + escaped_len;
+    out.print(galloc, "HTTP/1.1 400 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+        reasonPhrase(400), body_len, if (keep_alive) "keep-alive" else "close",
+    }) catch {};
+    const head_len = out.items.len;
+    out.appendSlice(galloc, "{\"error\":\"validation failed\",\"issues\":[{\"source\":\"") catch {};
+    appendJsonEscaped(out, fail.source);
+    out.appendSlice(galloc, "\",\"name\":\"") catch {};
+    appendJsonEscaped(out, fail.name);
+    out.appendSlice(galloc, "\",\"message\":\"") catch {};
+    appendJsonEscaped(out, fail.message);
+    out.appendSlice(galloc, "\"}]}") catch {};
+    return head_len;
+}
+
+/// Fast-route token bucket, checked before validation and
+/// before cache/template/echo/static (and before a cache miss
+/// reaches JS). Bucket key = route pattern + "|" + identity:
+/// peer IP for keySource "ip", else that header's value;
+/// missing/empty identity shares the route's "global" bucket.
+/// Identity is capped at 256 bytes so a huge header value
+/// cannot mint huge bucket keys. Map-full/OOM deny (fail
+/// closed), mirroring reliability.rateAllow's `=== 1` check.
+/// Reuses conn.key_buf as scratch: cacheTry/prefixHead, the
+/// only later key_buf users, overwrite it before reading.
+fn rateLimitAllow(route: *FastRoute, head: []const u8, conn: *Conn) bool {
+    var identity: []const u8 = "global";
+    if (std.mem.eql(u8, route.rate_key, "ip")) {
+        const peer = conn.ensurePeer();
+        if (peer.len > 0) identity = peer;
+    } else if (headValueOpt(head, route.rate_key)) |v| {
+        if (v.len > 0) identity = v[0..@min(v.len, 256)];
+    }
+    conn.key_buf.clearRetainingCapacity();
+    conn.key_buf.appendSlice(galloc, route.pattern) catch return false;
+    conn.key_buf.append(galloc, '|') catch return false;
+    conn.key_buf.appendSlice(galloc, identity) catch return false;
+    // Real clock, not server.coarse_ms: a pure fast-route lane
+    // may not refresh the coarse clock, and refill must advance.
+    const now_ms = std.Io.Clock.real.now(globalIo()).toMilliseconds();
+    return rateAllow(conn.key_buf.items, route.rate_capacity, route.rate_refill_per_sec, now_ms) == 1;
+}
+
+/// Full 429 rate-limit response into `out` (cleared first);
+/// returns head length so HEAD can send head only. Keep-alive
+/// aware; body shape matches the JS bunFallback:
+/// {"error":"rate_limited"}
+fn buildRateLimitResponse(out: *std.ArrayList(u8), keep_alive: bool) usize {
+    out.clearRetainingCapacity();
+    const body = "{\"error\":\"rate_limited\"}";
+    out.print(galloc, "HTTP/1.1 429 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+        reasonPhrase(429), body.len, if (keep_alive) "keep-alive" else "close",
+    }) catch {};
+    const head_len = out.items.len;
+    out.appendSlice(galloc, body) catch {};
+    return head_len;
+}
+
 /// Render a template route body into `out` (cleared first).
 /// Placeholders: {{params.x}} {{query.x}} {{headers.x}} {{body}}
-/// {{method}} {{path}}, optional {{json:...}} escaping.
+/// {{method}} {{path}}, optional {{json:...}} escaping. Typed
+/// placeholders {{number:params.id}} {{integer:query.n}}
+/// {{boolean:query.ok}} {{uuid:headers.x}} {{string:query.s}}
+/// (also body.x) render the canonical value, or null when the
+/// field is missing/invalid; json: composes: {{json:number:...}}.
 fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, head: []const u8, body: []const u8, out: *std.ArrayList(u8)) void {
     out.clearRetainingCapacity();
+    // Lazily parsed JSON body for typed {{type:body.x}} only.
+    var parsed_body: ?std.json.Parsed(std.json.Value) = null;
+    defer if (parsed_body) |*p| p.deinit();
+    var body_tried = false;
     const tpl = m.route.body;
     var i: usize = 0;
     while (i < tpl.len) {
@@ -1836,8 +2278,47 @@ fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, h
             json_escape = true;
             expr = std.mem.trim(u8, expr[5..], " \t");
         }
+        // Typed placeholder {{number:params.id}}: canonical
+        // value or null. Unknown type prefix = plain expr.
+        var val_type: ?ValType = null;
+        if (std.mem.indexOfScalar(u8, expr, ':')) |colon| {
+            if (parseValType(expr[0..colon])) |t| {
+                val_type = t;
+                expr = std.mem.trim(u8, expr[colon + 1 ..], " \t");
+            }
+        }
         const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-        const value: []const u8 = if (std.mem.startsWith(u8, expr, "params."))
+        var canon_buf: [1024]u8 = undefined;
+        const value: []const u8 = if (val_type) |t| blk: {
+            var fv = FieldVal{};
+            if (std.mem.startsWith(u8, expr, "params.")) {
+                if (m.paramOpt(expr[7..])) |v| fv = .{ .present = true, .raw = v };
+            } else if (std.mem.startsWith(u8, expr, "query.")) {
+                if (queryValueOpt(target, expr[6..])) |v| fv = .{ .present = true, .raw = v };
+            } else if (std.mem.startsWith(u8, expr, "headers.")) {
+                if (headValueOpt(head, expr[8..])) |v| fv = .{ .present = true, .raw = v };
+            } else if (std.mem.startsWith(u8, expr, "body.")) {
+                if (!body_tried) {
+                    body_tried = true;
+                    if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+                        parsed_body = std.json.parseFromSlice(std.json.Value, galloc, body, .{}) catch null;
+                        if (parsed_body != null and parsed_body.?.value != .object) {
+                            parsed_body.?.deinit();
+                            parsed_body = null;
+                        }
+                    }
+                }
+                if (parsed_body) |p| fv = bodyFieldVal(p.value.object.get(expr[5..]));
+            } else if (std.mem.eql(u8, expr, "body")) {
+                fv = .{ .present = true, .raw = body };
+            } else if (std.mem.eql(u8, expr, "method")) {
+                fv = .{ .present = true, .raw = method };
+            } else if (std.mem.eql(u8, expr, "path")) {
+                fv = .{ .present = true, .raw = target[0..q] };
+            }
+            const tv = typedValue(t, fv, &canon_buf) orelse break :blk "null";
+            break :blk tv.canonical;
+        } else if (std.mem.startsWith(u8, expr, "params."))
             m.param(expr[7..])
         else if (std.mem.startsWith(u8, expr, "query."))
             queryValue(target, expr[6..])
@@ -3348,6 +3829,39 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                 const fmatch = server.fastMatch(key, hr.method, hr.target[0..q]);
                 if (fmatch) |fm| {
                     const r = fm.route;
+                    // Rate limit first, then validation, both
+                    // before cache/template/echo/static (and
+                    // before a cache miss reaches JS).
+                    if (r.rate_capacity > 0 and !rateLimitAllow(r, hr.head, conn)) {
+                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive);
+                        const is_head_r = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                        const ok = blk: {
+                            conn.writeAll(conn.render_buf.items[0..if (is_head_r) head_len else conn.render_buf.items.len]) catch break :blk false;
+                            break :blk true;
+                        };
+                        noteServed(server);
+                        freeHead(&hr);
+                        if (body_owned and body.len > 0) galloc.free(body);
+                        if (!ok or !hr.keep_alive) return .destroy;
+                        if (shouldYield(server, conn)) return .requeue;
+                        continue;
+                    }
+                    if (r.validate.len > 0) {
+                        if (validateFastRoute(&fm, hr.target, hr.head, body)) |fail| {
+                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive);
+                            const is_head_v = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                            const ok = blk: {
+                                conn.writeAll(conn.render_buf.items[0..if (is_head_v) head_len else conn.render_buf.items.len]) catch break :blk false;
+                                break :blk true;
+                            };
+                            noteServed(server);
+                            freeHead(&hr);
+                            if (body_owned and body.len > 0) galloc.free(body);
+                            if (!ok or !hr.keep_alive) return .destroy;
+                            if (shouldYield(server, conn)) return .requeue;
+                            continue;
+                        }
+                    }
                     if (r.cache_ttl_ms > 0) {
                         if (cacheTry(server, r, hr.method, hr.target, hr.head, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
                             _ = r.cache_hits.fetchAdd(1, .monotonic);
@@ -4714,6 +5228,37 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                 }
                 if (fmatch) |fm| {
                     const r = fm.route;
+                    // Rate limit first, then validation, both
+                    // before cache/template/echo/static (and
+                    // before a cache miss reaches JS).
+                    if (r.rate_capacity > 0 and !rateLimitAllow(r, head_slice, conn)) {
+                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive);
+                        const is_head_r = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                        const ok = loopWrite(loop, conn, conn.render_buf.items[0..if (is_head_r) head_len else conn.render_buf.items.len], &.{});
+                        noteServed(server);
+                        conn.rstart += total;
+                        if (conn.rstart >= conn.rend) { conn.rstart = 0; conn.rend = 0; }
+                        if (!ok) { conn.dead = true; return; }
+                        if (!hr.keep_alive) conn.close_after = true;
+                        served_here += 1;
+                        if (served_here >= 128 and conn.rstart < conn.rend) { loop.queueDone(conn); return; }
+                        continue;
+                    }
+                    if (r.validate.len > 0) {
+                        if (validateFastRoute(&fm, hr.target, head_slice, body_slice)) |fail| {
+                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive);
+                            const is_head_v = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
+                            const ok = loopWrite(loop, conn, conn.render_buf.items[0..if (is_head_v) head_len else conn.render_buf.items.len], &.{});
+                            noteServed(server);
+                            conn.rstart += total;
+                            if (conn.rstart >= conn.rend) { conn.rstart = 0; conn.rend = 0; }
+                            if (!ok) { conn.dead = true; return; }
+                            if (!hr.keep_alive) conn.close_after = true;
+                            served_here += 1;
+                            if (served_here >= 128 and conn.rstart < conn.rend) { loop.queueDone(conn); return; }
+                            continue;
+                        }
+                    }
                     if (r.cache_ttl_ms > 0) {
                         if (cacheTry(server, r, hr.method, hr.target, head_slice, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
                             _ = r.cache_hits.fetchAdd(1, .monotonic);
@@ -6864,6 +7409,8 @@ fn freeFastRoute(route: *FastRoute) void {
     if (route.full_close.len > 0) galloc.free(route.full_close);
     if (route.pattern.len > 0) galloc.free(route.pattern);
     if (route.vary.len > 0) galloc.free(route.vary);
+    if (route.validate.len > 0) galloc.free(route.validate);
+    if (route.rate_key.len > 0) galloc.free(route.rate_key);
     var it = route.cache_map.iterator();
     while (it.next()) |e| {
         galloc.free(e.key_ptr.*);
@@ -6877,7 +7424,11 @@ fn freeFastRoute(route: *FastRoute) void {
 
 /// Install/replace the fast-route table. Format: u32 count; per route
 /// key_len u32 ("GET /path"), status u16, head_len u32, body_len u32,
-/// key, head (header lines, no trailing CRLF needed), body.
+/// flags u32 (1 echo, 2 template, 4 cache, 8 validate/rate),
+/// ttl_ms u32, vary_len u32, key, head (header lines, no
+/// trailing CRLF needed), body, vary payload (flag 8:
+/// "varyNames\0validateSpec", spec may carry a
+/// rate.limit|capacity|refillPerSec|keySource line).
 /// Responses are prebuilt here (keep-alive + close variants) so a hit
 /// is one hash lookup + one writev in Zig. Returns routes installed.
 pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len: usize) i64 {
@@ -6948,7 +7499,48 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         route.template = route_flags & 2 != 0;
         route.echo = route_flags & 1 != 0;
         if (route_flags & 4 != 0) route.cache_ttl_ms = ttl_ms;
-        route.vary = galloc.dupe(u8, vary) catch &.{};
+        // Flag 8: vary payload is "varyNames\0validateSpec";
+        // before the NUL stays vary names, after it is the
+        // validation spec. No NUL = no spec, all vary.
+        var vary_part = vary;
+        var validate_spec: []const u8 = &.{};
+        if (route_flags & 8 != 0) {
+            if (std.mem.indexOfScalar(u8, vary, 0)) |nul| {
+                vary_part = vary[0..nul];
+                validate_spec = vary[nul + 1 ..];
+            }
+        }
+        route.vary = galloc.dupe(u8, vary_part) catch &.{};
+        route.validate = galloc.dupe(u8, validate_spec) catch &.{};
+        // Rate limit rides the same spec payload as one
+        // rate.limit|capacity|refillPerSec|keySource line;
+        // parse it out here so a hit never re-parses. JS
+        // validates the options at startup; a malformed line
+        // from a hand-built payload installs no limit.
+        var rate_key_part: []const u8 = &.{};
+        {
+            var spec_lines = std.mem.splitScalar(u8, validate_spec, '\n');
+            while (spec_lines.next()) |line_raw| {
+                const line = std.mem.trim(u8, line_raw, " \t\r");
+                if (!std.mem.startsWith(u8, line, "rate.limit|")) continue;
+                var fields: [4][]const u8 = @splat(&.{});
+                var fit = std.mem.splitScalar(u8, line, '|');
+                var fi: usize = 0;
+                while (fit.next()) |f| : (fi += 1) {
+                    if (fi < fields.len) fields[fi] = std.mem.trim(u8, f, " \t");
+                }
+                const capacity = std.fmt.parseFloat(f64, fields[1]) catch continue;
+                const refill = std.fmt.parseFloat(f64, fields[2]) catch continue;
+                if (!std.math.isFinite(capacity) or capacity < 1 or
+                    !std.math.isFinite(refill) or refill < 0 or
+                    fields[3].len == 0) continue;
+                route.rate_capacity = capacity;
+                route.rate_refill_per_sec = refill;
+                rate_key_part = fields[3];
+                break; // first valid rate line wins
+            }
+        }
+        route.rate_key = galloc.dupe(u8, rate_key_part) catch &.{};
         // Exact tokens only: "x-cookie" must not count as varying
         // on Cookie (that bypassed the credential cache guard).
         {
@@ -7026,11 +7618,13 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
                 freeFastRoute(old.value);
             }
         }
-        // OOM dupes installed empty pattern/body/vary: fail the
-        // whole install and keep the old table instead.
+        // OOM dupes installed empty pattern/body/vary/validate:
+        // fail the whole install and keep the old table instead.
         if ((key.len > 0 and route.pattern.len == 0) or
             (body.len > 0 and route.body.len == 0 and !(status < 200 or status == 204 or status == 304)) or
-            (vary.len > 0 and route.vary.len == 0) or
+            (vary_part.len > 0 and route.vary.len == 0) or
+            (validate_spec.len > 0 and route.validate.len == 0) or
+            (rate_key_part.len > 0 and route.rate_key.len == 0) or
             route.head_keep.len == 0 or route.head_close.len == 0 or
             (route_flags & 3 == 0 and (route.full_keep.len == 0 or route.full_close.len == 0)))
         {

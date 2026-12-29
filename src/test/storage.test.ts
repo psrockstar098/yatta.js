@@ -357,7 +357,7 @@ describe("Yatta Storage — High-Performance Storage Layer", () => {
   });
 });
 
-describe("the world-readable warning", () => {
+describe("the closed-by-default warning", () => {
   const WARN_DIR = path.resolve("./storage/test_warn");
 
   const baseConfig = {
@@ -405,6 +405,83 @@ describe("the world-readable warning", () => {
     try {
       if (fs.existsSync(WARN_DIR)) fs.rmSync(WARN_DIR, { recursive: true, force: true });
     } catch {}
+  });
+});
+
+describe("safe default: no authorizer, no publicReads acknowledgement", () => {
+  const DIR = path.resolve("./storage/test_safe_default");
+  const SECRET = "storage-secret-signing-key-32-chars-long!";
+
+  function make(extra: Record<string, unknown> = {}) {
+    fs.mkdirSync(DIR, { recursive: true });
+    return createStorage({
+      default: "local",
+      secret: SECRET,
+      disks: {
+        local: { driver: "local", baseDir: DIR, publicUrl: "/storage/files" },
+      },
+      ...extra,
+    } as any);
+  }
+
+  afterEach(() => {
+    try {
+      fs.rmSync(DIR, { recursive: true, force: true });
+    } catch {}
+  });
+
+  it("refuses the explorer and direct file reads, signed URLs still work", async () => {
+    const closed = make();
+    await closed.defaultDisk.upload("doc.txt", "confidential");
+
+    const explorer = await closed.handleRequest(
+      new Request("http://localhost/storage/"),
+      "/storage",
+    );
+    expect(explorer.status).toBe(403);
+
+    const direct = await closed.handleRequest(
+      new Request("http://localhost/storage/files/doc.txt"),
+      "/storage",
+    );
+    expect(direct.status).toBe(403);
+
+    const signed = await closed.defaultDisk.signedUrl("doc.txt", {
+      expiresIn: "10m",
+    });
+    const viaSigned = await closed.handleRequest(
+      new Request(`http://localhost${signed}`),
+      "/storage",
+    );
+    expect(viaSigned.status).toBe(200);
+    expect(await viaSigned.text()).toBe("confidential");
+  });
+
+  it("publicReads: true opens file reads but never the explorer", async () => {
+    const open = make({ publicReads: true });
+    await open.defaultDisk.upload("doc.txt", "public");
+
+    const direct = await open.handleRequest(
+      new Request("http://localhost/storage/files/doc.txt"),
+      "/storage",
+    );
+    expect(direct.status).toBe(200);
+    expect(await direct.text()).toBe("public");
+
+    const explorer = await open.handleRequest(
+      new Request("http://localhost/storage/"),
+      "/storage",
+    );
+    expect(explorer.status).toBe(403);
+  });
+
+  it("an authorizer unlocks the explorer when it approves", async () => {
+    const guarded = make({ authorize: () => true });
+    const explorer = await guarded.handleRequest(
+      new Request("http://localhost/storage/"),
+      "/storage",
+    );
+    expect(explorer.status).toBe(200);
   });
 });
 

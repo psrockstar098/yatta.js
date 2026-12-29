@@ -421,9 +421,15 @@ export interface MultiDiskStorageConfig {
   /** Global authorization guard for request handling. */
   authorize?: StorageAuthorizer;
   /**
-   * Acknowledgement that the default world-readable reads are intended, which
-   * silences the constructor warning whose message names this option. It does
-   * not change any behaviour — an `authorize` callback still overrides it.
+   * Explicit acknowledgement that direct file reads
+   * (`GET <mount>/files/<key>`) are public. Without an `authorize`
+   * callback and without this acknowledgement, HTTP reads are refused
+   * (403) and the explorer UI is not served at all; signed URLs keep
+   * working either way, since the signature is the authorization.
+   * The explorer additionally always requires an `authorize`
+   * callback — `publicReads` never makes it public. When an
+   * `authorize` callback is set it decides every action and this
+   * option has no effect.
    */
   publicReads?: boolean;
 }
@@ -1720,12 +1726,12 @@ export class LocalStorageDriver implements IStorageDriver {
     const scanRoot = prefixDir
       ? path.join(this.baseDir, prefixDir)
       : this.baseDir;
-    // A prefix like "f.txt/" (WebDAV asking whether f.txt is a collection)
+    // A prefix like "f.txt/" (a caller asking whether f.txt is a collection)
     // points the scan at the file itself, and globbing a file throws
     // ENOTDIR. A file is not a directory, so there is nothing to list.
     // A missing scan root has no children either: returning here skips a
-    // glob scan of a directory that does not exist (WebDAV's isCollection
-    // asks this on every miss, so the scan ran on every 404).
+    // glob scan of a directory that does not exist (collection checks
+    // ask this on every miss, so the scan ran on every 404).
     //
     // statFile() is the wrong probe here: it returns null for directories
     // as well as missing paths, so a `!rootStat` check on its result would
@@ -3054,6 +3060,7 @@ export class StorageManager {
   private disks = new Map<string, StorageDisk>();
   private defaultDiskName = "default";
   private authorizer?: StorageAuthorizer;
+  private publicReads = false;
 
   /**
    * @param config Single disk or multi-disk configuration.
@@ -3063,6 +3070,7 @@ export class StorageManager {
       this.defaultDiskName =
         config.default ?? Object.keys(config.disks)[0] ?? "default";
       this.authorizer = config.authorize;
+      this.publicReads = config.publicReads === true;
       const sec = config.security;
 
       for (const [name, diskCfg] of Object.entries(config.disks)) {
@@ -3076,13 +3084,17 @@ export class StorageManager {
     } else {
       const cfg = config as SingleDiskStorageConfig;
       this.authorizer = cfg.authorize;
+      this.publicReads = cfg.publicReads === true;
       this.disks.set(
         this.defaultDiskName,
         this.createDisk(cfg, cfg.security, cfg.secret),
       );
     }
 
-    // Warn if no authorizer is configured — files are world-readable by default.
+    // Warn if no authorizer is configured and public reads were not
+    // acknowledged: HTTP reads and the explorer stay closed (403)
+    // until the operator picks one, which surprises anyone expecting
+    // the old world-readable default.
     // Fleet worker threads hold their own copy of this module but no fleet traffic
     // ever reaches their copy of the manager; the host thread's copy is the one this
     // warning is about, and printing it per thread is how it looks like the system
@@ -3095,9 +3107,11 @@ export class StorageManager {
       process.env.YATTA_FLEET_THREAD !== "1"
     ) {
       console.warn(
-        "[yatta] WARNING: Storage has no 'authorize' callback configured. " +
-        "All stored files are world-readable via GET /storage/files/<key>. " +
-        "Configure an authorizer to restrict access, or set publicReads: true to acknowledge."
+        "[yatta] WARNING: Storage has no 'authorize' callback configured " +
+        "and publicReads is not set, so HTTP file reads and the storage " +
+        "explorer are disabled (403); signed URLs still work. Configure " +
+        "an 'authorize' callback, or set publicReads: true to acknowledge " +
+        "that GET /storage/files/<key> is public."
       );
     }
   }
@@ -3602,18 +3616,27 @@ export class StorageManager {
 
     // Keys are normalised BEFORE the authorizer sees them. Otherwise a policy such as
     // `key.startsWith("user123/")` is bypassed by "user123/../admin/x", which the storage
-    // layer later resolves to "admin/x". Without an authorizer only reads are allowed:
-    // list/upload/delete/sign must be opted into by configuring `authorize`.
+    // layer later resolves to "admin/x".
+    //
+    // Safe default: without an authorizer, NOTHING here is public.
+    // Direct file reads open only when the operator explicitly
+    // acknowledged them with `publicReads: true`; list/upload/
+    // delete/sign always require an `authorize` callback. Signed
+    // URLs bypass this check entirely (the HMAC is the credential),
+    // so private-by-default never breaks signed delivery.
     const authCheck = async (
       action: StorageAction,
       key?: string,
     ): Promise<Response | null> => {
       const safeKey = key === undefined ? undefined : sanitizeKey(key);
       if (!this.authorizer) {
-        if (action === "read") return null;
+        if (action === "read" && this.publicReads) return null;
         return Response.json(
           {
-            error: `"${action}" is disabled: configure an 'authorize' callback to enable it`,
+            error:
+              action === "read"
+                ? `"read" is disabled: configure an 'authorize' callback, or set publicReads: true to acknowledge public file reads`
+                : `"${action}" is disabled: configure an 'authorize' callback to enable it`,
           },
           { status: 403 },
         );
@@ -3633,8 +3656,21 @@ export class StorageManager {
       return null;
     };
 
-    // 1. Dashboard Root
+    // 1. Dashboard Root (explorer UI). Never public: it is a
+    // management surface (list/upload/delete/sign controls), so it
+    // requires an `authorize` callback that approves the read —
+    // `publicReads: true` acknowledges public file reads only and
+    // does not open the explorer.
     if (subpath === "" || subpath === "/") {
+      if (!this.authorizer) {
+        return Response.json(
+          {
+            error:
+              "Storage explorer is disabled: configure an 'authorize' callback to enable it",
+          },
+          { status: 403 },
+        );
+      }
       const forbidden = await authCheck("read");
       if (forbidden) return forbidden;
       return this.renderUI({ mountPath: cleanPrefix });

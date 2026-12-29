@@ -6,6 +6,39 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Removed / breaking — protocol surface cut + safe defaults (2026-12-29)
+- **BREAKING: MCP, WebDAV, gRPC-Web, DNS-over-HTTPS and WebFinger
+  are removed.** The `/mcp`, `/dav`, `/grpc-web`, `/dns-query` and
+  `/.well-known/webfinger` mounts are gone (those paths now fall
+  through to your file routes), the `yatta.js/mcp`, `yatta.js/webdav`,
+  `yatta.js/grpcweb`, `yatta.js/doh` and `yatta.js/webfinger`
+  subpath exports are deleted, and `MCP_ENABLED`,
+  `MCP_ALLOW_WRITE_FOR_ALL`, `MCP_REQUIRE_ADMIN`, `WEBDAV_ENABLED`,
+  `WEBDAV_ALLOW_ANONYMOUS` and `WEBDAV_ALLOW_ANY_USER` no longer do
+  anything. OAuth 2.0 + OIDC stay.
+- **BREAKING: OAuth/OIDC mount only when configured.** `/oauth/*`
+  and `/.well-known/openid-configuration` are served only when
+  `OAUTH_CLIENTS` is a non-empty JSON list or `OAUTH_ENABLED=1`;
+  otherwise they fall through to file routing (404 by default).
+- **BREAKING: storage is private by default.** With no `authorize`
+  callback, direct reads (`GET /storage/files/<key>`) now answer 403
+  unless you explicitly acknowledge public reads with
+  `publicReads: true`, and the storage explorer UI is never public —
+  it requires an `authorize` callback. Signed URLs are unchanged:
+  the signature is the credential, so signed delivery keeps working
+  with no authorizer and no acknowledgement.
+- The shipped `/realtime` endpoint now rate-limits inbound
+  WebSocket messages by default: 100 messages per client per 10s
+  window, then the socket is closed with code 1008. Build your own
+  `createRealtime({ rateLimit: ... })` for a different budget.
+
+### Added — zero-JS routes wave (2026-12-29)
+- Fast routes: declarative `validate` (params/query/headers/body,
+  400 in Zig), `jsonShape` typed JSON templates, `rateLimit`
+  token bucket (429 in Zig), and opt-in `autoFastRoutes`
+  promotion of repeated identical public GET responses to Zig
+  with TTL expiry back to JS. Bun fallback mirrors all four.
+
 ### Fixed — native audit wave 4 (2026-12-29, Google AI Studio review)
 - Graceful `stop(false)` in single-thread mode now tears down
   loop conns/epfd/wake_fd/item caches (was a permanent leak).

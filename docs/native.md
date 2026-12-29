@@ -241,6 +241,23 @@ server.native; // true = Zig server, false = Bun.serve fallback
   never cached) and hits serve from Zig until TTL expires.
   `server.stats()` reports `cache_hits=`/`cache_misses=`.
   Only opt in routes whose response is safe to reuse.
+- **Zero-JS validation, JSON shapes, rate limits (2026-12-29).**
+  Fast routes can declare `validate` (params/query/headers/body
+  JSON fields: string/number/integer/boolean/uuid, required,
+  min/max, enum) and `rateLimit` (token bucket per IP or header);
+  Zig rejects with 400/429 before JS, cache, or template work.
+  `jsonShape` compiles a JSON object with typed placeholders
+  (`"{{params.id:number}}"`, `"{{query.q}}"`) to a Zig-rendered
+  template — numbers/booleans unquoted, strings escaped, invalid
+  typed values render `null`. `autoFastRoutes: true` (or
+  `{ after, ttlMs, maxRoutes }`) promotes a GET route to Zig
+  after N identical public 200 responses (no credentials, no
+  Set-Cookie/private/no-store, no query) and expires it back to
+  JS after the TTL. Complex handlers stay JS, unchanged.
+  Events/jobs/cache/rate/circuit state already lives in Zig
+  (`nativeEvents`, `nativeJobs`, `nativeCache`, `reliability`);
+  durable jobs stay on SQLite — BEAT is the shared multi-process
+  lane (`beatLane`/`beatPipeline`), not a durability replacement.
 - Template/cache big bench (100k c=1000, 100k c=2000, echo
   50k c=500, 3,000 idle held then served; median of 3
   alternating runs, 0 errors, VM noisy): template
