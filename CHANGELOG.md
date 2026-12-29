@@ -6,6 +6,25 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Changed — worker runtime tuning from laptop benchmarks (2026-12-29)
+- **Low-core default topology is now 1 CPU + 1 IO** on hosts with
+  <=2 cores (was 1+2; benchmarks hardcoded 2+2). A 2-core laptop
+  sweep measured 1+1 at 128,491 ops/s vs 111,465 for 2+2 —
+  extra threads fight the main thread for cores. Explicit
+  `cpuWorkers`/`ioWorkers` still override.
+- **One shared deadline timer** replaces per-task `setTimeout`
+  in the scheduler; sync subsystem handlers reply in the same
+  worker turn with no promise hop. Burst dispatch measured
+  ~20-44% faster at 50k concurrent tasks.
+- **Opt-in backpressure:** `maxQueuedPerWorker` bounds queued
+  tasks per worker; dispatch past the bound rejects with the
+  exported `QueueFullError` instead of growing in-flight memory
+  unboundedly. Unset keeps the previous unbounded behavior.
+- Benchmark hygiene: warmup + GC between rungs, burst-to-
+  completion latency (enqueue time included), default topology
+  in `benchmark`/`bench:workloads`, and labeled Yatta Native /
+  Yatta Native Fast entries in `bench:comparison`.
+
 ### Removed / breaking — protocol surface cut + safe defaults (2026-12-29)
 - **BREAKING: MCP, WebDAV, gRPC-Web, DNS-over-HTTPS and WebFinger
   are removed.** The `/mcp`, `/dav`, `/grpc-web`, `/dns-query` and

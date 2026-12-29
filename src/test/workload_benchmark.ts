@@ -68,13 +68,14 @@ async function runWorkloadTest(
   payloadFactory: (idx: number) => any,
   concurrency: number,
 ) {
+  Bun.gc(true);
   const latencies: number[] = [];
+  // Burst t0: latency includes enqueue (see benchmark.ts note).
   const t0 = performance.now();
 
   const tasks = Array.from({ length: concurrency }).map(async (_, idx) => {
-    const s = performance.now();
     await runtime.execute(graphId, handlerName, payloadFactory(idx));
-    latencies.push(performance.now() - s);
+    latencies.push(performance.now() - t0);
   });
 
   await Promise.all(tasks);
@@ -101,7 +102,7 @@ async function runSuite() {
     "=========================================================================\n",
   );
 
-  const runtime = new FrameworkRuntime({ cpuWorkers: 2, ioWorkers: 2 });
+  const runtime = new FrameworkRuntime(); // default topology (1+1 on <=2 cores)
   await runtime.start();
 
   const ioGraph = await runtime.registerSubsystem({
@@ -117,6 +118,12 @@ async function runSuite() {
   });
 
   const concurrencyTiers = [1_000, 5_000, 10_000, 25_000, 50_000];
+
+  // Warmup: JIT + worker pools at steady state before measuring.
+  await Promise.all(
+    Array.from({ length: 2_000 }, () => runtime.execute(ioGraph, "fastPing", null)),
+  );
+  Bun.gc(true);
 
   // ──────────────────────────────────────────────────────────────────────────
   // WORKLOAD 1: FAST PING (Baseline IPC Overhead)

@@ -68,11 +68,18 @@ self.onmessage = async (event: MessageEvent<IPCRequest>) => {
         totalExecuted++;
         let result: unknown;
         try {
-          result = await graphManager.execute(
+          const out = graphManager.execute(
             req.graphId,
             req.handler,
             req.payload,
           );
+          // Sync handler: reply in the same turn, no microtask hop.
+          result =
+            out !== null &&
+            (typeof out === "object" || typeof out === "function") &&
+            typeof (out as any).then === "function"
+              ? await out
+              : out;
         } finally {
           // Previously skipped when the handler threw, leaking the gauge.
           activeTasks--;
@@ -91,26 +98,39 @@ self.onmessage = async (event: MessageEvent<IPCRequest>) => {
         activeTasks += batchSize;
         totalExecuted += batchSize;
 
-        let results;
+        let results: Array<{ id: number; success: boolean; data?: unknown; error?: string }>;
         try {
-          results = await Promise.all(
-            req.tasks.map(async (t) => {
-              try {
-                const res = await graphManager.execute(
-                  t.graphId,
-                  t.handler,
-                  t.payload,
+          // Sync handlers settle inline; only thenables go through
+          // Promise.all, so an all-sync batch replies in one turn.
+          const mapped = req.tasks.map((t) => {
+            try {
+              const out = graphManager.execute(t.graphId, t.handler, t.payload);
+              if (
+                out !== null &&
+                (typeof out === "object" || typeof out === "function") &&
+                typeof (out as any).then === "function"
+              ) {
+                return (out as Promise<unknown>).then(
+                  (res) => ({ id: t.id, success: true, data: res }),
+                  (err: any) => ({
+                    id: t.id,
+                    success: false,
+                    error: err?.message || String(err),
+                  }),
                 );
-                return { id: t.id, success: true, data: res };
-              } catch (err: any) {
-                return {
-                  id: t.id,
-                  success: false,
-                  error: err?.message || String(err),
-                };
               }
-            }),
-          );
+              return { id: t.id, success: true, data: out };
+            } catch (err: any) {
+              return {
+                id: t.id,
+                success: false,
+                error: err?.message || String(err),
+              };
+            }
+          });
+          results = mapped.some((m) => m instanceof Promise)
+            ? await Promise.all(mapped)
+            : (mapped as typeof results);
         } finally {
           activeTasks -= batchSize;
         }

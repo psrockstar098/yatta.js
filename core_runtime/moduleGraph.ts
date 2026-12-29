@@ -235,15 +235,19 @@ export class ModuleGraphManager {
     this.graphs.set(graphId, graph);
   }
 
-  public async execute(
+  /**
+   * Sync handlers return directly (no promise hop per task);
+   * async handlers return their promise. Callers check thenable.
+   */
+  public execute(
     graphId: string,
     handlerName: string,
     payload: unknown,
-  ): Promise<unknown> {
+  ): Promise<unknown> | unknown {
     const graph = this.graphs.get(graphId);
     if (!graph) throw new Error(`Graph ${graphId} not found.`);
 
-    return await graph.runSafe((mod) => {
+    return graph.runSafe((mod) => {
       const fn = mod[handlerName];
       // Reject inherited Object.prototype members ("constructor",
       // "toString", ...) so a handler name can't reach built-ins.

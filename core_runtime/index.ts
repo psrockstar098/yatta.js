@@ -5,6 +5,8 @@ export {
   type FleetHealth,
   WorkerCrashError,
   TaskTimeoutError,
+  WorkPausedError,
+  QueueFullError,
   type SchedulerOptions,
   type ManagedWorker,
 } from "./scheduler";

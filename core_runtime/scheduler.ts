@@ -56,6 +56,11 @@ interface PendingRequest {
    * in `pendingRequests` but must not be counted in `activeTasks`.
    */
   countsAsActive?: boolean;
+  /** Task deadline bookkeeping for the shared deadline timer. */
+  deadlineAt?: number;
+  timeoutMs?: number;
+  graphId?: string;
+  handler?: string;
 }
 
 interface QueuedTask {
@@ -65,8 +70,28 @@ interface QueuedTask {
   payload: unknown;
   resolve: (val: any) => void;
   reject: (err: any) => void;
-  /** Deadline armed at dispatch time; also covers time spent waiting in queue. */
-  timer?: ReturnType<typeof setTimeout>;
+  /** Epoch-ms deadline armed at dispatch; queue wait counts against it. */
+  deadlineAt?: number;
+  timeoutMs?: number;
+}
+
+/**
+ * Thrown when a bounded queue (`maxQueuedPerWorker`) is full.
+ * Backpressure the caller can act on (shed, retry later, 503)
+ * instead of unbounded in-flight memory growth under burst load.
+ */
+export class QueueFullError extends Error {
+  public readonly isQueueFull = true;
+  constructor(
+    public readonly graphId: string,
+    public readonly limit: number,
+  ) {
+    super(
+      `Queue full for graph "${graphId}": ${limit} task(s) already queued ` +
+        `(maxQueuedPerWorker). Shed load or raise the bound.`,
+    );
+    this.name = "QueueFullError";
+  }
 }
 
 /** Thrown into every in-flight request when its hosting worker dies. */
@@ -271,6 +296,13 @@ export interface SchedulerOptions {
    * Set to 0 to disable deadlines entirely.
    */
   taskTimeoutMs?: number;
+  /**
+   * Bounded queue per worker: dispatch rejects with QueueFullError
+   * once this many tasks are waiting (not counting active ones).
+   * Unset = unbounded (previous behavior). Set it to cap in-flight
+   * memory under burst load, e.g. 50k concurrent 2KB payloads.
+   */
+  maxQueuedPerWorker?: number;
 }
 
 export interface FleetHealth {
@@ -309,11 +341,19 @@ export class HardwareAwareScheduler {
   private roundRobinCursor = new Map<string, number>();
 
   private envAllowlist: string[];
+  private maxQueuedPerWorker?: number;
+  /** One shared timer for the earliest task deadline (see armDeadlineTimer). */
+  private deadlineTimer?: ReturnType<typeof setTimeout>;
+  private nextDeadlineAt = Infinity;
 
   constructor(options?: SchedulerOptions) {
     this.topology = this.computeTopology(options);
     this.defaultTaskTimeoutMs = options?.taskTimeoutMs ?? 30_000;
     this.envAllowlist = options?.envAllowlist ?? [];
+    this.maxQueuedPerWorker = nonNegInt(
+      "maxQueuedPerWorker",
+      options?.maxQueuedPerWorker,
+    );
   }
 
   public computeTopology(options?: SchedulerOptions): HardwareTopology {
@@ -321,9 +361,13 @@ export class HardwareAwareScheduler {
     const cpuWorkers =
       nonNegInt("cpuWorkers", options?.cpuWorkers) ??
       (cores <= 2 ? 1 : Math.max(1, Math.floor(cores * 0.35)));
+    // Low-core hosts (2-vCPU containers/laptops): 1 CPU + 1 IO.
+    // Dominic's 2-core laptop sweep: 1+1 = 128,491 ops/s vs the old
+    // oversubscribed pools (1+2 default, 2+2 in benches) at
+    // 111,465 ops/s — extra threads fight the main thread for cores.
     const ioWorkers =
       nonNegInt("ioWorkers", options?.ioWorkers) ??
-      (cores <= 2 ? 2 : Math.min(16, Math.floor(cores * 0.8)));
+      (cores <= 2 ? 1 : Math.min(16, Math.floor(cores * 0.8)));
 
     return {
       cpuCores: cores,
@@ -595,7 +639,6 @@ export class HardwareAwareScheduler {
       pending.reject(crashError);
     }
     for (const task of queued) {
-      if (task.timer) clearTimeout(task.timer);
       task.reject(crashError);
     }
 
@@ -836,41 +879,6 @@ export class HardwareAwareScheduler {
       const timeoutMs =
         this.graphTimeouts.get(graphId) ?? this.defaultTaskTimeoutMs;
 
-      // Deadline starts at dispatch so queue wait counts against it.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const pending = target.pendingRequests.get(id);
-
-          if (pending) {
-            // Dispatched: abandon it and release the slot.
-            target.pendingRequests.delete(id);
-            target.activeTasks--;
-            pending.reject(new TaskTimeoutError(graphId, handler, timeoutMs));
-
-            if (target.maxConcurrency === 1) {
-              // A single-slot (CPU) worker that blew its deadline is almost
-              // certainly wedged in a sync loop and can't be cancelled
-              // cooperatively; recycle the thread instead of feeding it more.
-              this.handleWorkerFailure(
-                target,
-                `task '${handler}' exceeded ${timeoutMs}ms`,
-              );
-            } else {
-              this.drainWorkerQueue(target);
-            }
-            return;
-          }
-
-          // Still queued: owns no slot, but must be dropped or it would
-          // later be dispatched with a dead timer.
-          if (target.queue.removeQueued(id)) {
-            reject(new TaskTimeoutError(graphId, handler, timeoutMs));
-          }
-        }, timeoutMs);
-        unref(timer);
-      }
-
       const task: QueuedTask = {
         id,
         graphId,
@@ -878,11 +886,21 @@ export class HardwareAwareScheduler {
         payload,
         resolve,
         reject,
-        timer,
+        // Deadline starts at dispatch so queue wait counts against it.
+        // No per-task setTimeout: 50k timers cost ~20% burst throughput
+        // (measured); one shared timer tracks the earliest deadline.
+        deadlineAt: timeoutMs > 0 ? Date.now() + timeoutMs : undefined,
+        timeoutMs: timeoutMs > 0 ? timeoutMs : undefined,
       };
+      if (task.deadlineAt !== undefined) this.armDeadlineTimer(task.deadlineAt);
 
       if (target.activeTasks < target.maxConcurrency) {
         this.startOne(target, task);
+      } else if (
+        this.maxQueuedPerWorker !== undefined &&
+        target.queue.length >= this.maxQueuedPerWorker
+      ) {
+        return reject(new QueueFullError(graphId, this.maxQueuedPerWorker));
       } else {
         target.queue.push(task);
       }
@@ -937,11 +955,15 @@ export class HardwareAwareScheduler {
         payload,
         resolve: resolve as (value: unknown) => void,
         reject,
-        timer: undefined,
       };
 
       if (worker.activeTasks < worker.maxConcurrency) {
         this.startOneFast(worker, task);
+      } else if (
+        this.maxQueuedPerWorker !== undefined &&
+        worker.queue.length >= this.maxQueuedPerWorker
+      ) {
+        return reject(new QueueFullError(graphId, this.maxQueuedPerWorker));
       } else {
         worker.queue.push(task);
       }
@@ -954,7 +976,6 @@ export class HardwareAwareScheduler {
     worker.pendingRequests.set(t.id, {
       resolve: t.resolve,
       reject: t.reject,
-      timer: undefined,
       countsAsActive: true,
     });
     try {
@@ -978,8 +999,11 @@ export class HardwareAwareScheduler {
     worker.pendingRequests.set(t.id, {
       resolve: t.resolve,
       reject: t.reject,
-      timer: t.timer,
       countsAsActive: true,
+      deadlineAt: t.deadlineAt,
+      timeoutMs: t.timeoutMs,
+      graphId: t.graphId,
+      handler: t.handler,
     });
     try {
       worker.worker.postMessage({
@@ -1000,6 +1024,76 @@ export class HardwareAwareScheduler {
         err instanceof Error ? err.message : String(err),
         );
     }
+  }
+
+  /**
+   * Shared deadline timer: one setTimeout for the earliest live
+   * deadline instead of one per task. Healthy tasks settle and
+   * vanish from pending/queue, so when the timer fires the scan
+   * only sees live work; it expires what's due and re-arms for
+   * the next earliest. Per-task timers measured ~20% of burst
+   * throughput at 50k concurrent tasks.
+   */
+  private armDeadlineTimer(deadlineAt: number): void {
+    if (deadlineAt >= this.nextDeadlineAt) return;
+    this.nextDeadlineAt = deadlineAt;
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
+    this.deadlineTimer = setTimeout(
+      () => this.expireDeadlines(),
+      Math.max(0, deadlineAt - Date.now()),
+    );
+    unref(this.deadlineTimer);
+  }
+
+  private expireDeadlines(): void {
+    this.deadlineTimer = undefined;
+    this.nextDeadlineAt = Infinity;
+    const now = Date.now();
+    let next = Infinity;
+    for (const w of this.workers) {
+      if (w.crashed) continue;
+      for (const [id, pending] of [...w.pendingRequests]) {
+        if (pending.deadlineAt === undefined) continue;
+        if (pending.deadlineAt > now) {
+          next = Math.min(next, pending.deadlineAt);
+          continue;
+        }
+        w.pendingRequests.delete(id);
+        if (pending.countsAsActive) w.activeTasks--;
+        pending.reject(
+          new TaskTimeoutError(
+            pending.graphId ?? "",
+            pending.handler ?? "",
+            pending.timeoutMs ?? 0,
+          ),
+        );
+        if (w.maxConcurrency === 1) {
+          // Single-slot (CPU) worker past deadline: likely wedged in
+          // a sync loop, can't cancel cooperatively; recycle it.
+          this.handleWorkerFailure(
+            w,
+            `task '${pending.handler}' exceeded ${pending.timeoutMs}ms`,
+          );
+          break;
+        }
+        this.drainWorkerQueue(w);
+      }
+      if (w.crashed) continue;
+      // Queued tasks own no slot; drop expired ones or they'd later
+      // dispatch already dead.
+      const queued = w.queue.shiftBatch(w.queue.length);
+      for (const t of queued) {
+        if (t.deadlineAt !== undefined && t.deadlineAt <= now) {
+          t.reject(
+            new TaskTimeoutError(t.graphId, t.handler, t.timeoutMs ?? 0),
+          );
+        } else {
+          if (t.deadlineAt !== undefined) next = Math.min(next, t.deadlineAt);
+          w.queue.push(t);
+        }
+      }
+    }
+    if (next !== Infinity) this.armDeadlineTimer(next);
   }
 
   /**
@@ -1029,8 +1123,11 @@ export class HardwareAwareScheduler {
         worker.pendingRequests.set(t.id, {
           resolve: t.resolve,
           reject: t.reject,
-          timer: t.timer,
           countsAsActive: true,
+          deadlineAt: t.deadlineAt,
+          timeoutMs: t.timeoutMs,
+          graphId: t.graphId,
+          handler: t.handler,
         });
       }
 
@@ -1155,6 +1252,9 @@ export class HardwareAwareScheduler {
     // Invalidate every worker/respawn loop of this generation first, so the
     // `close` events fired by terminate() below are ignored.
     this.epoch++;
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
+    this.deadlineTimer = undefined;
+    this.nextDeadlineAt = Infinity;
     const err = new Error("Scheduler terminated");
 
     for (const w of this.workers) {
@@ -1170,7 +1270,6 @@ export class HardwareAwareScheduler {
         p.reject(err);
       }
       for (const task of w.queue.shiftBatch(w.queue.length)) {
-        if (task.timer) clearTimeout(task.timer);
         task.reject(err);
       }
       try {

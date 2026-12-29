@@ -67,6 +67,45 @@ async function startYatta(port: number): Promise<Server> {
   return { name: "Yatta", url: `http://127.0.0.1:${port}/json`, close: () => server.stop(true) };
 }
 
+/**
+ * Yatta's native Zig server, dynamic JS handler — the lane users
+ * get from nativeServe. The plain "Yatta" entry above measures
+ * api.handle on Bun.serve, which is not the native path.
+ */
+async function startYattaNative(port: number): Promise<Server> {
+  const { nativeServe } = await import("../native/server");
+  const server = nativeServe({
+    port,
+    hostname: "127.0.0.1",
+    fetch: () => Response.json(PAYLOAD),
+  } as any);
+  return {
+    name: "Yatta Native",
+    url: `http://127.0.0.1:${port}/json`,
+    close: () => server.stop(true),
+  };
+}
+
+/**
+ * Zero-JS fast route: Zig serves the JSON, JS never wakes.
+ * Labeled separately — static-shape routes are not the same
+ * workload as a JS handler returning an object.
+ */
+async function startYattaNativeFast(port: number): Promise<Server> {
+  const { nativeServe } = await import("../native/server");
+  const server = nativeServe({
+    port,
+    hostname: "127.0.0.1",
+    fastRoutes: { "GET /json": { json: PAYLOAD } },
+    fetch: () => new Response("not found", { status: 404 }),
+  } as any);
+  return {
+    name: "Yatta Native Fast",
+    url: `http://127.0.0.1:${port}/json`,
+    close: () => server.stop(true),
+  };
+}
+
 async function startExpress(port: number): Promise<Server> {
   const { default: express } = await import("express");
   const app = express();
@@ -127,6 +166,8 @@ async function startRawBun(port: number): Promise<Server> {
 
 const STARTERS: Record<string, (port: number) => Promise<Server>> = {
   yatta: startYatta,
+  "yatta-native": startYattaNative,
+  "yatta-native-fast": startYattaNativeFast,
   raw: startRawBun,
   hono: startHono,
   elysia: startElysia,
@@ -229,7 +270,7 @@ if (args.includes("--only")) {
  * The order is rotated between repetitions so no framework is always measured on a
  * freshly started process or always last.
  */
-const keys = ["yatta", "raw", "hono", "elysia", "express", "fastify", "koa"];
+const keys = ["yatta", "yatta-native", "yatta-native-fast", "raw", "hono", "elysia", "express", "fastify", "koa"];
 const collected = new Map<string, Result[]>();
 
 for (let rep = 0; rep < REPEATS; rep++) {

@@ -28,13 +28,17 @@ async function testTopology(
     workload: "io",
   });
 
+  // Warmup + GC so topology order doesn't measure JIT state.
+  await Promise.all(
+    Array.from({ length: 1_000 }, () => runtime.execute(ioGraph, "fastPing", null)),
+  );
+  Bun.gc(true);
   const latencies: number[] = [];
-  const t0 = performance.now();
+  const t0 = performance.now(); // burst t0, includes enqueue
 
   const tasks = Array.from({ length: taskCount }).map(async () => {
-    const s = performance.now();
     await runtime.execute(ioGraph, "fastPing", null);
-    latencies.push(performance.now() - s);
+    latencies.push(performance.now() - t0);
   });
 
   await Promise.all(tasks);
@@ -87,7 +91,7 @@ async function runTuningSuite() {
   console.log("\n[2] High-Stress Deep Tail Test (25,000 Tasks):");
   const memBefore = process.memoryUsage().rss / 1024 / 1024;
 
-  const runtime = new FrameworkRuntime({ cpuWorkers: 2, ioWorkers: 2 });
+  const runtime = new FrameworkRuntime(); // default topology
   await runtime.start();
   const ioGraph = await runtime.registerSubsystem({
     name: "stress-25k",
@@ -99,9 +103,8 @@ async function runTuningSuite() {
   const t0 = performance.now();
 
   const burst25k = Array.from({ length: 25_000 }).map(async () => {
-    const s = performance.now();
     await runtime.execute(ioGraph, "fastPing", null);
-    latencies.push(performance.now() - s);
+    latencies.push(performance.now() - t0);
   });
 
   await Promise.all(burst25k);

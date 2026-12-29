@@ -1,7 +1,9 @@
 // src/test/benchmark.ts
 import { FrameworkRuntime } from "../../core_runtime";
 
-const runtime = new FrameworkRuntime({ cpuWorkers: 2, ioWorkers: 2 });
+// Default topology: on <=2 cores this is 1 CPU + 1 IO (the laptop
+// sweep winner); hardcoding 2+2 oversubscribed 2-core hosts.
+const runtime = new FrameworkRuntime();
 
 const fixturePath = new URL("./fixtures/bench_fixture.ts", import.meta.url);
 await Bun.write(
@@ -73,6 +75,17 @@ async function runBenchmark() {
     rawResolvers.delete(e.data.id);
   };
 
+  // Warmup both paths so JIT/GC state doesn't pollute the split.
+  for (let i = 0; i < 500; i++) {
+    const id = ++rawReqId;
+    await new Promise<void>((r) => {
+      rawResolvers.set(id, r);
+      rawWorker.postMessage({ id, action: "PING" });
+    });
+  }
+  for (let i = 0; i < 500; i++) await runtime.execute(ioGraph, "fastPing", null);
+  Bun.gc(true);
+
   const t0Raw = performance.now();
   for (let i = 0; i < 2000; i++) {
     const id = ++rawReqId;
@@ -113,13 +126,15 @@ async function runBenchmark() {
   const testTiers = [10, 100, 500, 1000, 5000, 10000];
 
   for (const concurrency of testTiers) {
+    Bun.gc(true);
     const latencies: number[] = [];
+    // Burst t0: latency is burst-to-completion, including enqueue
+    // time. Per-task start hid 40-53ms of enqueue at 10k-50k.
     const t0 = performance.now();
 
     const tasks = Array.from({ length: concurrency }).map(async () => {
-      const start = performance.now();
       await runtime.execute(ioGraph, "fastPing", null);
-      latencies.push(performance.now() - start);
+      latencies.push(performance.now() - t0);
     });
 
     await Promise.all(tasks);
