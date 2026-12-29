@@ -389,7 +389,7 @@ function jsonCountJs(input: Uint8Array): number {
   const n = text.length;
   let i = 0;
   let count = 0;
-  const stack: ("obj" | "arr")[] = [];
+  const stack: { kind: "obj" | "arr"; keys: Set<string> }[] = [];
   type Mode = "value" | "valueOrEnd" | "keyOrEnd" | "key" | "colon" | "commaOrEnd" | "end";
   let mode: Mode = "value";
   const afterValue = (): void => {
@@ -481,12 +481,12 @@ function jsonCountJs(input: Uint8Array): number {
       } else if (c === "{") {
         count += 1;
         i += 1;
-        stack.push("obj");
+        stack.push({ kind: "obj", keys: new Set() });
         mode = "keyOrEnd";
       } else if (c === "[") {
         count += 1;
         i += 1;
-        stack.push("arr");
+        stack.push({ kind: "arr", keys: new Set() });
         mode = "valueOrEnd";
       } else if (c === '"') {
         if (!scanString()) return -1;
@@ -517,7 +517,13 @@ function jsonCountJs(input: Uint8Array): number {
         stack.pop();
         afterValue();
       } else if (c === '"') {
+        const start = i;
         if (!scanString()) return -1;
+        // Duplicate keys reject, decoded ("a" vs "\u0061") — matches Zig.
+        const key = JSON.parse(text.slice(start, i)) as string;
+        const keys = stack[stack.length - 1]!.keys;
+        if (keys.has(key)) return -1;
+        keys.add(key);
         count += 1; // keys count as string values — matches Zig
         mode = "colon";
       } else {
@@ -531,8 +537,8 @@ function jsonCountJs(input: Uint8Array): number {
       const top = stack[stack.length - 1]!;
       if (c === ",") {
         i += 1;
-        mode = top === "obj" ? "key" : "value";
-      } else if ((c === "}" && top === "obj") || (c === "]" && top === "arr")) {
+        mode = top.kind === "obj" ? "key" : "value";
+      } else if ((c === "}" && top.kind === "obj") || (c === "]" && top.kind === "arr")) {
         i += 1;
         stack.pop();
         afterValue();
