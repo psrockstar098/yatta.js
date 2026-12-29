@@ -177,7 +177,7 @@ const EMPTY_BODY = new Uint8Array(0);
  *  head/response cache: a session value must not sit in a
  *  last-seen slot or be replayable from a cache entry. */
 function hasSetCookieHead(head: string): boolean {
-  return head.includes("set-cookie:") || head.includes("Set-Cookie:");
+  return head.toLowerCase().includes("set-cookie:");
 }
 
 /** Host header token safe to splice into req.url: no userinfo
@@ -535,6 +535,8 @@ export class NativeServerImpl implements NativeServer {
   /** Internal: set once stop() begins so the respawn logic in
    *  nativeServe never revives a worker during shutdown. */
   stopping = false;
+  private onStop?: () => void;
+  setOnStop(fn: () => void): void { this.onStop = fn; }
   ready: Promise<void> = Promise.resolve();
   attachHandlerWorkers(workers: Worker[], ready?: Promise<void>): void {
     this.handlerWorkerThreads = workers;
@@ -595,6 +597,8 @@ export class NativeServerImpl implements NativeServer {
     if (!this.running) return;
     this.running = false;
     this.stopping = true;
+    this.onStop?.();
+    this.onStop = undefined;
     const threads = this.handlerWorkerThreads;
     this.handlerWorkerThreads = [];
     // Stop accepting/responding first, then ask workers to exit
@@ -794,6 +798,11 @@ export class NativeServerImpl implements NativeServer {
       }
       // Periodic minor GC: request/response churn otherwise grows
       // the JSC heap to a high-water mark RSS never returns from.
+      // Flush finished responses BEFORE any GC pause or
+      // macrotask yield: up to a batch of computed responses
+      // otherwise sits in respBuf across an event-loop turn,
+      // landing directly in p99.
+      if (this.respCount > 0) this.flushResponses();
       this.dispatchBatches++;
       if (this.gcBatches > 0 && this.dispatchBatches % this.gcBatches === 0)
         (globalThis as any).Bun?.gc?.(false);
@@ -807,10 +816,6 @@ export class NativeServerImpl implements NativeServer {
         this.prof.batches++;
         if (this.prof.batches % 200 === 0) console.error("[native-prof]", JSON.stringify(this.prof));
       }
-      // Sync handlers already queued responses: flush now, no
-      // microtask hop. Async completions flush via their own
-      // scheduled microtask; the awaits let body reads resolve.
-      if (this.respCount > 0) this.flushResponses();
       // Microtask hops only when an async handler/body read is in
       // flight; pure sync batches go straight back to epoll.
       if (this.asyncPending > 0) {
@@ -838,6 +843,7 @@ export class NativeServerImpl implements NativeServer {
     let prevTarget = "";
     let prevPeer = "";
     let prevMethod = "";
+    try {
     for (let i = 0; i < count; i++) {
       const kind = buf[off]!;
       const flags = buf[off + 1]!;
@@ -881,11 +887,16 @@ export class NativeServerImpl implements NativeServer {
       // directly, so that lane keeps batch-end flush.
       if (flushEvery > 0 && this.respCount >= flushEvery) this.flushResponses();
     }
-    for (const r of this.dispatchBodies) {
-      if (!r.bodyUsed) r._body = r._body.slice();
+    } finally {
+      // A throw mid-batch must not leave inDispatch stuck true
+      // (async completions would stall forever) or unread
+      // bodies pointing at overwritten poll/native memory.
+      for (const r of this.dispatchBodies) {
+        if (!r.bodyUsed) r._body = r._body.slice();
+      }
+      this.dispatchBodies.length = 0;
+      this.inDispatch = false;
     }
-    this.dispatchBodies.length = 0;
-    this.inDispatch = false;
   }
 
   // Pointer dispatch: descriptors point at Zig-owned slices; view
@@ -908,6 +919,7 @@ export class NativeServerImpl implements NativeServer {
       const ptr = d32[w]! + d32[w + 1]! * 4294967296;
       return new Uint8Array(toArrayBuffer(ptr, 0, len));
     };
+    try {
     for (let i = 0; i < count; i++) {
       const off = i * 96;
       const kind = buf[off]!;
@@ -939,11 +951,16 @@ export class NativeServerImpl implements NativeServer {
         this.handleWsEvent(kind, flags, id, sliceAt(off, 4));
       }
     }
-    for (const r of this.dispatchBodies) {
-      if (!r.bodyUsed) r._body = r._body.slice();
+    } finally {
+      // A throw mid-batch must not leave inDispatch stuck true
+      // (async completions would stall forever) or unread
+      // bodies pointing at overwritten poll/native memory.
+      for (const r of this.dispatchBodies) {
+        if (!r.bodyUsed) r._body = r._body.slice();
+      }
+      this.dispatchBodies.length = 0;
+      this.inDispatch = false;
     }
-    this.dispatchBodies.length = 0;
-    this.inDispatch = false;
   }
 
   // Candidate-then-cache: a value is sliced into the last-seen
@@ -1178,6 +1195,9 @@ export class NativeServerImpl implements NativeServer {
   // so those shapes never reach this lane.
   private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean, isHead = false): boolean {
     if (!this.rawOk || typeof (res as any).bytes !== "function") return false;
+    // No-body statuses: never buffer a stream just to discard it.
+    if (res.status === 204 || res.status === 304 || (res.status >= 100 && res.status < 200))
+      return false;
     const hdrs = res.headers;
     const hcount = (hdrs as any).count as number | undefined;
     if (hcount !== 0 && hcount !== 1) return false;
@@ -1189,7 +1209,7 @@ export class NativeServerImpl implements NativeServer {
       // carries its classification, skipping the string scan.
       if (ct === this.lastSingleCt && this.lastSingleCtOk) head = this.lastSingleHead;
       else {
-        if (ct.includes("text/event-stream")) return false;
+        if (ct.toLowerCase().includes("text/event-stream")) return false;
         head = this.singleHeadCache.get(ct) ?? `content-type: ${ct}`;
         if (!this.singleHeadCache.has(ct) && this.singleHeadCache.size < 64)
           this.singleHeadCache.set(ct, head);
@@ -1538,9 +1558,10 @@ export class NativeServerImpl implements NativeServer {
     keepAlive = false,
     isHead = false,
   ): void {
+    const ctLower = contentType.toLowerCase();
     const wantStream =
       res.body !== null &&
-      (contentType.includes("text/event-stream") ||
+      (ctLower.includes("text/event-stream") ||
         streamMark ||
         declared > 1024 * 1024);
     const noBodyStatus =
@@ -1576,8 +1597,8 @@ export class NativeServerImpl implements NativeServer {
       if (contentType !== this.lastCt) {
         this.lastCt = contentType;
         this.lastCtText =
-          contentType.startsWith("text/") ||
-          contentType.startsWith("application/json");
+          ctLower.startsWith("text/") ||
+          ctLower.startsWith("application/json");
       }
       if (this.lastCtText) {
         const status = res.status;
@@ -1899,6 +1920,7 @@ class NativeWebSocketImpl implements NativeWebSocket {
     return this.server.topicPublish(topic, data, this);
   }
   subscribe(topic: string): void {
+    if (this.readyState === 3) return; // closed: would leak in topics
     this.subs.add(topic);
     this.server.topicJoin(topic, this);
   }
@@ -1915,11 +1937,17 @@ class NativeWebSocketImpl implements NativeWebSocket {
     this.server.wsClose(this.id, code, reason);
   }
   ping(data: string | Buffer = ""): void {
-    const bytes = typeof data === "string" ? encoder.encode(data) : new Uint8Array(data);
+    if (this.readyState !== 1) return;
+    const bytes = typeof data === "string"
+      ? encoder.encode(data)
+      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     this.server.wsSend(this.id, 9, bytes);
   }
   pong(data: string | Buffer = ""): void {
-    const bytes = typeof data === "string" ? encoder.encode(data) : new Uint8Array(data);
+    if (this.readyState !== 1) return;
+    const bytes = typeof data === "string"
+      ? encoder.encode(data)
+      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     this.server.wsSend(this.id, 10, bytes);
   }
 }
@@ -1957,7 +1985,7 @@ function installFastRoutes(
       (r.echo === true ? 1 : 0) |
       (r.template !== undefined ? 2 : 0) |
       (r.cache ? 4 : 0),
-    ttlMs: r.cache?.ttlMs ?? 0,
+    ttlMs: Math.min(0xffffffff, Math.max(0, Math.floor(r.cache?.ttlMs ?? 0) || 0)),
     vary: encoder.encode((r.cache?.varyHeaders ?? []).join(",")),
     ...fastRouteParts(r),
   }));
@@ -1984,7 +2012,8 @@ function installFastRoutes(
     buf.set(e.body, off); off += e.body.length;
     buf.set(e.vary, off); off += e.vary.length;
   }
-  lib.yatta_server_set_fast_routes(handle, buf, BigInt(buf.length));
+  const rc = lib.yatta_server_set_fast_routes(handle, buf, BigInt(buf.length));
+  if (rc < 0n) throw new Error(`yatta_server_set_fast_routes failed (${rc})`);
 }
 
 function matchFastPattern(
@@ -2041,7 +2070,9 @@ function renderTemplateJs(
 }
 
 function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
-  const jsCache = new Map<string, { expires: number; status: number; head: string; body: Uint8Array }>();
+  const MAX_JS_CACHE_BYTES = 16 * 1024 * 1024;
+  const jsCache = new Map<string, { expires: number; status: number; head: string; body: Uint8Array; bytes: number }>();
+  let jsCacheBytes = 0;
   const server = Bun.serve({
     port: opts.port ?? 0,
     hostname: opts.hostname,
@@ -2082,20 +2113,31 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
         const cc = (res?.headers.get("cache-control") ?? "").toLowerCase();
         const uncacheable =
           credentialed || cc.includes("private") || cc.includes("no-store") || cc.includes("no-cache");
-        if (res && res.status === 200 && !uncacheable && !res.headers.has("set-cookie")) {
+        if (res && res.status === 200 && fast.cache.ttlMs > 0 && !uncacheable && !res.headers.has("set-cookie")) {
           const body = new Uint8Array(await res.clone().arrayBuffer());
           const headLines: string[] = [];
           res.headers.forEach((v, k) => {
             if (!["content-length", "transfer-encoding", "connection"].includes(k))
               headLines.push(`${k}: ${v}`);
           });
-          if (jsCache.size >= 4096) jsCache.clear();
-          jsCache.set(cacheKey, {
-            expires: Date.now() + fast.cache.ttlMs,
-            status: res.status,
-            head: headLines.join("\r\n"),
-            body,
-          });
+          const head = headLines.join("\r\n");
+          const entryBytes = cacheKey.length + head.length + body.length;
+          if (entryBytes <= MAX_JS_CACHE_BYTES) {
+            if (jsCache.size >= 4096 || jsCacheBytes + entryBytes > MAX_JS_CACHE_BYTES) {
+              jsCache.clear();
+              jsCacheBytes = 0;
+            }
+            const prev = jsCache.get(cacheKey);
+            if (prev) jsCacheBytes -= prev.bytes;
+            jsCache.set(cacheKey, {
+              expires: Date.now() + fast.cache.ttlMs,
+              status: res.status,
+              head,
+              body,
+              bytes: entryBytes,
+            });
+            jsCacheBytes += entryBytes;
+          }
         }
         return res as any;
       }
@@ -2295,6 +2337,12 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
       );
       void impl.stop(true);
     }, 10_000);
+    (readyTimer as any).unref?.();
+    impl.setOnStop(() => {
+      clearTimeout(readyTimer);
+      if (!initialReady)
+        readyReject(new Error("server stopped before handler workers were ready"));
+    });
     // Respawn: a worker that was live and dies is replaced with
     // exponential backoff (100ms doubling, 5s cap, 8 consecutive
     // short-lived deaths max per slot; a worker that lived 30s+
@@ -2320,7 +2368,9 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
       if (!initialReady && !wasReady) {
         clearTimeout(readyTimer);
         readyReject(new Error(why));
-        if (live.size === 0) void impl.stop(true);
+        // Fail-fast: do not leave sibling workers running behind
+        // a rejected ready promise with the port bound.
+        void impl.stop(true);
         return;
       }
       if (livedMs >= 30_000) slotDeaths[slot] = 0;

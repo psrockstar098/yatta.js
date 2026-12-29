@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { connect } from "node:net";
 import { nativeServe } from "../native/server";
-import { nativeStatus } from "../native/index";
+import { nativeStatus, httpParse } from "../native/index";
 
 // Native Zig HTTP/HTTPS server. On linux-x64 the prebuilt lib ships
 // in-repo, so the native lane must be the one answering. Everywhere
@@ -724,6 +724,71 @@ describe("native server", () => {
       expect(raw).not.toContain("HELLO");
     } finally {
       await server.stop(true);
+    }
+  });
+
+  test("audit wave 4: chunk smuggling, trailer cap, SSE case, graceful stop, mixed newline", async () => {
+    // Mixed-newline head: earliest LF splits the request line.
+    expect(httpParse("GET / HTTP/1.1\nX-Foo: bar\r\n\r\n")?.method).toBe("GET");
+    const server = nativeServe({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req: Request) {
+        const path = new URL(req.url).pathname;
+        if (path === "/sse") {
+          const stream = new ReadableStream({
+            start(c) { c.enqueue(new TextEncoder().encode("data: hi\n\n")); },
+          });
+          return new Response(stream, { headers: { "content-type": "TEXT/EVENT-STREAM" } });
+        }
+        return Response.json({ echo: await req.text() });
+      },
+    } as any);
+    const rawReq = (payload: string) => new Promise<string>((resolve, reject) => {
+      const sock = connect(server.port, "127.0.0.1", () => sock.write(payload));
+      let data = "";
+      sock.on("data", (c) => (data += c.toString()));
+      sock.on("end", () => resolve(data));
+      sock.on("error", reject);
+      setTimeout(() => { sock.destroy(); resolve(data); }, 3000);
+    });
+    try {
+      // parseInt would accept 1_0 as 16: strict hex rejects.
+      const smuggle = await rawReq(
+        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1_0\r\n0123456789abcdef\r\n0\r\n\r\n",
+      );
+      expect(smuggle).toContain("400");
+      // Trailer flood capped.
+      const trailers = Array.from({ length: 200 }, (_, i) => `X-T${i}: 1`).join("\r\n");
+      const flood = await rawReq(
+        `POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n${trailers}\r\n\r\n`,
+      );
+      expect(flood).toContain("400");
+      // Uppercase SSE content-type must stream, not buffer forever.
+      const ac = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${server.port}/sse`, { signal: ac.signal });
+      const reader = res.body!.getReader();
+      const first = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("sse timeout")), 3000)),
+      ]);
+      expect(new TextDecoder().decode(first.value)).toContain("data: hi");
+      ac.abort();
+    } finally {
+      // Graceful stop must close idle keep-alive sockets (was a
+      // permanent leak in single-thread mode).
+      const sock = connect(server.port, "127.0.0.1");
+      await new Promise<void>((r) => sock.on("connect", () => r()));
+      sock.write("GET /echo HTTP/1.1\r\nHost: x\r\n\r\n");
+      await new Promise<void>((r) => sock.once("data", () => r()));
+      const ended = new Promise<boolean>((r) => {
+        sock.on("end", () => r(true));
+        sock.on("close", () => r(true));
+        setTimeout(() => r(false), 3000);
+      });
+      await server.stop(false);
+      expect(await ended).toBe(true);
+      sock.destroy();
     }
   });
 

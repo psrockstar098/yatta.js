@@ -6,6 +6,26 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — native audit wave 4 (2026-12-29, Google AI Studio review)
+- Graceful `stop(false)` in single-thread mode now tears down
+  loop conns/epfd/wake_fd/item caches (was a permanent leak).
+- WS close shutdown under the write lock (fd-reuse race);
+  WS/TLS write mutexes are `std.Io.Mutex` (spin lock held across
+  blocking send burned CPU); TLS WS frames coalesce into one
+  record.
+- cacheStore/fast-route builders propagate OOM (no truncated
+  heads, no head-length underflow); strict chunk-size hex +
+  trailer caps; mixed-newline http_parse; atomic registry gens.
+- JS: dispatch finally (inDispatch/body copies), case-insensitive
+  SSE/Set-Cookie checks, flush before GC/yield, readyTimer
+  cleared on early stop, worker boot failure stops the server,
+  bunFallback cache 16MiB byte budget + ttl guard, fast-route
+  install errors surface, WS ping/pong/subscribe closed guards,
+  cache/event buffer growth loops.
+- Perf: worker-lane enqueue wakes the epoll loop (no 2ms stall),
+  respond buckets by loop, accumulation passes skip retain/release,
+  mallopt arenas 4 for TLS/loop-thread shapes.
+
 ### Fixed — native audit wave 3 (2026-12-29)
 - Epoll: EPOLLIN disarms while a handler/stream owns the conn
   (pipelined bytes/HUP no longer spin the loop at 100% CPU).

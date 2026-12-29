@@ -644,7 +644,8 @@ export function routeMatch(
     );
     if (index < 0n) return null;
     const params: Record<string, string> = {};
-    for (const line of dec(out, out.indexOf(0) === -1 ? out.length : out.indexOf(0)).split("\n")) {
+    const nul = out.indexOf(0);
+    for (const line of dec(out, nul === -1 ? out.length : nul).split("\n")) {
       const eq = line.indexOf("=");
       if (eq > 0) params[line.slice(0, eq)] = line.slice(eq + 1);
     }
@@ -704,10 +705,10 @@ export const nativeCache = {
       const [k, kLen] = encPair(key);
       let out: Uint8Array = out64k;
       let len = lib.yatta_cache_get(k, kLen, nowMs(), out, big(out.length));
-      if (len === -4n) {
-        // Value bigger than the shared buffer: grow and retry
-        // (used to silently report a miss).
-        out = new Uint8Array(4 * 1024 * 1024);
+      // Grow until it fits (fixed 4MiB retry silently missed
+      // larger values).
+      while (len === -4n && out.length < 256 * 1024 * 1024) {
+        out = new Uint8Array(out.length * 4);
         len = lib.yatta_cache_get(k, kLen, nowMs(), out, big(out.length));
       }
       return len < 0n ? null : dec(out, Number(len));
@@ -795,10 +796,13 @@ export const nativeEvents = {
     if (lib) {
       let out = out256k;
       let len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
-      if (len < 0n) {
-        // First event bigger than the buffer: native reports -needed.
+      // -needed retry, bounded: a bigger event can overwrite
+      // the ring between retries.
+      let retries = 0;
+      while (len < 0n && retries < 3 && Number(-len) <= 64 * 1024 * 1024) {
         out = new Uint8Array(Number(-len));
         len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+        retries++;
       }
       if (len <= 0n) return [];
       return dec(out, Number(len)).replace(/\n$/, "").split("\n").map((line) => {
