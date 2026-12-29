@@ -772,6 +772,32 @@ describe("observeDashboard handler", () => {
     expect(/<(script|link)[^>]+(src|href)="https?:/i.test(html)).toBe(false);
   });
 
+  it("dashboard script boots and keeps telemetry live", async () => {
+    const observer = new Observer({ service: "live-dash", dashboard: true });
+    const html = await (
+      await observeDashboard(observer)(new Request("http://x/_yatta/dashboard"))
+    )!.text();
+    const script = html.slice(html.indexOf("(function () {"), html.lastIndexOf("})();"));
+    const defined = new Set(
+      [...script.matchAll(/function\s+([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1]),
+    );
+    const listenerRefs = [
+      ...script.matchAll(/addEventListener\([^,]+,\s*([A-Za-z_$][\w$]*)\s*\)/g),
+    ].map((m) => m[1]);
+
+    // Regression: renderCockpit was referenced but never defined. Evaluating
+    // that listener registration threw before connect()/fetchTelemetry() at
+    // boot, so the rendered dashboard stayed completely static.
+    expect(listenerRefs.filter((name) => !defined.has(name))).toEqual([]);
+    expect(script).toContain("function renderCockpit()");
+    // SSE is event-only; KPIs/hardware need periodic telemetry in live mode.
+    expect(script).toContain("pollTimer = setInterval(fetchTelemetry, 2000)");
+    expect(script).toContain("startTelemetryPolling();\n      if (es) es.close();");
+    // A ?token= page load must authenticate its API and SSE calls too.
+    expect(script).toContain("opts.headers['x-yatta-observe-token'] = observeToken");
+    expect(script).toContain("'/api/stream' + (observeToken ? '?token='");
+  });
+
   it("declines a path it does not own, so the app router keeps it", async () => {
     const observer = new Observer({ service: "dash2", dashboard: true });
 

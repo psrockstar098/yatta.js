@@ -5543,6 +5543,11 @@ function renderApplicationConsole(observer: Observer): string {
     var runtime = null;
     var refreshTimer = null;
     var lastUpdated = null;
+    var telemetryInFlight = false;
+    var observeToken = '';
+    try {
+      observeToken = new URLSearchParams(window.location.search).get('token') || '';
+    } catch (e) {}
 
     var TITLES = {
       cockpit: 'Overview', errors: 'Issues', traces: 'Traces', 'slow-queries': 'Slow Queries',
@@ -5600,6 +5605,10 @@ function renderApplicationConsole(observer: Observer): string {
     function api(path, opts) {
       opts = opts || {};
       opts.headers = Object.assign({ 'x-yatta-observe': '1' }, opts.headers || {});
+      // A browser opened with ?token= cannot add headers to the page load,
+      // but its API calls can. Without this the HTML loads and every live
+      // request then fails auth, leaving a convincing but static dashboard.
+      if (observeToken) opts.headers['x-yatta-observe-token'] = observeToken;
       return fetch(BP + path, opts).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (body) {
           /*
@@ -5635,13 +5644,30 @@ function renderApplicationConsole(observer: Observer): string {
 
     // ── Data loading ───────────────────────────────────────────────────────
     function fetchTelemetry() {
+      if (telemetryInFlight) return;
+      telemetryInFlight = true;
       api('/api/telemetry').then(function (data) {
         state = data;
         lastUpdated = Date.now();
         var foot = $('#foot-status');
         if (foot) foot.textContent = 'yatta observe v6.1 · updated ' + fmtTime(lastUpdated);
+        if (live) setLiveUI(true);
         render();
-      }).catch(function () {});
+      }).catch(function (err) {
+        var foot = $('#foot-status');
+        if (foot) foot.textContent = 'yatta observe v6.1 · update failed: ' + err.message;
+        if (live) setLiveUI(false);
+      }).then(function () { telemetryInFlight = false; });
+    }
+    function startTelemetryPolling() {
+      if (!live || pollTimer) return;
+      // SSE carries events, not periodic KPI/hardware snapshots. Polling is
+      // therefore part of live mode, not only an SSE failure fallback;
+      // otherwise an idle app's dashboard looks frozen forever.
+      pollTimer = setInterval(fetchTelemetry, 2000);
+    }
+    function stopTelemetryPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     }
     function loadIssues(force) {
       if (!force && issuesLoaded && !issuesDirty) return;
@@ -5671,19 +5697,16 @@ function renderApplicationConsole(observer: Observer): string {
 
     function connect() {
       if (!live) return;
+      startTelemetryPolling();
       if (es) es.close();
-      es = new EventSource(BP + '/api/stream');
+      // EventSource cannot set the token header, so it keeps the query form.
+      es = new EventSource(BP + '/api/stream' + (observeToken ? '?token=' + encodeURIComponent(observeToken) : ''));
       es.onopen = function () {
         setLiveUI(true);
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       };
       es.onerror = function () {
         setLiveUI(false);
-        // Only fall back to polling when the stream is fully closed;
-        // EventSource retries by itself while CONNECTING.
-        if (live && es.readyState === 2 && !pollTimer) {
-          pollTimer = setInterval(fetchTelemetry, 4000);
-        }
+        startTelemetryPolling();
       };
       es.addEventListener('transaction', function (e) {
         try {
@@ -5742,7 +5765,7 @@ function renderApplicationConsole(observer: Observer): string {
         fetchTelemetry();
       } else {
         if (es) es.close();
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        stopTelemetryPolling();
         setLiveUI(false);
         $('#live-label').textContent = 'PAUSED';
       }
@@ -5808,6 +5831,13 @@ function renderApplicationConsole(observer: Observer): string {
         '<div class="kpi-sub">' + sub + '</div>' +
         (sparkSvg ? '<div class="kpi-spark">' + sparkSvg + '</div>' : '') +
         '</div></div>';
+    }
+    function renderCockpit() {
+      // The window/sort controls are wired before the first telemetry
+      // response can arrive. This name must exist at listener registration:
+      // a missing function throws during boot, before connect() and
+      // fetchTelemetry() below ever run, leaving the whole page static.
+      if (state) renderOverview();
     }
     function renderOverview() {
       var hw = state.hardware, ap = state.apdex;
@@ -6000,6 +6030,7 @@ function renderApplicationConsole(observer: Observer): string {
 
     // ── Traces ─────────────────────────────────────────────────────────────
     function renderTraces() {
+      if (!state) return;
       var m = $('#trace-method').value;
       var st = $('#trace-status') ? $('#trace-status').value : 'all';
       var sort = $('#trace-sort') ? $('#trace-sort').value : 'new';
@@ -6027,6 +6058,7 @@ function renderApplicationConsole(observer: Observer): string {
 
     // ── Slow queries ───────────────────────────────────────────────────────
     function renderSlowQueries() {
+      if (!state) return;
       var q = query.toLowerCase();
       var list = (state.slowQueries || []).filter(function (s) {
         return !q || (s.sql + ' ' + (s.table || '')).toLowerCase().indexOf(q) >= 0;
@@ -6644,8 +6676,13 @@ function renderApplicationConsole(observer: Observer): string {
     if ($('#refresh-rate')) $('#refresh-rate').addEventListener('change', function (e) {
       if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
       var ms = Number(e.target.value);
-      if (ms > 0) refreshTimer = setInterval(function () { fetchTelemetry(); if (view === 'analysis') loadAnalysis(); }, ms);
-      toast(ms > 0 ? 'Auto-refresh every ' + (ms / 1000) + 's' : 'Auto-refresh off (live stream)', 'info');
+      if (ms > 0) {
+        stopTelemetryPolling();
+        refreshTimer = setInterval(function () { fetchTelemetry(); if (view === 'analysis') loadAnalysis(); }, ms);
+      } else {
+        startTelemetryPolling();
+      }
+      toast(ms > 0 ? 'Auto-refresh every ' + (ms / 1000) + 's' : 'Live stream + 2s telemetry', 'info');
     });
 
     /* ── Command palette ───────────────────────────────────────────────────

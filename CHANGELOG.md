@@ -6,6 +6,18 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — observability dashboard live updates (2026-12-29)
+- Dashboard boot no longer dies on an undefined `renderCockpit`
+  listener before `connect()`/`fetchTelemetry()` run — the page
+  rendered but stayed completely static.
+- Live mode now polls telemetry every 2s alongside SSE events,
+  so KPIs/hardware/uptime update even when the app is idle.
+- A dashboard opened with `?token=` propagates that token to
+  API calls (header) and the SSE stream (query), instead of
+  loading HTML whose live requests all fail auth.
+- Telemetry failures are shown in the dashboard footer instead
+  of being swallowed silently.
+
 ### Changed — safe-default auto-promotion + bench methodology (2026-12-29)
 - **Native Fast/Auto:** explicit `fastRoutes` unchanged.
   Auto-promotion is now on by default in safe mode only:
