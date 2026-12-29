@@ -148,6 +148,12 @@ only where measured:
 
 ## Native HTTP/HTTPS server
 
+Two lanes only: **Yatta** (the app API) and **Yatta Native**
+(this server — dynamic JS handlers, safe auto-promotion of
+declared-cacheable routes, and explicit zero-JS routes merged
+into one best lane; the old separate Native Fast / Native
+Auto modes are removed).
+
 The server itself is Zig now. Worker threads accept connections, parse
 HTTP/1.1 (keep-alive, pipelining, chunked bodies), terminate TLS 1.3
 and speak WebSocket frames; requests batch to your unchanged JS
@@ -204,7 +210,7 @@ server.native; // true = Zig server, false = Bun.serve fallback
   Ed25519 or ECDSA-P256 certificates, ALPN http/1.1. No 0-RTT, no
   client certs, no session resumption. RSA keys fall back to
   Bun.serve TLS with the reason logged — same handler either way.
-- **Fast routes — the hot path stays in Zig.** The JS-handler lane
+- **Zero-JS routes — part of the one Yatta Native lane.** The JS-handler lane
   pays two FFI crossings plus JS `Request`/`Response` construction
   per request; Bun's handler objects are native C++, so Bun won that
   lane. That was architecture, not Zig. Registered fast routes are
@@ -257,9 +263,10 @@ server.native; // true = Zig server, false = Bun.serve fallback
   min(max-age, 60s), then expires back to JS. Identical but
   undeclared responses never promote by default — they can
   still depend on tenant/IP/custom headers or logging.
-  `autoFastRoutes: true` (or `{ after, ttlMs, maxRoutes }`) is
-  the aggressive opt-in for any identical public GET 200;
-  `false` disables. Complex handlers stay JS, unchanged.
+  There is no separate Auto/Fast mode and no aggressive
+  promotion: `autoPromote: false` disables auto-promotion,
+  and undeclared responses never promote. Complex handlers
+  stay JS, unchanged.
   Events/jobs/cache/rate/circuit state already lives in Zig
   (`nativeEvents`, `nativeJobs`, `nativeCache`, `reliability`);
   durable jobs stay on SQLite — BEAT is the shared multi-process
@@ -768,9 +775,8 @@ cache keys always include Host, TLS change-cipher-spec/KeyUpdate
 hardening, and two fewer `epoll_ctl` syscalls per dynamic request.
 
 Laptop check the same day (2 cores, separate load client, 100k
-requests): Native Fast 33,154 req/s, Native Auto 32,647, Native
-31,967, Raw Bun 29,741, Elysia 29,631. Scheduler + graph overhead
-0.0088 ms/op, 50k x 2KB JSON at 133,822 ops/s, peak RSS 74.7 MB.
+requests): Yatta Native 31,967 req/s, Raw Bun 29,741,
+Elysia 29,631. Scheduler + graph overhead 0.0088 ms/op, 50k x 2KB JSON at 133,822 ops/s, peak RSS 74.7 MB.
 Still not built, named honestly: io_uring loop (VM seccomp blocks
 the probe), nonblocking WebSocket/TLS on the epoll loop, radix
 trie routing, BEAT connection pooling, AVX2 vector dispatch.

@@ -55,44 +55,6 @@
         }
       },
       {
-        "name": "Yatta Native Fast",
-        "requests_per_sec": 54489,
-        "vs_yatta": 0.97,
-        "spread_pct": 4.9,
-        "samples": [
-          54489,
-          54047,
-          53603,
-          56268,
-          54913
-        ],
-        "latency_ms": {
-          "avg": 1.83,
-          "p50": 1.64,
-          "p95": 3.09,
-          "p99": 3.15
-        }
-      },
-      {
-        "name": "Yatta Native Auto",
-        "requests_per_sec": 55607,
-        "vs_yatta": 0.99,
-        "spread_pct": 2,
-        "samples": [
-          55607,
-          54694,
-          54787,
-          55803,
-          55667
-        ],
-        "latency_ms": {
-          "avg": 1.8,
-          "p50": 1.57,
-          "p95": 3.13,
-          "p99": 3.19
-        }
-      },
-      {
         "name": "Raw Bun",
         "requests_per_sec": 55498,
         "vs_yatta": 0.99,

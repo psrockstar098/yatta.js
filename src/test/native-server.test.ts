@@ -977,10 +977,10 @@ describe("native server", () => {
     ).toThrow("not found");
   });
 
-  test("zero-JS validate + jsonShape + rateLimit + autoFastRoutes", async () => {
+  test("zero-JS validate + jsonShape + rateLimit + auto-promotion", async () => {
     let hits = 0;
     const server = nativeServe({
-      port: 0, hostname: "127.0.0.1", autoFastRoutes: { after: 2, ttlMs: 60_000 },
+      port: 0, hostname: "127.0.0.1",
       fastRoutes: {
         "GET /users/:id": {
           jsonShape: { id: "{{params.id:number}}", q: "{{query.q}}", ok: "{{query.ok:boolean}}" },
@@ -992,7 +992,14 @@ describe("native server", () => {
         },
         "GET /limited": { json: { ok: true }, rateLimit: { capacity: 2, refillPerSec: 0.001 } },
       },
-      fetch(req: Request) { hits++; return Response.json({ ok: true, path: new URL(req.url).pathname }); },
+      fetch(req: Request) {
+        hits++;
+        const path = new URL(req.url).pathname;
+        return Response.json(
+          { ok: true, path },
+          path === "/auto" ? { headers: { "cache-control": "public, max-age=60" } } : undefined,
+        );
+      },
     } as any);
     try {
       const good = await fetch(`http://127.0.0.1:${server.port}/users/42?q=hi&ok=1`);
@@ -1007,9 +1014,10 @@ describe("native server", () => {
       expect(hits).toBe(0);
       for (let i = 0; i < 2; i++) expect((await fetch(`http://127.0.0.1:${server.port}/limited`)).status).toBe(200);
       expect((await fetch(`http://127.0.0.1:${server.port}/limited`)).status).toBe(429);
-      // Auto-promotion: 2 identical JS responses, then Zig serves.
-      await (await fetch(`http://127.0.0.1:${server.port}/auto`)).json();
-      await (await fetch(`http://127.0.0.1:${server.port}/auto`)).json();
+      // Auto-promotion: 3 identical declared-cacheable JS
+      // responses, then Zig serves zero-JS.
+      for (let i = 0; i < 3; i++)
+        await (await fetch(`http://127.0.0.1:${server.port}/auto`)).json();
       const before = hits;
       const promoted = await fetch(`http://127.0.0.1:${server.port}/auto`);
       expect(await promoted.json()).toEqual({ ok: true, path: "/auto" });
@@ -1020,10 +1028,10 @@ describe("native server", () => {
     } finally { await server.stop(true); }
   });
 
-  test("autoFastRoutes safe default: only declared-cacheable promotes", async () => {
+  test("autoPromote: only declared-cacheable promotes, false disables, legacy option throws", async () => {
     let hits = 0;
     const server = nativeServe({
-      port: 0, hostname: "127.0.0.1", // no autoFastRoutes: safe default
+      port: 0, hostname: "127.0.0.1", // auto-promotion on by default
       fetch(req: Request) {
         hits++;
         const path = new URL(req.url).pathname;
@@ -1047,13 +1055,29 @@ describe("native server", () => {
     // false disables even declared-cacheable promotion.
     let hits2 = 0;
     const off = nativeServe({
-      port: 0, hostname: "127.0.0.1", autoFastRoutes: false,
+      port: 0, hostname: "127.0.0.1", autoPromote: false,
       fetch() { hits2++; return Response.json({ ok: true }, { headers: { "cache-control": "public, max-age=60" } }); },
     } as any);
     try {
       for (let i = 0; i < 5; i++) await (await fetch(`http://127.0.0.1:${off.port}/cacheable`)).json();
       expect(hits2).toBe(5);
     } finally { await off.stop(true); }
+
+    // Removed lane option: clear migration error, never silent.
+    expect(() =>
+      nativeServe({
+        port: 0, hostname: "127.0.0.1",
+        autoFastRoutes: true,
+        fetch: () => new Response("x"),
+      } as any),
+    ).toThrow("autoPromote: false");
+    expect(() =>
+      nativeServe({
+        port: 0, hostname: "127.0.0.1",
+        autoPromote: "safe",
+        fetch: () => new Response("x"),
+      } as any),
+    ).toThrow("autoPromote must be a boolean");
   });
   test("audit: zero options throw, handlerModule file URL decodes", async () => {
     for (const extra of [
@@ -1097,7 +1121,7 @@ describe("native server", () => {
     }
   });
 
-  test("audit: safe autoFastRoutes rejects max-age=0, x-public, must-revalidate", async () => {
+  test("audit: auto-promotion rejects max-age=0, x-public, must-revalidate", async () => {
     let hits = 0;
     const server = nativeServe({
       port: 0, hostname: "127.0.0.1", // safe default

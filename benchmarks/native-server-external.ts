@@ -8,7 +8,7 @@ import { nativeServe } from "../src/native/server";
 const mode = process.argv[2];
 
 if (mode === "server") {
-  const lane = process.argv[3]; // bun | native | fast | pointer
+  const lane = process.argv[3]; // bun | native | template | cache | shape | pointer | workersN
   const server = nativeServe({
     port: 0,
     hostname: "127.0.0.1",
@@ -21,14 +21,7 @@ if (mode === "server") {
       : {}),
     workers: Number(process.env.WORKERS ?? 32),
     ...(lane === "pointer" ? { pointerDispatch: true } : {}),
-    ...(lane === "fast"
-      ? {
-          fastRoutes: {
-            "GET /hello": { json: { ok: true, path: "/hello", n: 42 } },
-            "POST /echo": { echo: true },
-          },
-        }
-      : lane === "template"
+    ...(lane === "template"
         ? {
             fastRoutes: {
               "GET /hello": {
@@ -54,9 +47,7 @@ if (mode === "server") {
                   "POST /echo": { echo: true },
                 },
               }
-            : lane === "auto"
-              ? { autoFastRoutes: { after: 2, ttlMs: 600_000 }, fastRoutes: { "POST /echo": { echo: true } } }
-              : {}),
+            : {}),
     fetch(req: Request) {
       const url = new URL(req.url);
       if (url.pathname === "/echo") return req.text().then((b) => new Response(b));
@@ -143,7 +134,7 @@ if (mode === "server") {
   );
   process.exit(0);
 } else {
-  for (const lane of ["bun", "native", "fast"]) {
+  for (const lane of ["bun", "native"]) {
     const srv = Bun.spawn(["bun", "run", import.meta.path, "server", lane], {
       stdout: "pipe",
       stderr: "inherit",

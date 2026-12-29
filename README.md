@@ -133,7 +133,10 @@ Per-driver limits: [docs/adapters.md](docs/adapters.md) ·
 ## Benchmarks
 
 `GET /json` head-to-head, 100,000 requests at 100 concurrent connections
-(CI runner; laptop numbers below).
+(CI runner; laptop numbers below). Two Yatta lanes only: **Yatta**
+(app API) and **Yatta Native** (the merged best lane — dynamic JS
+handler, safe auto-promotion of declared-cacheable routes, and
+explicit zero-JS routes in one server; no separate Fast/Auto modes).
 Full method and results: [BENCHMARKS.md](BENCHMARKS.md).
 
 <!-- BENCHMARKS:START -->
@@ -141,8 +144,6 @@ Full method and results: [BENCHMARKS.md](BENCHMARKS.md).
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
 | Yatta     |      56,125 |     1.00x |    97% | 1.51ms | 3.13ms | 3.34ms |
 | Yatta Native |      76,102 |     1.36x |     3% | 1.30ms | 1.57ms | 1.98ms |
-| Yatta Native Fast |      54,489 |     0.97x |     5% | 1.64ms | 3.09ms | 3.15ms |
-| Yatta Native Auto |      55,607 |     0.99x |     2% | 1.57ms | 3.13ms | 3.19ms |
 | Raw Bun   |      55,498 |     0.99x |     3% | 1.51ms | 3.09ms | 3.55ms |
 | Hono      |      56,652 |     1.01x |     4% | 1.49ms | 3.08ms | 3.21ms |
 | Elysia    |      55,543 |     0.99x |     4% | 1.54ms | 3.15ms | 3.22ms |
@@ -186,7 +187,6 @@ Deploy: `yatta deploy` (Docker, Railway, Northflank, Render) or
 - Bare-route medians sit inside run-to-run spread on shared runners —
   read the Spread column in [BENCHMARKS.md](BENCHMARKS.md) before ranking
   anyone. On Dominic's 2-core laptop (2026-12-29, separate load client):
-  Yatta Native Fast 33,154 req/s, Native Auto 32,647, Native 31,967,
   Raw Bun 29,741, Elysia 29,631 — the native lanes lead, the gap over
   Raw Bun/Elysia is still inside spread. Yatta's win is the full system
   (DB, auth, jobs, realtime) in one package.

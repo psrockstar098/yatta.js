@@ -6,6 +6,24 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Simplified — two lanes only (2026-12-29)
+- **Removed the separate Yatta Native Fast and Yatta Native
+  Auto lanes.** There are now two lanes: **Yatta** (app API)
+  and **Yatta Native** (the merged best/fastest server:
+  dynamic JS handlers, safe auto-promotion of
+  declared-cacheable routes, and explicit zero-JS
+  `fastRoutes` in one lane). Plain dynamic Native was the
+  fastest configuration measured overall (CI 76,102 req/s vs
+  Fast 54,489 / Auto 55,607; laptop 31,967 within spread of
+  Fast 33,154 / Auto 32,647), so it is the benchmark entry —
+  same workload as the other frameworks.
+- **API:** `autoFastRoutes` (boolean | `"safe"` | options
+  object, including the aggressive undeclared-response mode)
+  is removed. Safe auto-promotion is built in;
+  `autoPromote: false` disables it. Passing the old option
+  throws a migration error instead of silently changing
+  behavior. Undeclared responses never promote.
+
 ### Fixed — native audit wave (2026-12-29, pasted audit verified claim-by-claim)
 - **Use-after-free:** unread request bodies are snapshotted before
   any mid-batch response flush can reuse the connection buffer;

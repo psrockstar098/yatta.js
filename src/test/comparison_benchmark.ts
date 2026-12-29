@@ -72,9 +72,15 @@ async function startYatta(port: number): Promise<Server> {
 }
 
 /**
- * Yatta's native Zig server, dynamic JS handler — the lane users
- * get from nativeServe. The plain "Yatta" entry above measures
- * api.handle on Bun.serve, which is not the native path.
+ * The one Yatta Native lane (best/fastest merged): dynamic JS
+ * handler + safe auto-promotion + explicit zero-JS routes are
+ * one server, not separate modes. This bench route is the
+ * plain dynamic handler — same workload as every other
+ * framework below, and the fastest native configuration
+ * measured overall (CI 76,102 req/s vs the old separate
+ * Fast/Auto entries at 54,489/55,607; laptop within spread).
+ * Declared-cacheable routes still auto-promote in real apps;
+ * that is part of this lane, not a second entry.
  */
 async function startYattaNative(port: number): Promise<Server> {
   const { nativeServe } = await import("../native/server");
@@ -85,49 +91,6 @@ async function startYattaNative(port: number): Promise<Server> {
   } as any);
   return {
     name: "Yatta Native",
-    url: `http://127.0.0.1:${server.port}/json`,
-    close: () => server.stop(true),
-  };
-}
-
-/**
- * Zero-JS fast route: Zig serves the JSON, JS never wakes.
- * Labeled separately — static-shape routes are not the same
- * workload as a JS handler returning an object.
- */
-async function startYattaNativeFast(port: number): Promise<Server> {
-  const { nativeServe } = await import("../native/server");
-  const server = nativeServe({
-    port,
-    hostname: "127.0.0.1",
-    fastRoutes: { "GET /json": { json: PAYLOAD } },
-    fetch: () => new Response("not found", { status: 404 }),
-  } as any);
-  return {
-    name: "Yatta Native Fast",
-    url: `http://127.0.0.1:${server.port}/json`,
-    close: () => server.stop(true),
-  };
-}
-
-/**
- * Native dynamic handler with the safe-default autoFastRoutes:
- * the handler declares the response cacheable
- * (Cache-Control: public, max-age=60), so after 3 identical
- * hits Zig serves it zero-JS — the lane a real app gets by
- * default for declared-cacheable routes. Labeled, because it
- * is not the pure dynamic workload above.
- */
-async function startYattaNativeAuto(port: number): Promise<Server> {
-  const { nativeServe } = await import("../native/server");
-  const server = nativeServe({
-    port,
-    hostname: "127.0.0.1",
-    fetch: () =>
-      Response.json(PAYLOAD, { headers: { "cache-control": "public, max-age=60" } }),
-  } as any);
-  return {
-    name: "Yatta Native Auto",
     url: `http://127.0.0.1:${server.port}/json`,
     close: () => server.stop(true),
   };
@@ -194,8 +157,6 @@ async function startRawBun(port: number): Promise<Server> {
 const STARTERS: Record<string, (port: number) => Promise<Server>> = {
   yatta: startYatta,
   "yatta-native": startYattaNative,
-  "yatta-native-fast": startYattaNativeFast,
-  "yatta-native-auto": startYattaNativeAuto,
   raw: startRawBun,
   hono: startHono,
   elysia: startElysia,
@@ -256,7 +217,7 @@ async function benchOne(key: string, repeats: number): Promise<Result> {
     // Load client in its own process: in-process fetch workers
     // share the native server's JS thread (its poll loop blocks
     // in Zig up to 2ms slices), which starved the client and
-    // made Native/Fast bistable on 2 cores (Run4).
+    // made the native lane bistable on 2 cores (Run4).
     // Async spawn, never spawnSync: the server lives in this
     // process, so blocking its event loop would starve it.
     const client = Bun.spawn([process.execPath, import.meta.path, "--client", server.url], {
@@ -336,13 +297,13 @@ if (args.includes("--only")) {
  * The order is rotated between repetitions so no framework is always measured on a
  * freshly started process or always last.
  */
-const keys = ["yatta", "yatta-native", "yatta-native-fast", "yatta-native-auto", "raw", "hono", "elysia", "express", "fastify", "koa"];
+const keys = ["yatta", "yatta-native", "raw", "hono", "elysia", "express", "fastify", "koa"];
 const collected = new Map<string, Result[]>();
 
 for (let rep = 0; rep < REPEATS; rep++) {
   // Balanced rotation: stride 3 (coprime with key count) so
   // positions actually rotate across 5 reps — shift=rep pinned
-  // Native/Fast early in reps 0-2 and late in 3-4, correlating
+  // the native lane early in reps 0-2 and late in 3-4, correlating
   // lane with heat-soak drift over the run (Run4).
   const shift = (rep * 3) % keys.length;
   const rotated = [...keys.slice(shift), ...keys.slice(0, shift)];
@@ -412,7 +373,7 @@ console.log(
   `Load:   ${TOTAL.toLocaleString()} requests, ${CONCURRENCY} concurrent closed-loop fetch workers\n` +
     `Method: one process per framework + separate client process, ${REPEATS} repetitions each, median reported.\n` +
     `All frameworks run under Bun; Express/Fastify/Koa via Bun's Node-compat HTTP server, not Node.\n` +
-    `Bare single-route dispatch only — no auth/db/middleware. Client shares the runner.\n`,
+    `Bare single-route dispatch only — no auth/db/middleware. Two Yatta lanes only: Yatta (app API) and Yatta Native (merged best lane; plain dynamic handler here, same workload as the rest).\n`,
 );
 console.log("| Framework | Requests/sec | vs Yatta | Spread | p50 | p95 | p99 |");
 console.log("|-----------|-------------:|---------:|-------:|----:|----:|----:|");

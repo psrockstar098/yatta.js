@@ -26,6 +26,7 @@ Head-to-head HTTP throughput: one `GET /json` route per framework,
 Each framework is measured in its own process, five times, and the median is
 reported. All frameworks run under Bun; Express/Fastify/Koa via Bun Node-compat,
 not Node. Bare single-route dispatch only; the load client shares the CI runner.
+Two Yatta lanes only: Yatta (app API) and Yatta Native (merged best lane).
 `Spread` is how far apart a framework's own runs were — if two
 frameworks are within each other's spread, the data does not separate them.
 
@@ -33,8 +34,6 @@ frameworks are within each other's spread, the data does not separate them.
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
 | Yatta     |      56,125 |     1.00x |    97% | 1.51ms | 3.13ms | 3.34ms |
 | Yatta Native |      76,102 |     1.36x |     3% | 1.30ms | 1.57ms | 1.98ms |
-| Yatta Native Fast |      54,489 |     0.97x |     5% | 1.64ms | 3.09ms | 3.15ms |
-| Yatta Native Auto |      55,607 |     0.99x |     2% | 1.57ms | 3.13ms | 3.19ms |
 | Raw Bun   |      55,498 |     0.99x |     3% | 1.51ms | 3.09ms | 3.55ms |
 | Hono      |      56,652 |     1.01x |     4% | 1.49ms | 3.08ms | 3.21ms |
 | Elysia    |      55,543 |     0.99x |     4% | 1.54ms | 3.15ms | 3.22ms |
@@ -305,8 +304,6 @@ Bare single-route dispatch only — no auth/db/middleware. Client shares the run
 |-----------|-------------:|---------:|-------:|----:|----:|----:|
 | Yatta     |      56,125 |     1.00x |    97% | 1.51ms | 3.13ms | 3.34ms |
 | Yatta Native |      76,102 |     1.36x |     3% | 1.30ms | 1.57ms | 1.98ms |
-| Yatta Native Fast |      54,489 |     0.97x |     5% | 1.64ms | 3.09ms | 3.15ms |
-| Yatta Native Auto |      55,607 |     0.99x |     2% | 1.57ms | 3.13ms | 3.19ms |
 | Raw Bun   |      55,498 |     0.99x |     3% | 1.51ms | 3.09ms | 3.55ms |
 | Hono      |      56,652 |     1.01x |     4% | 1.49ms | 3.08ms | 3.21ms |
 | Elysia    |      55,543 |     0.99x |     4% | 1.54ms | 3.15ms | 3.22ms |

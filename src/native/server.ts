@@ -141,26 +141,20 @@ export interface NativeServeOptions {
    */
   fastRoutes?: Record<string, FastRouteResponse>;
   /**
-   * Auto-promote hot exact routes to Zig fast routes (zero JS
-   * per hit until TTL expiry, then the handler runs again).
-   *
-   * Default ("safe"): only responses the handler explicitly
-   * declared cacheable — `Cache-Control: public` and/or a
-   * positive `max-age`/`s-maxage`, no Vary/Set-Cookie/private/
-   * no-store/no-cache — promote after 3 identical GET 200s,
-   * for at most min(max-age, 60s). Identical-but-undeclared
-   * responses never promote by default: they can still depend
-   * on tenant/IP/custom headers, logging, or time.
-   *
-   * `true` or an options object is the aggressive opt-in:
-   * any identical public GET 200 (no query, no auth/cookie
-   * request headers, no Set-Cookie/private/no-store response)
-   * promotes for `ttlMs` (default 60s). `false` disables.
+   * Auto-promotion is part of the one Yatta Native lane, not a
+   * separate mode. Default on: only responses the handler
+   * explicitly declared cacheable — `Cache-Control: public`
+   * and/or a positive `max-age`/`s-maxage`, no
+   * Vary/Set-Cookie/private/no-store/no-cache — promote to
+   * zero-JS Zig serving after 3 identical GET 200s, for at
+   * most min(max-age, 60s). Identical-but-undeclared responses
+   * never promote: they can still depend on tenant/IP/custom
+   * headers, logging, or time. Set `false` to disable.
    * Bodies over 64KiB, streaming, credentialed, and
-   * pattern-shaped paths are never promoted. Native lane
-   * only (no-op on Bun fallback and with handlerWorkers).
+   * pattern-shaped paths are never promoted. Native only
+   * (no-op on Bun fallback and with handlerWorkers).
    */
-  autoFastRoutes?: boolean | "safe" | { after?: number; ttlMs?: number; maxRoutes?: number };
+  autoPromote?: boolean;
   port?: number;
   hostname?: string;
   fetch: (req: Request, server: NativeServer) => Response | Promise<Response> | undefined;
@@ -254,7 +248,7 @@ export interface NativeServer {
   stats(): string | null;
 }
 
-/** Per-request autoFastRoutes observation context: created in
+/** Per-request auto-promotion observation context: created in
  *  handleHttp only for promotable-shaped requests (exact GET,
  *  no query, no credential headers) and threaded through the
  *  response choke points; null everywhere else. */
@@ -593,10 +587,10 @@ export class NativeServerImpl implements NativeServer {
   private pointerDispatch = false;
   private ptrToArrayBuffer: ((ptr: number, off: number, len: number) => ArrayBuffer) | null = null;
   private upgrades = new WeakMap<Request, PendingUpgrade>();
-  // autoFastRoutes state (null config = off). Candidates hold
+  // Auto-promotion state (null config = off). Candidates hold
   // only a hash + repeat count; the promoting response itself
   // supplies the stored head/body copy.
-  private autoCfg: { after: number; ttlMs: number; maxRoutes: number; safe: boolean } | null = null;
+  private autoCfg: { after: number; ttlMs: number; maxRoutes: number } | null = null;
   private autoCandidates = new Map<string, { hash: string; count: number }>();
   private autoPromoted = new Map<
     string,
@@ -696,10 +690,10 @@ export class NativeServerImpl implements NativeServer {
       !opts.handlerWorkers;
     // Handler workers each own an impl over one shared Zig table:
     // promotion from several threads would race table reinstalls,
-    // so autoFastRoutes is main-lane only.
+    // so auto-promotion is main-lane only.
     this.autoCfg =
       !opts._workerLane && typeof lib.yatta_server_set_fast_routes === "function"
-        ? normalizeAutoFastRoutes(opts.autoFastRoutes)
+        ? normalizeAutoPromote(opts.autoPromote)
         : null;
     if (this.pointerDispatch) {
       try {
@@ -2201,7 +2195,7 @@ export class NativeServerImpl implements NativeServer {
       this.observeAuto(autoCtx, status, head, this.respBuf.subarray(bodyOff, bodyOff + written));
   }
 
-  // -- autoFastRoutes --
+  // -- auto-promotion --
   /** Promotable request shape only: exact GET path, no query,
    *  no credential headers, not already an explicit/promoted
    *  fast route, and no pattern-shaped segment (a promoted
@@ -2254,7 +2248,7 @@ export class NativeServerImpl implements NativeServer {
    *  lets callers skip observeAuto (and any body encode for it)
    *  when this exact head was already rejected for the route. */
   private autoHeadRejected(ctx: AutoObserveCtx, head: string): boolean {
-    return !!this.autoCfg?.safe && this.autoRejected.get(ctx.key) === head;
+    return !!this.autoCfg && this.autoRejected.get(ctx.key) === head;
   }
 
   private observeAuto(ctx: AutoObserveCtx, status: number, head: string, body: Uint8Array): void {
@@ -2265,7 +2259,6 @@ export class NativeServerImpl implements NativeServer {
     // by safe mode — skip all scanning.
     if (this.autoHeadRejected(ctx, head)) return;
     const reject = (): void => {
-      if (!cfg.safe) return;
       if (this.autoRejected.size >= 4096) this.autoRejected.clear();
       this.autoRejected.set(ctx.key, head);
     };
@@ -2283,11 +2276,11 @@ export class NativeServerImpl implements NativeServer {
       reject();
       return;
     }
-    // Safe default: the handler must have declared the response
-    // cacheable. Promotion TTL never exceeds the declared
-    // max-age/s-maxage (capped at cfg.ttlMs).
+    // The handler must have declared the response cacheable.
+    // Promotion TTL never exceeds the declared max-age/s-maxage
+    // (capped at cfg.ttlMs).
     let ttlMs = cfg.ttlMs;
-    if (cfg.safe) {
+    {
       // An explicit zero/invalid freshness lifetime is a
       // declaration too — "public, max-age=0" must not promote
       // for the default 60s, and neither may s-maxage=0 (this
@@ -2953,24 +2946,13 @@ function compileJsonShape(value: unknown, seen: Set<object>, depth: number): str
   }
 }
 
-function normalizeAutoFastRoutes(
-  v: NativeServeOptions["autoFastRoutes"],
-): { after: number; ttlMs: number; maxRoutes: number; safe: boolean } | null {
+function normalizeAutoPromote(
+  v: NativeServeOptions["autoPromote"],
+): { after: number; ttlMs: number; maxRoutes: number } | null {
   if (v === false) return null;
-  const safe = v === undefined || v === "safe";
-  const o = v === true || safe ? {} : v;
-  const clamp = (n: number | undefined, dflt: number, lo: number, hi: number) =>
-    n === undefined || !Number.isFinite(n)
-      ? dflt
-      : Math.min(hi, Math.max(lo, Math.floor(n)));
-  const maxRoutes = clamp(o.maxRoutes, 128, 0, 4096);
-  if (maxRoutes === 0) return null;
-  return {
-    after: clamp(o.after, 3, 1, 1000),
-    ttlMs: clamp(o.ttlMs, 60_000, 1, 2_147_483_647),
-    maxRoutes,
-    safe,
-  };
+  if (v !== undefined && v !== true)
+    throw new TypeError("autoPromote must be a boolean (safe auto-promotion is the only mode)");
+  return { after: 3, ttlMs: 60_000, maxRoutes: 128 };
 }
 
 function fastRouteParts(r: FastRouteResponse): { status: number; head: string; body: Uint8Array } {
@@ -3432,6 +3414,10 @@ function defaultWorkerCount(): number {
  * mode). Same handler either way; `server.native` tells the truth.
  */
 export function nativeServe(opts: NativeServeOptions): NativeServer {
+  if ((opts as any).autoFastRoutes !== undefined)
+    throw new TypeError(
+      "autoFastRoutes was removed: safe auto-promotion is built into Yatta Native; use autoPromote: false to disable it",
+    );
   // Range-check before FFI: u16/u32 wrap would silently bind a
   // different port or size than asked.
   if (opts.port !== undefined && (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535))
@@ -3466,9 +3452,9 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
         "[native-server] opts.error is ignored with handlerWorkers; export `error` from the handler module",
       );
     }
-    if (opts.autoFastRoutes) {
+    if (opts.autoPromote) {
       console.warn(
-        "[native-server] autoFastRoutes is ignored with handlerWorkers (shared Zig table)",
+        "[native-server] autoPromote is ignored with handlerWorkers (shared Zig table)",
       );
     }
     // Pre-check file paths before binding: a typo must throw
