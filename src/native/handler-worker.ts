@@ -17,6 +17,7 @@
  * ends this worker's poll loop and answers { stopped: true }; the
  * parent owns the shared Zig handle and stops it.
  */
+import { pathToFileURL } from "node:url";
 import { zigServerSymbols } from "./index";
 import { NativeServerImpl } from "./server";
 
@@ -56,7 +57,16 @@ self.onmessage = async (event: MessageEvent) => {
     if (!handle || !modulePath || port === undefined || !hostname) {
       throw new Error("handler worker start message is missing fields");
     }
-    const mod = await import(modulePath);
+    // The parent normally sends a file: URL (server.ts resolves
+    // handlerModule against cwd). A bare absolute path — notably a
+    // Windows drive path — is not a valid import specifier, so
+    // normalize it here; file: URLs and bare package names pass
+    // through untouched.
+    const specifier =
+      modulePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(modulePath)
+        ? pathToFileURL(modulePath).href
+        : modulePath;
+    const mod = await import(specifier);
     if (stopped) {
       // Stop landed during import: never poll, and answer stopped
       // again so a parent that swapped its message handler while

@@ -86,23 +86,59 @@ pub export fn yatta_json_count(input: ?[*]const u8, len: usize) i64 {
     const data: []const u8 = if (len == 0) &.{} else input.?[0..len];
     var scanner = std.json.Scanner.initCompleteInput(std.heap.smp_allocator, data);
     defer scanner.deinit();
+    // Duplicate object keys are rejected: JS JSON.parse keeps
+    // the last value, so a schema gate that counts both would
+    // bless a shape the handler never sees (smuggling between
+    // the gate and the parser). Keys compare decoded, so
+    // "a" and "\\u0061" collide. Arena frees every frame/map.
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Frame = struct {
+        is_object: bool,
+        expect_key: bool = true,
+        keys: std.StringHashMapUnmanaged(void) = .empty,
+    };
+    var stack: std.ArrayList(Frame) = .empty;
     var count: i64 = 0;
-    var depth: i64 = 0;
     while (true) {
-        const tok = scanner.next() catch return -1;
+        const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return -1;
         switch (tok) {
             .object_begin, .array_begin => {
                 count += 1;
-                depth += 1;
+                stack.append(arena, .{ .is_object = tok == .object_begin }) catch return -1;
             },
-            .object_end, .array_end => depth -= 1,
-            .string, .number, .true, .false, .null => count += 1,
+            .object_end, .array_end => {
+                if (stack.items.len == 0) return -1;
+                const frame = stack.pop().?;
+                if (frame.is_object != (tok == .object_end)) return -1;
+                if (stack.items.len > 0 and stack.items[stack.items.len - 1].is_object)
+                    stack.items[stack.items.len - 1].expect_key = true;
+            },
+            .string, .allocated_string => |str| {
+                count += 1;
+                if (stack.items.len > 0) {
+                    const top = &stack.items[stack.items.len - 1];
+                    if (top.is_object and top.expect_key) {
+                        const key = arena.dupe(u8, str) catch return -1;
+                        const gop = top.keys.getOrPut(arena, key) catch return -1;
+                        if (gop.found_existing) return -1; // duplicate key
+                        top.expect_key = false;
+                    } else if (top.is_object) {
+                        top.expect_key = true;
+                    }
+                }
+            },
+            .number, .allocated_number, .true, .false, .null => {
+                count += 1;
+                if (stack.items.len > 0 and stack.items[stack.items.len - 1].is_object)
+                    stack.items[stack.items.len - 1].expect_key = true;
+            },
             .end_of_document => break,
-            else => {},
+            else => return -1,
         }
-        if (depth < 0) return -1;
     }
-    if (depth != 0) return -1;
+    if (stack.items.len != 0) return -1;
     return count;
 }
 
@@ -294,8 +330,18 @@ pub export fn yatta_beat_pipeline(
     const addr = std.Io.net.IpAddress.resolve(io, h[0..host_len], port) catch return -2;
     const stream = addr.connect(io, .{ .mode = .stream }) catch return -2;
     defer stream.close(io);
-    if (builtin.os.tag != .windows) {
-        // A silent peer must not hang the JS thread forever.
+    // A silent peer must not hang the JS thread forever.
+    // Windows takes a DWORD millisecond timeout, POSIX timeval.
+    if (builtin.os.tag == .windows) {
+        // std.c.setsockopt does not exist on Windows; the real
+        // symbol lives in ws2_32 (build script passes no -l).
+        const ws2 = struct {
+            extern "ws2_32" fn setsockopt(s: usize, level: c_int, optname: c_int, optval: [*]const u8, optlen: c_int) c_int;
+        };
+        const ms: u32 = 10_000;
+        _ = ws2.setsockopt(@intFromPtr(stream.socket.handle), 0xffff, 0x1006, @ptrCast(&ms), 4); // SOL_SOCKET/SO_RCVTIMEO
+        _ = ws2.setsockopt(@intFromPtr(stream.socket.handle), 0xffff, 0x1005, @ptrCast(&ms), 4); // SO_SNDTIMEO
+    } else {
         const tv = std.posix.timeval{ .sec = 10, .usec = 0 };
         std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
@@ -315,6 +361,7 @@ pub export fn yatta_beat_pipeline(
             const chunk = reader.interface.takeDelimiterInclusive('\n') catch |err| {
                 if (err == error.StreamTooLong) {
                     const part = reader.interface.buffered();
+                    if (part.len == 0) return -3; // no progress: never spin
                     if (part.len > out_cap - written) return -4;
                     @memcpy(o[written .. written + part.len], part);
                     written += part.len;
@@ -353,22 +400,43 @@ pub export fn yatta_https_get(
     const o = out orelse return -1;
     if (url_len == 0 or out_cap == 0) return -1;
     if (ca_len > 0 and ca_pem == null) return -1;
-    const alloc = std.heap.page_allocator;
+    // Arena over c_allocator: the client makes many small
+    // allocations per fetch; page_allocator paid an mmap each.
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
     const io = globalIo();
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
+    // Seed from system roots: a caller PEM is an EXTRA root,
+    // never a replacement (it used to wipe system roots, so
+    // every public host failed verification whenever a
+    // private CA was configured). Setting `now` stops the
+    // client rescanning over our bundle; reset ca_bundle
+    // before deinit so the client never frees a bundle it
+    // does not own (cached copy / arena copy).
+    var ca_lock_held = false;
+    defer if (ca_lock_held) ca_cache_lock.unlockShared(io);
     if (ca_len > 0) {
-        // Seed the CA bundle with the caller's PEM (private CA / tests).
-        // Setting `now` stops the client rescanning system roots over it.
         var bundle: std.crypto.Certificate.Bundle = .empty;
-        const pem = ca_pem.?[0..ca_len];
-        addPemCerts(&bundle, alloc, pem) catch {
-            bundle.deinit(alloc);
-            return -2;
-        };
+        bundle.rescan(alloc, io, std.Io.Clock.real.now(io)) catch {};
+        const added = addPemCerts(&bundle, alloc, ca_pem.?[0..ca_len]) catch return -2;
+        if (added == 0) return -2; // garbage PEM: fail, never silently ignore
         client.ca_bundle = bundle;
-        client.now = std.Io.Clock.real.now(io);
+    } else {
+        // Cached system bundle, shared-locked for the fetch:
+        // rescanning + parsing every root per fetch cost more
+        // than small fetches. The map context type is private
+        // to std, so the bundle cannot be cloned; sharing it
+        // under a read lock is the safe reuse.
+        ensureCaCache(io) catch return -2;
+        ca_cache_lock.lockSharedUncancelable(io);
+        ca_lock_held = true;
+        client.ca_bundle = ca_cache_bundle;
     }
+    client.now = std.Io.Clock.real.now(io);
+    defer client.ca_bundle = .empty;
+    if (client.ca_bundle.bytes.items.len == 0) return -2; // no roots at all
     // Bounded writer straight into the caller's buffer: a huge
     // response must fail at out_cap, not allocate unbounded first.
     var fw: std.Io.Writer = .fixed(o[0..out_cap]);
@@ -381,12 +449,45 @@ pub export fn yatta_https_get(
     return @intCast(body.len);
 }
 
-fn addPemCerts(bundle: *std.crypto.Certificate.Bundle, alloc: std.mem.Allocator, pem: []const u8) !void {
+// Cached system CA bundle, refreshed hourly under the write
+// lock; fetches hold the read lock (see yatta_https_get).
+var ca_cache_lock: std.Io.RwLock = .init;
+var ca_cache_bundle: std.crypto.Certificate.Bundle = .empty;
+var ca_cache_loaded_ms: i64 = 0;
+
+fn ensureCaCache(io: std.Io) !void {
+    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    ca_cache_lock.lockSharedUncancelable(io);
+    const fresh = ca_cache_bundle.bytes.items.len > 0 and
+        now_ms - ca_cache_loaded_ms <= 3600_000;
+    ca_cache_lock.unlockShared(io);
+    if (fresh) return;
+    ca_cache_lock.lockUncancelable(io);
+    defer ca_cache_lock.unlock(io);
+    if (ca_cache_bundle.bytes.items.len > 0 and
+        now_ms - ca_cache_loaded_ms <= 3600_000) return;
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    bundle.rescan(std.heap.c_allocator, io, std.Io.Clock.real.now(io)) catch |err| {
+        bundle.deinit(std.heap.c_allocator);
+        if (ca_cache_bundle.bytes.items.len == 0) return err;
+        return; // keep serving the stale cache
+    };
+    ca_cache_bundle.deinit(std.heap.c_allocator);
+    ca_cache_bundle = bundle;
+    ca_cache_loaded_ms = now_ms;
+}
+
+/// Add PEM certificates to a bundle; returns how many were
+/// added. Malformed PEM (unterminated block, bad base64) is an
+/// error, not a silent skip.
+fn addPemCerts(bundle: *std.crypto.Certificate.Bundle, alloc: std.mem.Allocator, pem: []const u8) !usize {
     const now_sec = std.Io.Clock.real.now(globalIo()).toSeconds();
+    var added: usize = 0;
     var rest = pem;
     while (std.mem.indexOf(u8, rest, "-----BEGIN CERTIFICATE-----")) |start| {
         rest = rest[start + "-----BEGIN CERTIFICATE-----".len ..];
-        const end = std.mem.indexOf(u8, rest, "-----END CERTIFICATE-----") orelse break;
+        const end = std.mem.indexOf(u8, rest, "-----END CERTIFICATE-----") orelse
+            return error.BadPem;
         const b64 = std.mem.trim(u8, rest[0..end], " \t\r\n");
         rest = rest[end..];
         const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
@@ -396,7 +497,9 @@ fn addPemCerts(bundle: *std.crypto.Certificate.Bundle, alloc: std.mem.Allocator,
         const written = try decoder.decode(bundle.bytes.items[decoded_start..], b64);
         bundle.bytes.items.len = decoded_start + written;
         try bundle.parseCert(alloc, decoded_start, now_sec);
+        added += 1;
     }
+    return added;
 }
 
 // ---------------------------------------------------------------------
@@ -611,6 +714,7 @@ var cache_misses: std.atomic.Value(u64) = .init(0);
 /// timestamps are not all evicted by the wall clock.
 var cache_last_now_ms: std.atomic.Value(i64) = .init(0);
 var cache_has_now: std.atomic.Value(bool) = .init(false); // 0 is valid
+var cache_stats_cursor: std.atomic.Value(usize) = .init(0);
 fn cacheNoteNow(now_ms: i64) void {
     // Monotonic: a backward caller clock must not regress the
     // stats sweep clock.
@@ -703,16 +807,22 @@ pub export fn yatta_cache_stats(out: ?[*]u8, out_cap: usize) i64 {
     else
         std.Io.Clock.real.now(globalIo()).toMilliseconds();
     var total: usize = 0;
-    var scanned: usize = 0;
-    for (&cache_shards) |*shard| {
+    // Per-shard sweep budget with a rotating start shard: one
+    // global budget let the first shards eat every sweep, so
+    // expired entries in later shards were never reclaimed.
+    // (The old `defer unlock` inside the loop also held every
+    // shard lock until stats returned.)
+    const start_shard = cache_stats_cursor.fetchAdd(1, .monotonic) & 15;
+    for (0..cache_shards.len) |off| {
+        const shard = &cache_shards[(start_shard + off) & 15];
         shard.mutex.lock();
-        defer shard.mutex.unlock();
-        var dead: [64][]const u8 = undefined;
+        var dead: [256][]const u8 = undefined;
         var dead_len: usize = 0;
+        var scanned: usize = 0;
         var it = shard.map.iterator();
         while (it.next()) |e| {
             scanned += 1;
-            if (scanned > 4096) break; // bounded across shards
+            if (scanned > 4096) break; // bounded per shard
             if (now_ms >= e.value_ptr.expires_at_ms and dead_len < dead.len) {
                 dead[dead_len] = e.key_ptr.*;
                 dead_len += 1;
@@ -725,6 +835,7 @@ pub export fn yatta_cache_stats(out: ?[*]u8, out_cap: usize) i64 {
             }
         }
         total += shard.map.count();
+        shard.mutex.unlock();
     }
     var buf: [128]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{d} {d} {d}", .{
@@ -901,8 +1012,22 @@ pub export fn yatta_event_poll(since_seq: u64, out: ?[*]u8, out_cap: usize) i64 
 }
 
 // --- Reliability: token bucket + circuit breaker + backoff ---
-const Bucket = struct { tokens: f64, updated_ms: i64 };
-const Breaker = struct { failures: u32, opened_at_ms: i64 };
+const Bucket = struct {
+    tokens: f64,
+    updated_ms: i64,
+    // Last-seen limits, so eviction can tell a fully-refilled
+    // bucket (identical to a fresh one) from an active limit.
+    capacity: f64 = 0,
+    refill_per_sec: f64 = 0,
+};
+const Breaker = struct {
+    failures: u32,
+    opened_at_ms: i64,
+    // Half-open single probe: exactly one caller tests the
+    // downstream after cooldown; the rest keep failing fast.
+    probe_in_flight: bool = false,
+    probe_started_ms: i64 = 0,
+};
 // 16 shards each: rate/breaker checks no longer serialize.
 const BucketShard = struct {
     mutex: SpinMutex = .{},
@@ -926,8 +1051,50 @@ fn rateAllow(k: []const u8, capacity: f64, refill_per_sec: f64, now_ms: i64) i32
     const shard = &bucket_shards[shardIndex(k)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
-    if (shard.map.get(k) == null and shard.map.count() >= max_named / 16) return -3;
-    const bucket = getOrInsert(Bucket, &shard.map, k, .{ .tokens = capacity, .updated_ms = now_ms }) orelse return -2;
+    if (shard.map.get(k) == null and shard.map.count() >= max_named / 16) {
+        // Evict before failing closed: a full shard used to
+        // 429 every new identity forever (buckets never left).
+        // Fully-refilled/idle buckets go first (bounded sweep);
+        // if none qualify, the least-recently-updated bucket
+        // goes — resetting one stale limit beats a permanent
+        // outage for every new key.
+        var dead: [64][]const u8 = undefined;
+        var dead_len: usize = 0;
+        var oldest_key: ?[]const u8 = null;
+        var oldest_ms: i64 = std.math.maxInt(i64);
+        var it = shard.map.iterator();
+        while (it.next()) |e| {
+            const b = e.value_ptr;
+            const idle_ms = now_ms -| b.updated_ms;
+            const refilled = b.tokens +
+                @as(f64, @floatFromInt(@max(idle_ms, 0))) / 1000.0 * b.refill_per_sec;
+            if ((refilled >= b.capacity or idle_ms > 3600_000) and dead_len < dead.len) {
+                dead[dead_len] = e.key_ptr.*;
+                dead_len += 1;
+            }
+            if (b.updated_ms < oldest_ms) {
+                oldest_ms = b.updated_ms;
+                oldest_key = e.key_ptr.*;
+            }
+        }
+        for (dead[0..dead_len]) |key| {
+            if (shard.map.fetchRemove(key)) |kv| galloc.free(kv.key);
+        }
+        if (shard.map.count() >= max_named / 16) {
+            if (oldest_key) |key| {
+                if (shard.map.fetchRemove(key)) |kv| galloc.free(kv.key);
+            }
+        }
+        if (shard.map.count() >= max_named / 16) return -3;
+    }
+    const bucket = getOrInsert(Bucket, &shard.map, k, .{
+        .tokens = capacity,
+        .updated_ms = now_ms,
+        .capacity = capacity,
+        .refill_per_sec = refill_per_sec,
+    }) orelse return -2;
+    bucket.capacity = capacity;
+    bucket.refill_per_sec = refill_per_sec;
     const elapsed_sec = @as(f64, @floatFromInt(@max(now_ms -| bucket.updated_ms, 0))) / 1000.0;
     bucket.tokens = @min(capacity, bucket.tokens + elapsed_sec * refill_per_sec);
     // Monotonic: a backward clock must not rewind the bucket and
@@ -964,9 +1131,18 @@ pub export fn yatta_breaker_allow(
     const shard = &breaker_shards[shardIndex(n)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
-    const breaker = shard.map.get(n) orelse return 1;
+    const breaker = shard.map.getPtr(n) orelse return 1;
     if (breaker.failures < threshold) return 1;
-    return if (now_ms -| breaker.opened_at_ms >= cooldown_ms) 1 else 0;
+    if (now_ms -| breaker.opened_at_ms < cooldown_ms) return 0;
+    // Half-open: claim the single probe slot. A probe that
+    // never records (caller died) frees the slot after the
+    // longer of cooldown / 30s so the breaker cannot wedge.
+    if (breaker.probe_in_flight and
+        now_ms -| breaker.probe_started_ms < @max(cooldown_ms, 30_000))
+        return 0;
+    breaker.probe_in_flight = true;
+    breaker.probe_started_ms = now_ms;
+    return 1;
 }
 
 pub export fn yatta_breaker_record(
@@ -980,8 +1156,39 @@ pub export fn yatta_breaker_record(
     const shard = &breaker_shards[shardIndex(n)];
     shard.mutex.lock();
     defer shard.mutex.unlock();
-    if (shard.map.get(n) == null and shard.map.count() >= max_named / 16) return -3;
+    if (shard.map.get(n) == null and shard.map.count() >= max_named / 16) {
+        // Same eviction as buckets: healthy (failures == 0) or
+        // long-open breakers go first, else the oldest.
+        var dead: [64][]const u8 = undefined;
+        var dead_len: usize = 0;
+        var oldest_key: ?[]const u8 = null;
+        var oldest_ms: i64 = std.math.maxInt(i64);
+        var it = shard.map.iterator();
+        while (it.next()) |e| {
+            const b = e.value_ptr;
+            if ((b.failures == 0 or now_ms -| b.opened_at_ms > 3600_000) and
+                dead_len < dead.len)
+            {
+                dead[dead_len] = e.key_ptr.*;
+                dead_len += 1;
+            }
+            if (b.opened_at_ms < oldest_ms) {
+                oldest_ms = b.opened_at_ms;
+                oldest_key = e.key_ptr.*;
+            }
+        }
+        for (dead[0..dead_len]) |key| {
+            if (shard.map.fetchRemove(key)) |kv| galloc.free(kv.key);
+        }
+        if (shard.map.count() >= max_named / 16) {
+            if (oldest_key) |key| {
+                if (shard.map.fetchRemove(key)) |kv| galloc.free(kv.key);
+            }
+        }
+        if (shard.map.count() >= max_named / 16) return -3;
+    }
     const breaker = getOrInsert(Breaker, &shard.map, n, .{ .failures = 0, .opened_at_ms = 0 }) orelse return -2;
+    breaker.probe_in_flight = false;
     if (success != 0) {
         breaker.failures = 0;
     } else {
@@ -1183,6 +1390,39 @@ pub export fn yatta_histogram_snapshot(
     return writeOut(out, out_cap, text);
 }
 
+
+/// RFC 9110 token characters (method / header names).
+fn isTchar(c: u8) bool {
+    return switch (c) {
+        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => std.ascii.isAlphanumeric(c),
+    };
+}
+fn isToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!isTchar(c)) return false;
+    return true;
+}
+/// Header field value bytes: HTAB / SP / VCHAR / obs-text only.
+/// Bare CTLs (incl. NUL, CR, LF) are a smuggling shape.
+fn validFieldValue(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\t') continue;
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+/// Every LF must be part of CRLF and every CR must be followed
+/// by LF. Bare CR/LF line endings are where front/back parsers
+/// disagree about where a request ends (smuggling).
+fn validCrlfFraming(head: []const u8) bool {
+    for (head, 0..) |c, i| {
+        if (c == '\n' and (i == 0 or head[i - 1] != '\r')) return false;
+        if (c == '\r' and (i + 1 >= head.len or head[i + 1] != '\n')) return false;
+    }
+    return true;
+}
+
 // --- HTTP: request-head parse (server hot path) ---
 /// Parse "METHOD /path HTTP/1.1\r\nHeaders...\r\n\r\n".
 /// Writes "METHOD\nPATH\nheader_count\ncontent_length\n" to out.
@@ -1195,8 +1435,9 @@ pub export fn yatta_http_parse(
 ) i64 {
     const h = slice(head, head_len) orelse return -1;
     const o = out orelse return -1;
-    // Earliest newline wins: preferring a later CRLF over an
-    // earlier bare LF mis-splits mixed-newline heads.
+    // CRLF framing only: bare CR/LF anywhere is rejected, not
+    // reinterpreted as a line ending.
+    if (!validCrlfFraming(h)) return -1;
     const nl_end = std.mem.indexOfScalar(u8, h, '\n') orelse return -1;
     const line_end = nl_end;
     const request_line = if (nl_end > 0 and h[nl_end - 1] == '\r') h[0 .. nl_end - 1] else h[0..nl_end];
@@ -1204,13 +1445,15 @@ pub export fn yatta_http_parse(
     const method = parts.next() orelse return -1;
     const path = parts.next() orelse return -1;
     const version = parts.next() orelse return -1;
-    if (method.len == 0 or path.len == 0) return -1;
+    if (!isToken(method) or path.len == 0) return -1;
+    for (path) |c| if (c <= 0x20 or c == 0x7f) return -1;
     if (parts.next() != null) return -1; // extra request-line tokens
     if (version.len != 8 or !std.mem.startsWith(u8, version, "HTTP/1.") or
         version[7] < '0' or version[7] > '9') return -1;
     var header_count: usize = 0;
     var content_length: ?i64 = null;
     var chunked = false;
+    var saw_te = false;
     var rest = h[line_end..];
     while (std.mem.indexOf(u8, rest, "\n")) |nl| {
         rest = rest[nl + 1 ..];
@@ -1219,8 +1462,8 @@ pub export fn yatta_http_parse(
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return -1;
-        if (colon == 0 or line[0] == ' ' or line[0] == '\t' or
-            line[colon - 1] == ' ' or line[colon - 1] == '\t') return -1;
+        if (!isToken(line[0..colon])) return -1;
+        if (!validFieldValue(line[colon + 1 ..])) return -1;
         header_count += 1;
         if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) {
             const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
@@ -1231,15 +1474,28 @@ pub export fn yatta_http_parse(
             if (content_length != null and parsed != content_length.?) return -1;
             content_length = parsed;
         } else if (std.ascii.eqlIgnoreCase(line[0..colon], "transfer-encoding")) {
+            // Unsupported codings (gzip etc.) are rejected, not
+            // ignored: ignoring TE while honoring CL is the
+            // classic CL.TE smuggling split.
+            saw_te = true;
             var tit = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
+            var saw_any = false;
             while (tit.next()) |tok| {
                 const t = std.mem.trim(u8, tok, " \t");
-                if (std.ascii.eqlIgnoreCase(t, "chunked")) chunked = true;
+                if (t.len == 0) continue;
+                saw_any = true;
+                if (std.ascii.eqlIgnoreCase(t, "chunked")) {
+                    chunked = true;
+                } else if (!std.ascii.eqlIgnoreCase(t, "identity")) {
+                    return -1;
+                }
             }
+            if (!saw_any) return -1;
         }
         if (end >= rest.len) break;
     }
-    if (chunked and content_length != null) return -1;
+    // Any TE + CL is ambiguous framing: reject outright.
+    if ((saw_te or chunked) and content_length != null) return -1;
     // Write straight to out: a 4096 stack buf rejected long paths.
     var tail: [48]u8 = undefined;
     const tail_text = std.fmt.bufPrint(&tail, "{d}\n{d}\n", .{ header_count, content_length orelse 0 }) catch return -4;
@@ -1658,6 +1914,44 @@ const WsConn = struct {
     }
 };
 
+const RespCacheEntry = struct {
+    full_keep: []u8,
+    full_close: []u8,
+    head_keep_len: usize, // HEAD serves only the head part
+    head_close_len: usize,
+    bytes: usize, // key + both full responses (budget accounting)
+    expires_ms: i64,
+};
+
+/// Shared response-cache state for one route pattern. Refcounted
+/// and carried across table reinstalls (auto-promotion reinstalls
+/// the whole table): explicit cache entries + counters survive,
+/// and an in-flight miss holding the OLD route stores into the
+/// same map the NEW route reads — no orphaned store.
+const RespCache = struct {
+    mutex: SpinMutex = .{},
+    map: std.StringHashMapUnmanaged(*RespCacheEntry) = .empty,
+    bytes: usize = 0, // under mutex; byte budget
+    hits: std.atomic.Value(u64) = .init(0),
+    misses: std.atomic.Value(u64) = .init(0),
+    refs: std.atomic.Value(u32) = .init(1),
+    fn retain(self: *RespCache) void {
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
+    fn release(self: *RespCache) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            galloc.free(e.key_ptr.*);
+            galloc.free(e.value_ptr.*.full_keep);
+            galloc.free(e.value_ptr.*.full_close);
+            galloc.destroy(e.value_ptr.*);
+        }
+        self.map.deinit(galloc);
+        galloc.destroy(self);
+    }
+};
+
 const FastRoute = struct {
     head_keep: []u8,
     head_close: []u8,
@@ -1692,20 +1986,7 @@ const FastRoute = struct {
     rate_capacity: f64 = 0,
     rate_refill_per_sec: f64 = 0,
     rate_key: []u8 = &.{}, // "ip" or lowercased header name
-    cache_mutex: SpinMutex = .{},
-    cache_map: std.StringHashMapUnmanaged(*RespCacheEntry) = .empty,
-    cache_bytes: usize = 0, // under cache_mutex; byte budget
-    cache_hits: std.atomic.Value(u64) = .init(0),
-    cache_misses: std.atomic.Value(u64) = .init(0),
-};
-
-const RespCacheEntry = struct {
-    full_keep: []u8,
-    full_close: []u8,
-    head_keep_len: usize, // HEAD serves only the head part
-    head_close_len: usize,
-    bytes: usize, // key + both full responses (budget accounting)
-    expires_ms: i64,
+    cache: *RespCache,
 };
 
 /// Per-route response-cache byte budget (approx eviction: whole
@@ -1826,21 +2107,22 @@ fn queryValueOpt(target: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn appendJsonEscaped(out: *std.ArrayList(u8), v: []const u8) void {
+fn appendJsonEscaped(out: *std.ArrayList(u8), v: []const u8) bool {
     for (v) |c| {
         switch (c) {
-            '"' => out.appendSlice(galloc, "\\\"") catch {},
-            '\\' => out.appendSlice(galloc, "\\\\") catch {},
-            '\n' => out.appendSlice(galloc, "\\n") catch {},
-            '\r' => out.appendSlice(galloc, "\\r") catch {},
-            '\t' => out.appendSlice(galloc, "\\t") catch {},
+            '"' => out.appendSlice(galloc, "\\\"") catch return false,
+            '\\' => out.appendSlice(galloc, "\\\\") catch return false,
+            '\n' => out.appendSlice(galloc, "\\n") catch return false,
+            '\r' => out.appendSlice(galloc, "\\r") catch return false,
+            '\t' => out.appendSlice(galloc, "\\t") catch return false,
             else => {
                 if (c < 0x20) {
-                    out.print(galloc, "\\u{x:0>4}", .{c}) catch {};
-                } else out.append(galloc, c) catch {};
+                    out.print(galloc, "\\u{x:0>4}", .{c}) catch return false;
+                } else out.append(galloc, c) catch return false;
             },
         }
     }
+    return true;
 }
 
 /// ---- Fast-route validation (flag 8) + typed placeholders ----
@@ -2023,15 +2305,14 @@ fn typedValue(typ: ValType, fv: FieldVal, buf: []u8) ?TypedVal {
 }
 
 fn boundsOk(min_s: []const u8, max_s: []const u8, value: f64) bool {
+    // A malformed bound fails closed, never silently unbounds.
     if (min_s.len > 0) {
-        if (std.fmt.parseFloat(f64, min_s)) |lo| {
-            if (value < lo) return false;
-        } else |_| {}
+        const lo = std.fmt.parseFloat(f64, min_s) catch return false;
+        if (!std.math.isFinite(lo) or value < lo) return false;
     }
     if (max_s.len > 0) {
-        if (std.fmt.parseFloat(f64, max_s)) |hi| {
-            if (value > hi) return false;
-        } else |_| {}
+        const hi = std.fmt.parseFloat(f64, max_s) catch return false;
+        if (!std.math.isFinite(hi) or value > hi) return false;
     }
     return true;
 }
@@ -2062,7 +2343,7 @@ fn intBoundsOk(min_s: []const u8, max_s: []const u8, n: i128) bool {
         if (parseStrictInt(bound)) |b| {
             if (i == 0 and n < b) return false;
             if (i == 1 and n > b) return false;
-        } else if (std.fmt.parseFloat(f64, bound)) |bf| {
+        } else if (std.fmt.parseFloat(f64, bound) catch null) |bf| {
             if (std.math.isFinite(bf) and bf == @trunc(bf) and
                 bf > -1.0e38 and bf < 1.0e38)
             {
@@ -2074,7 +2355,7 @@ fn intBoundsOk(min_s: []const u8, max_s: []const u8, n: i128) bool {
                 if (i == 0 and nf < bf) return false;
                 if (i == 1 and nf > bf) return false;
             }
-        } else |_| {}
+        } else return false; // malformed bound: fail closed
     }
     return true;
 }
@@ -2128,13 +2409,19 @@ fn validateFastRoute(m: *const FastMatch, target: []const u8, head: []const u8, 
             if (fi < fields.len) fields[fi] = f;
         }
         const field = std.mem.trim(u8, fields[0], " \t");
-        const dot = std.mem.indexOfScalar(u8, field, '.') orelse continue;
+        // Malformed spec lines fail closed (400), never skip:
+        // skipping is a validation bypass if the spec and the
+        // JS fallback ever disagree. TS validates at startup,
+        // so this only fires on hand-built payloads.
+        const bad_spec = ValFail{ .source = "validate", .name = field, .message = "invalid validation spec" };
+        if (fi > fields.len) return bad_spec;
+        const dot = std.mem.indexOfScalar(u8, field, '.') orelse return bad_spec;
         const source = field[0..dot];
         const name = field[dot + 1 ..];
-        if (name.len == 0) continue;
+        if (name.len == 0) return bad_spec;
         // rate.limit line: parsed at install, not a field rule.
         if (std.mem.eql(u8, source, "rate")) continue;
-        const typ = parseValType(std.mem.trim(u8, fields[1], " \t")) orelse continue;
+        const typ = parseValType(std.mem.trim(u8, fields[1], " \t")) orelse return bad_spec;
         const req_s = std.mem.trim(u8, fields[2], " \t");
         const required = std.mem.eql(u8, req_s, "1") or
             std.ascii.eqlIgnoreCase(req_s, "true") or
@@ -2159,7 +2446,7 @@ fn validateFastRoute(m: *const FastMatch, target: []const u8, head: []const u8, 
             if (body_state == .bad)
                 return .{ .source = source, .name = name, .message = "must be a valid JSON object" };
             if (parsed) |p| fv = bodyFieldVal(p.value.object.get(name));
-        } else continue;
+        } else return .{ .source = source, .name = name, .message = "invalid validation spec" };
         if (checkSpecField(
             typ,
             required,
@@ -2178,7 +2465,7 @@ fn validateFastRoute(m: *const FastMatch, target: []const u8, head: []const u8, 
 /// Body shape matches the JS bunFallback:
 /// {"error":"validation failed","issues":[{"source":..,
 /// "name":..,"message":..}]}
-fn buildValidationResponse(out: *std.ArrayList(u8), fail: ValFail, keep_alive: bool) usize {
+fn buildValidationResponse(out: *std.ArrayList(u8), fail: ValFail, keep_alive: bool) ?usize {
     out.clearRetainingCapacity();
     var escaped_len: usize = 0;
     for ([_][]const u8{ fail.source, fail.name, fail.message }) |part| {
@@ -2192,15 +2479,18 @@ fn buildValidationResponse(out: *std.ArrayList(u8), fail: ValFail, keep_alive: b
     const body_len = "{\"error\":\"validation failed\",\"issues\":[{\"source\":\"\",\"name\":\"\",\"message\":\"\"}]}".len + escaped_len;
     out.print(galloc, "HTTP/1.1 400 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
         reasonPhrase(400), body_len, if (keep_alive) "keep-alive" else "close",
-    }) catch {};
+    }) catch return null;
     const head_len = out.items.len;
-    out.appendSlice(galloc, "{\"error\":\"validation failed\",\"issues\":[{\"source\":\"") catch {};
-    appendJsonEscaped(out, fail.source);
-    out.appendSlice(galloc, "\",\"name\":\"") catch {};
-    appendJsonEscaped(out, fail.name);
-    out.appendSlice(galloc, "\",\"message\":\"") catch {};
-    appendJsonEscaped(out, fail.message);
-    out.appendSlice(galloc, "\"}]}") catch {};
+    // OOM mid-body must not ship a truncated body under the
+    // full content-length: null = caller sends a static 500.
+    out.appendSlice(galloc, "{\"error\":\"validation failed\",\"issues\":[{\"source\":\"") catch return null;
+    if (!appendJsonEscaped(out, fail.source)) return null;
+    out.appendSlice(galloc, "\",\"name\":\"") catch return null;
+    if (!appendJsonEscaped(out, fail.name)) return null;
+    out.appendSlice(galloc, "\",\"message\":\"") catch return null;
+    if (!appendJsonEscaped(out, fail.message)) return null;
+    out.appendSlice(galloc, "\"}]}") catch return null;
+    if (out.items.len != head_len + body_len) return null;
     return head_len;
 }
 
@@ -2223,8 +2513,11 @@ fn rateLimitAllow(route: *FastRoute, head: []const u8, conn: *Conn) bool {
         if (v.len > 0) identity = v[0..@min(v.len, 256)];
     }
     conn.key_buf.clearRetainingCapacity();
+    // Length-prefixed pattern: a bare '|' delimiter lets
+    // pattern "GET /a|b"+ip collide with "GET /a"+"b|ip"
+    // header identity (shared bucket across routes).
+    conn.key_buf.print(galloc, "{d}:", .{route.pattern.len}) catch return false;
     conn.key_buf.appendSlice(galloc, route.pattern) catch return false;
-    conn.key_buf.append(galloc, '|') catch return false;
     conn.key_buf.appendSlice(galloc, identity) catch return false;
     // Real clock, not server.coarse_ms: a pure fast-route lane
     // may not refresh the coarse clock, and refill must advance.
@@ -2236,14 +2529,14 @@ fn rateLimitAllow(route: *FastRoute, head: []const u8, conn: *Conn) bool {
 /// returns head length so HEAD can send head only. Keep-alive
 /// aware; body shape matches the JS bunFallback:
 /// {"error":"rate_limited"}
-fn buildRateLimitResponse(out: *std.ArrayList(u8), keep_alive: bool) usize {
+fn buildRateLimitResponse(out: *std.ArrayList(u8), keep_alive: bool) ?usize {
     out.clearRetainingCapacity();
     const body = "{\"error\":\"rate_limited\"}";
     out.print(galloc, "HTTP/1.1 429 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
         reasonPhrase(429), body.len, if (keep_alive) "keep-alive" else "close",
-    }) catch {};
+    }) catch return null;
     const head_len = out.items.len;
-    out.appendSlice(galloc, body) catch {};
+    out.appendSlice(galloc, body) catch return null;
     return head_len;
 }
 
@@ -2254,7 +2547,7 @@ fn buildRateLimitResponse(out: *std.ArrayList(u8), keep_alive: bool) usize {
 /// {{boolean:query.ok}} {{uuid:headers.x}} {{string:query.s}}
 /// (also body.x) render the canonical value, or null when the
 /// field is missing/invalid; json: composes: {{json:number:...}}.
-fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, head: []const u8, body: []const u8, out: *std.ArrayList(u8)) void {
+fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, head: []const u8, body: []const u8, out: *std.ArrayList(u8)) bool {
     out.clearRetainingCapacity();
     // Lazily parsed JSON body for typed {{type:body.x}} only.
     var parsed_body: ?std.json.Parsed(std.json.Value) = null;
@@ -2264,12 +2557,12 @@ fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, h
     var i: usize = 0;
     while (i < tpl.len) {
         const open = std.mem.indexOfPos(u8, tpl, i, "{{") orelse {
-            out.appendSlice(galloc, tpl[i..]) catch {};
+            out.appendSlice(galloc, tpl[i..]) catch return false;
             break;
         };
-        out.appendSlice(galloc, tpl[i..open]) catch {};
+        out.appendSlice(galloc, tpl[i..open]) catch return false;
         const close = std.mem.indexOfPos(u8, tpl, open + 2, "}}") orelse {
-            out.appendSlice(galloc, tpl[open..]) catch {};
+            out.appendSlice(galloc, tpl[open..]) catch return false;
             break;
         };
         var expr = std.mem.trim(u8, tpl[open + 2 .. close], " \t");
@@ -2332,25 +2625,27 @@ fn renderTemplate(m: *const FastMatch, method: []const u8, target: []const u8, h
             target[0..q]
         else
             &.{};
-        // Cap before append: a 10MiB {{body}} must not land first.
-        const capped = value[0..@min(value.len, 1024 * 1024)];
-        if (json_escape) appendJsonEscaped(out, capped) else out.appendSlice(galloc, capped) catch {};
-        if (out.items.len > 1024 * 1024) {
-            out.shrinkRetainingCapacity(1024 * 1024);
-            break;
-        }
+        // Render cap: exceeding it is an error (caller 500s),
+        // never a silently truncated 200 body.
+        if (value.len > 1024 * 1024 or out.items.len + value.len > 1024 * 1024)
+            return false;
+        if (json_escape) {
+            if (!appendJsonEscaped(out, value)) return false;
+        } else out.appendSlice(galloc, value) catch return false;
+        if (out.items.len > 1024 * 1024) return false;
         i = close + 2;
     }
+    return true;
 }
 
 /// Build the cache key for a cache-route request into `out`.
-fn buildCacheKey(route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, out: *std.ArrayList(u8)) void {
+fn buildCacheKey(route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, host: []const u8, out: *std.ArrayList(u8)) void {
     out.clearRetainingCapacity();
     out.appendSlice(galloc, method) catch {};
     out.append(galloc, ' ') catch {};
     out.appendSlice(galloc, target) catch {};
     out.append(galloc, 0) catch {};
-    out.appendSlice(galloc, headValue(head, "host")) catch {};
+    for (host) |c| out.append(galloc, std.ascii.toLower(c)) catch {};
     if (route.vary.len > 0) {
         var it = std.mem.splitScalar(u8, route.vary, ',');
         while (it.next()) |name| {
@@ -2392,9 +2687,9 @@ fn prefixHead(conn: *Conn, prefix: []const u8, body_len: usize, keep_alive: bool
 fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: bool, is_head: bool, out: *std.ArrayList(u8)) bool {
     const coarse = server.coarse_ms.load(.monotonic);
     const now = if (coarse != 0) coarse else std.Io.Clock.real.now(globalIo()).toMilliseconds();
-    route.cache_mutex.lock();
-    defer route.cache_mutex.unlock();
-    const entry = route.cache_map.get(key) orelse return false;
+    route.cache.mutex.lock();
+    defer route.cache.mutex.unlock();
+    const entry = route.cache.map.get(key) orelse return false;
     if (entry.expires_ms <= now) return false;
     out.clearRetainingCapacity();
     const full = if (keep_alive) entry.full_keep else entry.full_close;
@@ -2407,7 +2702,7 @@ fn cacheLookup(server: *Server, route: *FastRoute, key: []const u8, keep_alive: 
 
 /// Cache hit -> full response in conn.render_buf. Miss -> key
 /// left in conn.key_buf for the JS-lane item to store under.
-fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, keep_alive: bool, has_auth: bool, has_cookie: bool, conn: *Conn) bool {
+fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []const u8, head: []const u8, host: []const u8, keep_alive: bool, has_auth: bool, has_cookie: bool, conn: *Conn) bool {
     // Personalized requests never read or populate the shared
     // response cache unless the route explicitly varies on the
     // credential header (then it is part of the key). Presence
@@ -2419,18 +2714,25 @@ fn cacheTry(server: *Server, route: *FastRoute, method: []const u8, target: []co
         conn.key_buf.clearRetainingCapacity(); // empty key = no store
         return false;
     }
-    if (route.vary.len == 0 and method.len + 1 + target.len <= 2048) {
+    // Host is part of every key (vhosts must not share entries);
+    // parseHead already captured it, so the stack fast path
+    // stays scan-free. NUL separators are safe: parseHead
+    // rejects CTLs in target/host values.
+    if (route.vary.len == 0 and method.len + 1 + target.len + 1 + host.len <= 2048) {
         var kbuf: [2048]u8 = undefined;
         @memcpy(kbuf[0..method.len], method);
         kbuf[method.len] = ' ';
         @memcpy(kbuf[method.len + 1 .. method.len + 1 + target.len], target);
-        const key = kbuf[0 .. method.len + 1 + target.len];
+        kbuf[method.len + 1 + target.len] = 0;
+        for (host, 0..) |c, i|
+            kbuf[method.len + 2 + target.len + i] = std.ascii.toLower(c);
+        const key = kbuf[0 .. method.len + 2 + target.len + host.len];
         if (cacheLookup(server, route, key, keep_alive, std.ascii.eqlIgnoreCase(method, "HEAD"), &conn.render_buf)) return true;
         conn.key_buf.clearRetainingCapacity();
         conn.key_buf.appendSlice(galloc, key) catch {};
         return false;
     }
-    buildCacheKey(route, method, target, head, &conn.key_buf);
+    buildCacheKey(route, method, target, head, host, &conn.key_buf);
     return cacheLookup(server, route, conn.key_buf.items, keep_alive, std.ascii.eqlIgnoreCase(method, "HEAD"), &conn.render_buf);
 }
 
@@ -2439,15 +2741,56 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
     // Byte budget: a single entry larger than the whole budget is
     // never stored (approx size: key + two head+body copies).
     if (key.len + (head.len + body.len + 128) * 2 > max_resp_cache_bytes) return;
+    var ttl_ms: i64 = route.cache_ttl_ms;
     {
         var lit = std.mem.splitSequence(u8, head, "\r\n");
         while (lit.next()) |line| {
-            if (std.ascii.startsWithIgnoreCase(line, "set-cookie:")) return;
-            if (std.ascii.startsWithIgnoreCase(line, "cache-control:") and
-                (containsIgnoreCase(line, "private") or
-                    containsIgnoreCase(line, "no-store") or
-                    containsIgnoreCase(line, "no-cache")))
-                return;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "set-cookie")) return;
+            if (std.ascii.eqlIgnoreCase(name, "vary")) {
+                // Vary: * never stores. A Vary name the route
+                // does not key on would serve one variant to
+                // every other: do not store.
+                var vit = std.mem.splitScalar(u8, value, ',');
+                while (vit.next()) |tok| {
+                    const t = std.mem.trim(u8, tok, " \t");
+                    if (t.len == 0) continue;
+                    if (std.mem.eql(u8, t, "*")) return;
+                    if (std.ascii.eqlIgnoreCase(t, "host")) continue; // always keyed
+                    var keyed = false;
+                    var rit = std.mem.splitScalar(u8, route.vary, ',');
+                    while (rit.next()) |rtok| {
+                        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, rtok, " \t"), t))
+                            keyed = true;
+                    }
+                    if (!keyed) return;
+                }
+            }
+            if (std.ascii.eqlIgnoreCase(name, "cache-control")) {
+                // Directive tokens, not substrings ("x-private"
+                // is not private). max-age/s-maxage cap the
+                // route TTL; 0 means do not store at all.
+                var dit = std.mem.splitScalar(u8, value, ',');
+                while (dit.next()) |tok| {
+                    const t = std.mem.trim(u8, tok, " \t");
+                    const eq = std.mem.indexOfScalar(u8, t, '=') orelse t.len;
+                    const dname = t[0..eq];
+                    if (std.ascii.eqlIgnoreCase(dname, "private") or
+                        std.ascii.eqlIgnoreCase(dname, "no-store") or
+                        std.ascii.eqlIgnoreCase(dname, "no-cache"))
+                        return;
+                    if (std.ascii.eqlIgnoreCase(dname, "max-age") or
+                        std.ascii.eqlIgnoreCase(dname, "s-maxage"))
+                    {
+                        if (eq >= t.len) return;
+                        const secs = std.fmt.parseInt(i64, std.mem.trim(u8, t[eq + 1 ..], " \t\""), 10) catch return;
+                        if (secs <= 0) return;
+                        ttl_ms = @min(ttl_ms, secs *| 1000);
+                    }
+                }
+            }
         }
     }
     const build = struct {
@@ -2455,9 +2798,20 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(galloc);
             buf.print(galloc, "HTTP/1.1 {d} {s}\r\n", .{ st, reasonPhrase(st) }) catch return &.{};
-            if (hd.len > 0) {
-                buf.appendSlice(galloc, hd) catch return &.{};
-                if (!std.mem.endsWith(u8, hd, "\r\n")) buf.appendSlice(galloc, "\r\n") catch return &.{};
+            // Copy JS headers minus framing headers we append
+            // ourselves (a stored duplicate content-length /
+            // connection / transfer-encoding corrupts framing).
+            var lit = std.mem.splitSequence(u8, hd, "\r\n");
+            while (lit.next()) |line| {
+                if (line.len == 0) continue;
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const name = std.mem.trim(u8, line[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "content-length") or
+                    std.ascii.eqlIgnoreCase(name, "connection") or
+                    std.ascii.eqlIgnoreCase(name, "transfer-encoding"))
+                    continue;
+                buf.appendSlice(galloc, line) catch return &.{};
+                buf.appendSlice(galloc, "\r\n") catch return &.{};
             }
             buf.print(galloc, "content-length: {d}\r\nconnection: {s}\r\nserver: yatta-native\r\n\r\n", .{
                 bd.len, if (close) "close" else "keep-alive",
@@ -2486,26 +2840,26 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
         .head_keep_len = full_keep.len - body.len,
         .head_close_len = full_close.len - body.len,
         .bytes = key.len + full_keep.len + full_close.len,
-        .expires_ms = std.Io.Clock.real.now(globalIo()).toMilliseconds() + route.cache_ttl_ms,
+        .expires_ms = std.Io.Clock.real.now(globalIo()).toMilliseconds() + ttl_ms,
     };
-    route.cache_mutex.lock();
-    defer route.cache_mutex.unlock();
-    if (route.cache_map.count() >= 4096 or
-        route.cache_bytes + entry.bytes > max_resp_cache_bytes)
+    route.cache.mutex.lock();
+    defer route.cache.mutex.unlock();
+    if (route.cache.map.count() >= 4096 or
+        route.cache.bytes + entry.bytes > max_resp_cache_bytes)
     {
         // Bounded: drop the whole generation rather than grow.
-        var it = route.cache_map.iterator();
+        var it = route.cache.map.iterator();
         while (it.next()) |e| {
             galloc.free(e.key_ptr.*);
             galloc.free(e.value_ptr.*.full_keep);
             galloc.free(e.value_ptr.*.full_close);
             galloc.destroy(e.value_ptr.*);
         }
-        route.cache_map.clearRetainingCapacity();
-        route.cache_bytes = 0;
+        route.cache.map.clearRetainingCapacity();
+        route.cache.bytes = 0;
     }
-    if (route.cache_map.fetchRemove(key)) |old| {
-        route.cache_bytes -= old.value.bytes;
+    if (route.cache.map.fetchRemove(key)) |old| {
+        route.cache.bytes -= old.value.bytes;
         galloc.free(old.key);
         galloc.free(old.value.full_keep);
         galloc.free(old.value.full_close);
@@ -2517,14 +2871,14 @@ fn cacheStore(route: *FastRoute, key: []const u8, status: u16, head: []const u8,
         galloc.destroy(entry);
         return;
     };
-    route.cache_map.put(galloc, key_copy, entry) catch {
+    route.cache.map.put(galloc, key_copy, entry) catch {
         galloc.free(key_copy);
         galloc.free(entry.full_keep);
         galloc.free(entry.full_close);
         galloc.destroy(entry);
         return;
     };
-    route.cache_bytes += entry.bytes;
+    route.cache.bytes += entry.bytes;
 }
 
 /// One inflight shard: enqueue/respond/remove used to serialize on
@@ -2572,6 +2926,12 @@ const Server = struct {
     // count) so in-flight workers never race a free.
     fast_ptr: std.atomic.Value(usize) align(64) = .init(0),
     _fast_pad: [56]u8 = @splat(0),
+    // Retired fast tables, freed at stop. In-flight workers may
+    // still hold route pointers from a retired table, so freeing
+    // on reinstall would UAF; the list bounds the leak to one
+    // table per reinstall and stop() reclaims all of them.
+    fast_mutex: SpinMutex = .{},
+    retired_tables: std.ArrayList(*FastTable) = .empty,
     threaded: std.Io.Threaded,
     io: std.Io,
     listen: std.Io.net.Server,
@@ -2623,6 +2983,11 @@ const Server = struct {
     // Bounded Item pool (see Item.reset).
     item_pool_mutex: SpinMutex = .{},
     item_pool: std.ArrayList(*Item) = .empty,
+    // Bounded Conn freelist: accept/destroy churn was a malloc
+    // + buffer regrow per connection. Pooled conns keep their
+    // (capped) buffers; reset on acquire.
+    conn_pool_mutex: SpinMutex = .{},
+    conn_pool: std.ArrayList(*Conn) = .empty,
     // Overflow item structs (buffers freed): never destroyed, so
     // a stale slot pointer deref (refs/id check) stays valid.
     item_graveyard: std.ArrayList(*Item) = .empty,
@@ -2634,6 +2999,7 @@ const Server = struct {
     loop_rr: PaddedAtomic(u32) = .init(0),
     single_thread: bool = false, // JS thread runs loop[0] itself
     workers_spawned: PaddedAtomic(u32) = .init(0),
+    workers_idle: PaddedAtomic(u32) = .init(0),
     workers_max: u32 = 32,
     coarse_ms: std.atomic.Value(i64) = .init(0),
     io_started: PaddedAtomic(u32) = .init(0),
@@ -2836,24 +3202,36 @@ const Server = struct {
             return false;
         }
         const waiting = self.conn_waiting.fetchAdd(1, .monotonic) + 1;
-        // Lazy worker spawn (loop lane): threads exist only when
-        // WS/chunked handoffs actually need them — 8 idle worker
-        // stacks were pure RSS/CPU overhead on the fast lane.
-        if (self.loop_count > 0 and waiting > self.workers_spawned.load(.monotonic)) {
-            const cur = self.workers_spawned.load(.monotonic);
-            if (cur < self.workers_max and
-                self.workers_spawned.cmpxchgStrong(cur, cur + 1, .acq_rel, .monotonic) == null)
-            {
-                if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerMain, .{self})) |t| {
-                    t.detach();
-                } else |_| {
-                    _ = self.workers_spawned.fetchSub(1, .monotonic);
-                }
-            }
-        }
+        self.maybeSpawnWorkers(waiting);
         _ = self.conn_epoch.fetchAdd(1, .release);
         self.io.futexWake(u32, &self.conn_epoch.v.raw, 1);
         return true;
+    }
+    /// Lazy worker spawn: threads exist only when queued
+    /// connections actually need them. Long-lived WS/chunked
+    /// conns occupy a worker for their whole life, so the pool
+    /// must grow past the initial eager count (up to
+    /// workers_max) or the (N+1)th WS queues forever behind
+    /// N open sockets. Called from every conn-queue producer.
+    fn maybeSpawnWorkers(self: *Server, waiting: u32) void {
+        // Demand is queue length vs IDLE workers, not vs total
+        // spawned: busy WS workers pop the queue empty, so a
+        // waiting>spawned check never fires for the next WS
+        // once spawned >= queue depth (the 9th-WS deadlock).
+        // One spawn per producer call bounds burst thread
+        // creation; sequential handoffs each spawn their own.
+        if (waiting <= self.workers_idle.load(.monotonic)) return;
+        const cur = self.workers_spawned.load(.monotonic);
+        if (cur >= self.workers_max) return;
+        if (self.workers_spawned.cmpxchgStrong(cur, cur + 1, .acq_rel, .monotonic) != null)
+            return;
+        _ = self.workers_idle.fetchAdd(1, .monotonic); // reserved
+        if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerMain, .{self})) |t| {
+            t.detach();
+        } else |_| {
+            _ = self.workers_spawned.fetchSub(1, .monotonic);
+            _ = self.workers_idle.fetchSub(1, .monotonic);
+        }
     }
     /// Wake JS poller(s). Single-thread JS sleeps in epoll, not
     /// on pending_epoch: worker-lane enqueues (WS/chunked) must
@@ -3046,6 +3424,8 @@ const Conn = struct {
     pc_method_len: u32 = 0,
     pc_target_off: u32 = 0,
     pc_target_len: u32 = 0,
+    pc_host_off: u32 = 0,
+    pc_host_len: u32 = 0,
     pc_body_len: i64 = -1, // -1 = no content-length
     pc_flags: u8 = 0, // bit0 keep_alive bit1 chunked bit2 upgrade bit3 expect bit4 auth bit5 cookie
     key_buf: std.ArrayList(u8) = .empty, // cache key build
@@ -3274,12 +3654,15 @@ fn acceptStream(server: *Server, nonblock: bool) ?std.Io.net.Stream {
     const flags: c_uint = 0o2000000 | (if (nonblock) @as(c_uint, 0o4000) else 0); // CLOEXEC|NONBLOCK
     const fd = std.c.accept4(server.listen.socket.handle, @ptrCast(&storage), &addrlen, flags);
     if (fd < 0) return null;
-    const family = std.mem.readInt(u16, storage[0..2], .little);
+    // sa_family is native-endian; port/flowinfo network order;
+    // scope_id native. (Flowinfo was read little-endian.)
+    const family = std.mem.readInt(u16, storage[0..2], builtin.cpu.arch.endian());
     const port = std.mem.readInt(u16, storage[2..4], .big);
     const address: std.Io.net.IpAddress = if (family == 10) .{ .ip6 = .{
         .port = port,
         .bytes = storage[8..24].*,
-        .flow = std.mem.readInt(u32, storage[4..8], .little),
+        .flow = std.mem.readInt(u32, storage[4..8], .big),
+        .interface = .{ .index = std.mem.readInt(u32, storage[24..28], builtin.cpu.arch.endian()) },
     } } else .{ .ip4 = .{ .bytes = storage[4..8].*, .port = port } };
     return .{ .socket = .{ .handle = fd, .address = address } };
 }
@@ -3392,6 +3775,9 @@ const HeadResult = struct {
     has_auth: bool = false,
     has_cookie: bool = false,
     head_owned: bool = true,
+    // Host value (slice into head): response-cache keys must
+    // include it without rescanning the head per hit.
+    host: []u8 = &.{},
 };
 
 fn parseHead(head: []u8, head_owned: bool) !HeadResult {
@@ -3400,6 +3786,9 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     // the iterator version: extra spaces yield empty parts and
     // fail the checks below, header lines without a colon are
     // skipped, duplicate content-length keeps the last value.
+    // Bare CR/LF anywhere in the head is a smuggling shape:
+    // reject before any line splitting interprets it.
+    if (!validCrlfFraming(head)) return error.BadRequest;
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
     const line = head[0..line_end];
     const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return error.BadRequest;
@@ -3410,7 +3799,8 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     const rest2 = rest1[sp2 + 1 ..];
     const sp3 = std.mem.indexOfScalar(u8, rest2, ' ') orelse rest2.len;
     const version = rest2[0..sp3];
-    if (method.len == 0 or method.len > 32 or target.len == 0) return error.BadRequest;
+    if (method.len > 32 or !isToken(method) or target.len == 0) return error.BadRequest;
+    for (target) |c| if (c <= 0x20 or c == 0x7f) return error.BadRequest;
     if (version.len != 8 or !std.mem.startsWith(u8, version, "HTTP/1.") or
         version[7] < '0' or version[7] > '9') return error.BadRequest;
     if (sp3 != rest2.len) return error.BadRequest; // extra tokens
@@ -3418,7 +3808,12 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
     var keep_alive = minor >= 1;
     var content_length: ?usize = null;
     var chunked = false;
+    var saw_te = false;
     var upgrade_ws = false;
+    var conn_upgrade = false;
+    var saw_close = false;
+    var saw_keep = false;
+    var host: []u8 = &.{};
     var has_ws_key = false;
     var expect_continue = false;
     var has_auth = false;
@@ -3433,26 +3828,27 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         if (hline.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, hline, ':') orelse
             return error.BadRequest;
-        if (colon == 0 or hline[0] == ' ' or hline[0] == '\t' or
-            hline[colon - 1] == ' ' or hline[colon - 1] == '\t')
-            return error.BadRequest;
+        // Header name must be a token (no spaces/CTLs before the
+        // colon) and the value must not carry bare CTLs.
+        if (!isToken(hline[0..colon])) return error.BadRequest;
+        if (!validFieldValue(hline[colon + 1 ..])) return error.BadRequest;
         const name = hline[0..colon];
         const value = std.mem.trim(u8, hline[colon + 1 ..], " \t");
         // Length dispatch first: most headers (host, user-agent,
         // accept...) match nothing and skip every comparison.
         switch (name.len) {
             10 => if (std.ascii.eqlIgnoreCase(name, "connection")) {
-                // Comma tokens, exact match, close wins:
-                // "x-close" is not close, "close, keep-alive" closes.
-                var saw_close = false;
-                var saw_keep = false;
+                // Comma tokens, exact match, close wins, and
+                // tokens accumulate across duplicate Connection
+                // headers (a second header must not erase the
+                // first one's close/upgrade).
                 var tit = std.mem.splitScalar(u8, value, ',');
                 while (tit.next()) |tok| {
                     const t = std.mem.trim(u8, tok, " \t");
                     if (std.ascii.eqlIgnoreCase(t, "close")) saw_close = true;
                     if (std.ascii.eqlIgnoreCase(t, "keep-alive")) saw_keep = true;
+                    if (std.ascii.eqlIgnoreCase(t, "upgrade")) conn_upgrade = true;
                 }
-                if (saw_close) keep_alive = false else if (saw_keep) keep_alive = true;
             },
             14 => if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                 // Digits only (parseInt accepts '+'), and duplicate
@@ -3466,6 +3862,7 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
             },
             17 => {
                 if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                    saw_te = true;
                     // Exact token match: "xchunked" is not chunked,
                     // and unsupported codings are rejected, not
                     // silently treated as identity framing.
@@ -3486,6 +3883,9 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
                     has_ws_key = true;
                 }
             },
+            4 => if (std.ascii.eqlIgnoreCase(name, "host")) {
+                if (host.len == 0) host = @constCast(value);
+            },
             7 => if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
                 upgrade_ws = std.ascii.eqlIgnoreCase(value, "websocket");
             },
@@ -3504,8 +3904,10 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
             else => {},
         }
     }
-    // Both framings at once is a smuggling shape: reject.
-    if (chunked and content_length != null) return error.BadRequest;
+    if (saw_close) keep_alive = false else if (saw_keep) keep_alive = true;
+    // Any TE + CL is ambiguous framing (smuggling): reject,
+    // including TE: identity beside a content-length.
+    if ((saw_te or chunked) and content_length != null) return error.BadRequest;
     return .{
         .method = @constCast(method),
         .target = @constCast(target),
@@ -3514,11 +3916,15 @@ fn parseHead(head: []u8, head_owned: bool) !HeadResult {
         .keep_alive = keep_alive,
         .content_length = content_length,
         .chunked = chunked,
-        .upgrade_ws = upgrade_ws and has_ws_key,
+        // A real upgrade needs all three: Upgrade: websocket,
+        // Connection: upgrade token, and the WS key. Upgrade
+        // alone (or key alone) is a plain request.
+        .upgrade_ws = upgrade_ws and has_ws_key and conn_upgrade,
         .expect_continue = expect_continue,
         .has_auth = has_auth,
         .has_cookie = has_cookie,
         .head_owned = head_owned,
+        .host = host,
     };
 }
 
@@ -3673,11 +4079,43 @@ fn waitResponse(server: *Server, item: *Item) bool {
     }
 }
 
+/// Acquire a Conn (freelist first), fully reset for `stream`.
+fn acquireConn(server: *Server, stream: std.Io.net.Stream) ?*Conn {
+    server.conn_pool_mutex.lock();
+    const pooled = server.conn_pool.pop();
+    server.conn_pool_mutex.unlock();
+    const conn = pooled orelse (galloc.create(Conn) catch return null);
+    if (pooled == null) {
+        conn.* = .{ .server = server, .stream = stream };
+        conn.rbuf = &conn.rbuf_storage;
+        return conn;
+    }
+    // Preserve capped buffers, reset everything else. Oversized
+    // buffers were freed at destroy time.
+    const rbuf = conn.rbuf;
+    const head_acc = conn.head_acc;
+    const out = conn.out;
+    const render_buf = conn.render_buf;
+    const key_buf = conn.key_buf;
+    const pc_head = conn.pc_head;
+    conn.* = .{ .server = server, .stream = stream };
+    conn.rbuf = if (rbuf.len > 0) rbuf else &conn.rbuf_storage;
+    conn.head_acc = head_acc;
+    conn.head_acc.clearRetainingCapacity();
+    conn.out = out;
+    conn.out.clearRetainingCapacity();
+    conn.render_buf = render_buf;
+    conn.render_buf.clearRetainingCapacity();
+    conn.key_buf = key_buf;
+    conn.key_buf.clearRetainingCapacity();
+    conn.pc_head = pc_head;
+    conn.pc_head.clearRetainingCapacity();
+    return conn;
+}
+
 fn destroyConn(conn: *Conn) void {
     const server = conn.server;
     if (conn.registered) {
-        // Single-thread loop conns were never inserted: skip the
-        // lock + hash remove on every destroy.
         if (conn.streams_tracked) {
             server.streams_mutex.lock();
             _ = server.conn_streams.remove(conn.fd());
@@ -3686,7 +4124,30 @@ fn destroyConn(conn: *Conn) void {
         _ = server.active_conns.fetchSub(1, .monotonic);
     }
     conn.close();
-    // rbuf normally slices inline storage; only a grown buffer is heap.
+    // Pool for reuse (bounded): refs hit 0, so no legit holder
+    // remains. Buffers past 64KiB are freed, not pooled.
+    if (conn.rbuf.len > 65536 and conn.rbuf.ptr != &conn.rbuf_storage) {
+        galloc.free(conn.rbuf);
+        conn.rbuf = &.{};
+    }
+    inline for (.{ &conn.head_acc, &conn.out, &conn.render_buf, &conn.key_buf, &conn.pc_head }) |list| {
+        if (list.capacity > 65536) list.clearAndFree(galloc);
+    }
+    server.conn_pool_mutex.lock();
+    if (server.conn_pool.items.len < 128) {
+        server.conn_pool.append(galloc, conn) catch {
+            server.conn_pool_mutex.unlock();
+            freeConnBuffers(conn);
+            return;
+        };
+        server.conn_pool_mutex.unlock();
+        return;
+    }
+    server.conn_pool_mutex.unlock();
+    freeConnBuffers(conn);
+}
+
+fn freeConnBuffers(conn: *Conn) void {
     if (conn.rbuf.len > 0 and conn.rbuf.ptr != &conn.rbuf_storage) galloc.free(conn.rbuf);
     conn.head_acc.deinit(galloc);
     conn.out.deinit(galloc);
@@ -3783,6 +4244,14 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
         // 10000th request is served with connection: close
         // instead of consuming and dropping the 10001st.
         if (conn.requests >= 10000) hr.keep_alive = false;
+        // 413 before 100: inviting a body we will reject on
+        // size alone wastes the upload and can deadlock a
+        // client waiting to send it.
+        if ((hr.content_length orelse 0) > server.max_body) {
+            writeSimple(conn, 413, "payload too large");
+            freeHead(&hr);
+            return .destroy;
+        }
         if (hr.expect_continue) {
             conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n") catch {
                 freeHead(&hr);
@@ -3833,7 +4302,12 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                     // before cache/template/echo/static (and
                     // before a cache miss reaches JS).
                     if (r.rate_capacity > 0 and !rateLimitAllow(r, hr.head, conn)) {
-                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive);
+                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive) orelse {
+                            writeSimple(conn, 500, "server error");
+                            freeHead(&hr);
+                            if (body_owned and body.len > 0) galloc.free(body);
+                            return .destroy;
+                        };
                         const is_head_r = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                         const ok = blk: {
                             conn.writeAll(conn.render_buf.items[0..if (is_head_r) head_len else conn.render_buf.items.len]) catch break :blk false;
@@ -3848,7 +4322,12 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                     }
                     if (r.validate.len > 0) {
                         if (validateFastRoute(&fm, hr.target, hr.head, body)) |fail| {
-                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive);
+                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive) orelse {
+                                writeSimple(conn, 500, "server error");
+                                freeHead(&hr);
+                                if (body_owned and body.len > 0) galloc.free(body);
+                                return .destroy;
+                            };
                             const is_head_v = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                             const ok = blk: {
                                 conn.writeAll(conn.render_buf.items[0..if (is_head_v) head_len else conn.render_buf.items.len]) catch break :blk false;
@@ -3863,8 +4342,8 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                         }
                     }
                     if (r.cache_ttl_ms > 0) {
-                        if (cacheTry(server, r, hr.method, hr.target, hr.head, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
-                            _ = r.cache_hits.fetchAdd(1, .monotonic);
+                        if (cacheTry(server, r, hr.method, hr.target, hr.head, hr.host, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
+                            _ = r.cache.hits.fetchAdd(1, .monotonic);
                             const ok = blk: {
                                 conn.writeAll(conn.render_buf.items) catch break :blk false;
                                 break :blk true;
@@ -3876,10 +4355,15 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
                             if (shouldYield(server, conn)) return .requeue;
                             continue;
                         }
-                        _ = r.cache_misses.fetchAdd(1, .monotonic);
+                        _ = r.cache.misses.fetchAdd(1, .monotonic);
                         pending_cache_route = r; // JS runs; respond() stores
                     } else if (r.template) {
-                        renderTemplate(&fm, hr.method, hr.target, hr.head, body, &conn.render_buf);
+                        if (!renderTemplate(&fm, hr.method, hr.target, hr.head, body, &conn.render_buf)) {
+                            writeSimple(conn, 500, "server error");
+                            freeHead(&hr);
+                            if (body_owned and body.len > 0) galloc.free(body);
+                            return .destroy;
+                        }
                         var tbuf: [1024]u8 = undefined;
                         const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
                         const thead = prefixHead(conn, prefix, conn.render_buf.items.len, hr.keep_alive, &tbuf);
@@ -4031,9 +4515,15 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             } else if (!no_body and !is_ws) {
                 hw.print("content-length: {d}\r\n", .{item.resp_body.len}) catch break :blk false;
             }
-            hw.print("connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
-                if (close_after and !is_ws) "close" else "keep-alive",
-            }) catch break :blk false;
+            // WS 101: JS head already carries Connection:
+            // Upgrade; appending keep-alive duplicates it.
+            if (is_ws) {
+                hw.writeAll("server: yatta-native\r\n\r\n") catch break :blk false;
+            } else {
+                hw.print("connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                    if (close_after) "close" else "keep-alive",
+                }) catch break :blk false;
+            }
             break :blk true;
         };
         const head_bytes: []const u8 = if (head_fits) hw.buffered() else blk: {
@@ -4047,9 +4537,13 @@ fn processConn(server: *Server, conn: *Conn) ConnOutcome {
             } else if (!no_body and !is_ws) {
                 heap_head.print(galloc, "content-length: {d}\r\n", .{item.resp_body.len}) catch {};
             }
-            heap_head.print(galloc, "connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
-                if (close_after and !is_ws) "close" else "keep-alive",
-            }) catch {};
+            if (is_ws) {
+                heap_head.appendSlice(galloc, "server: yatta-native\r\n\r\n") catch {};
+            } else {
+                heap_head.print(galloc, "connection: {s}\r\nserver: yatta-native\r\n\r\n", .{
+                    if (close_after) "close" else "keep-alive",
+                }) catch {};
+            }
             break :blk heap_head.items;
         };
         // One writev for head+body on the buffered path.
@@ -4190,6 +4684,9 @@ fn wsTeardown(server: *Server, ws: *WsConn, id: u64) void {
 }
 
 fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
+    // RFC 6455: control frames (8/9/10) carry at most 125
+    // bytes and must not be fragmented (we never fragment).
+    if (opcode > 15 or (opcode >= 8 and data.len > 125)) return false;
     ws.write_mutex.lockUncancelable(ws.server.io);
     defer ws.write_mutex.unlock(ws.server.io);
     if (ws.closed.load(.acquire)) return false;
@@ -4215,6 +4712,7 @@ fn wsSendFrame(ws: *WsConn, opcode: u8, data: []const u8) bool {
 }
 
 fn wsWriteFrameLocked(ws: *WsConn, opcode: u8, data: []const u8) bool {
+    if (opcode > 15 or (opcode >= 8 and data.len > 125)) return false;
     var conn = Conn{ .server = ws.server, .stream = ws.stream, .tls = ws.tls };
     var head: [10]u8 = undefined;
     var hlen: usize = 2;
@@ -4411,6 +4909,7 @@ const Loop = struct {
     done_local: std.ArrayList(*Conn) = .empty,
     earliest_ms: i64 = std.math.maxInt(i64),
     last_trim_ms: i64 = 0,
+    last_event_ms: i64 = 0,
     last_scan_ms: i64 = 0,
 
     fn wake(self: *Loop) void {
@@ -4702,14 +5201,18 @@ fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool 
         loopEpollMod(loop, conn);
         return true;
     }
-        if (head.len == 0 and body.len > 0) {
-        // Raw prebuilt response: plain write, no iovec setup.
+    if ((head.len == 0) != (body.len == 0)) {
+        // Single slice (raw prebuilt response passed as either
+        // arg): plain send, no iovec/sendmsg setup. Callers
+        // pass full responses as `head` with empty body, which
+        // used to take the sendmsg path for one buffer.
+        const single = if (head.len > 0) head else body;
         var sent: usize = 0;
-        while (sent < body.len) {
+        while (sent < single.len) {
             const n = if (builtin.os.tag == .linux)
-                std.c.send(conn.stream.socket.handle, body.ptr + sent, body.len - sent, 0x4000 | 0x40)
+                std.c.send(conn.stream.socket.handle, single.ptr + sent, single.len - sent, 0x4000 | 0x40)
             else
-                std.c.write(conn.stream.socket.handle, body.ptr + sent, body.len - sent);
+                std.c.write(conn.stream.socket.handle, single.ptr + sent, single.len - sent);
             if (n < 0) {
                 const err = std.c._errno().*;
                 if (err == @intFromEnum(std.c.E.INTR)) continue;
@@ -4720,10 +5223,10 @@ fn loopWrite(loop: *Loop, conn: *Conn, head: []const u8, body: []const u8) bool 
             sent += @intCast(n);
             conn.last_active_ms = serverNowMs(conn.server);
         }
-        if (sent < body.len) {
+        if (sent < single.len) {
             conn.out.clearRetainingCapacity();
             conn.out_off = 0;
-            conn.out.appendSlice(galloc, body[sent..]) catch {
+            conn.out.appendSlice(galloc, single[sent..]) catch {
                 conn.dead = true;
                 return false;
             };
@@ -4945,7 +5448,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
         var stack_head: [4096]u8 = undefined;
         var heap_head: std.ArrayList(u8) = .empty;
         defer heap_head.deinit(galloc);
-        const built = buildRespHead(&stack_head, item.resp_status, item.resp_head, if (no_body) null else item.resp_body.len, close_after, stream_resp and !no_body);
+        const built = buildRespHead(&stack_head, item.resp_status, item.resp_head, if (no_body) null else item.resp_body.len, close_after, stream_resp and !no_body, false);
         const head_bytes: []const u8 = if (built) |b| b else blk: {
             heap_head.print(galloc, "HTTP/1.1 {d} {s}\r\n", .{ item.resp_status, reasonPhrase(item.resp_status) }) catch {};
             if (item.resp_head.len > 0) {
@@ -4980,7 +5483,7 @@ fn loopHandleDone(loop: *Loop, conn: *Conn) void {
             }
             if (ok) {
                 conn.stream_item = item; // released by pump at final
-                loopEpollMod(loop, conn);
+                // Lazy EPOLLIN disarm (see loopProcess).
                 loopPumpStream(loop, conn);
                 // Initial chunk may sit in out with no pump write
                 // (no JS chunk yet): flush/arm EPOLLOUT now.
@@ -5018,6 +5521,19 @@ fn loopEnqueue(loop: *Loop, item: *Item) void {
 fn flushLoopPending(loop: *Loop) void {
     const server = loop.server;
     if (loop.pending_local.items.len == 0) return;
+    // Drop items aborted by loopDestroy in this same iteration
+    // (conn died before the flush): the owner already released
+    // them, enqueueing would hand JS a recycled item.
+    {
+        var w: usize = 0;
+        for (loop.pending_local.items) |item| {
+            if (item.resp_state.load(.acquire) == 2) continue;
+            loop.pending_local.items[w] = item;
+            w += 1;
+        }
+        loop.pending_local.shrinkRetainingCapacity(w);
+        if (w == 0) return;
+    }
     const coarse = server.coarse_ms.load(.monotonic);
     const now_ms = if (coarse != 0) coarse else std.Io.Clock.real.now(server.io).toMilliseconds();
     for (loop.pending_local.items) |item| item.enqueued_ms = now_ms;
@@ -5037,7 +5553,10 @@ fn flushLoopPending(loop: *Loop) void {
     if (!solo) server.pending_mutex.unlock();
     if (take > 0 and !server.single_thread) {
         _ = server.pending_epoch.fetchAdd(1, .release);
-        server.io.futexWake(u32, &server.pending_epoch.v.raw, 1);
+        // Wake enough handler workers to drain the batch in
+        // parallel (was: 1, serializing a 128-item flush
+        // behind one worker until its next poll).
+        server.io.futexWake(u32, &server.pending_epoch.v.raw, @intCast(@min(take, 8)));
     }
     _ = qlen;
     // Overflow (bounded queue): answer 503 through the done path.
@@ -5117,6 +5636,7 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             .has_auth = conn.pc_flags & 16 != 0,
             .has_cookie = conn.pc_flags & 32 != 0,
             .head_owned = false,
+            .host = @constCast(buf[conn.pc_host_off .. conn.pc_host_off + conn.pc_host_len]),
         } else blk: {
             const parsed = parseHead(@constCast(buf[0..head_end]), false) catch {
                 loopSimple(loop, conn, 400, "bad request");
@@ -5137,6 +5657,11 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     conn.pc_method_len = @intCast(parsed.method.len);
                     conn.pc_target_off = @intCast(@intFromPtr(parsed.target.ptr) - @intFromPtr(buf.ptr));
                     conn.pc_target_len = @intCast(parsed.target.len);
+                    conn.pc_host_off = if (parsed.host.len > 0)
+                        @intCast(@intFromPtr(parsed.host.ptr) - @intFromPtr(buf.ptr))
+                    else
+                        0;
+                    conn.pc_host_len = @intCast(parsed.host.len);
                     conn.pc_body_len = if (parsed.content_length) |cl| @intCast(cl) else -1;
                     conn.pc_flags = (if (parsed.keep_alive) @as(u8, 1) else 0) |
                         (if (parsed.chunked) @as(u8, 2) else 0) |
@@ -5232,7 +5757,10 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     // before cache/template/echo/static (and
                     // before a cache miss reaches JS).
                     if (r.rate_capacity > 0 and !rateLimitAllow(r, head_slice, conn)) {
-                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive);
+                        const head_len = buildRateLimitResponse(&conn.render_buf, hr.keep_alive) orelse {
+                            loopSimple(loop, conn, 500, "server error");
+                            return;
+                        };
                         const is_head_r = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                         const ok = loopWrite(loop, conn, conn.render_buf.items[0..if (is_head_r) head_len else conn.render_buf.items.len], &.{});
                         noteServed(server);
@@ -5246,7 +5774,10 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                     }
                     if (r.validate.len > 0) {
                         if (validateFastRoute(&fm, hr.target, head_slice, body_slice)) |fail| {
-                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive);
+                            const head_len = buildValidationResponse(&conn.render_buf, fail, hr.keep_alive) orelse {
+                                loopSimple(loop, conn, 500, "server error");
+                                return;
+                            };
                             const is_head_v = std.ascii.eqlIgnoreCase(hr.method, "HEAD");
                             const ok = loopWrite(loop, conn, conn.render_buf.items[0..if (is_head_v) head_len else conn.render_buf.items.len], &.{});
                             noteServed(server);
@@ -5260,8 +5791,8 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                         }
                     }
                     if (r.cache_ttl_ms > 0) {
-                        if (cacheTry(server, r, hr.method, hr.target, head_slice, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
-                            _ = r.cache_hits.fetchAdd(1, .monotonic);
+                        if (cacheTry(server, r, hr.method, hr.target, head_slice, hr.host, hr.keep_alive, hr.has_auth, hr.has_cookie, conn)) {
+                            _ = r.cache.hits.fetchAdd(1, .monotonic);
                             const ok = loopWrite(loop, conn, conn.render_buf.items, &.{});
                             noteServed(server);
                             conn.rstart += total;
@@ -5272,10 +5803,13 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
                             if (served_here >= 128 and conn.rstart < conn.rend) { loop.queueDone(conn); return; }
                             continue;
                         }
-                        _ = r.cache_misses.fetchAdd(1, .monotonic);
+                        _ = r.cache.misses.fetchAdd(1, .monotonic);
                         pending_cache_route = r;
                     } else if (r.template) {
-                        renderTemplate(&fm, hr.method, hr.target, head_slice, body_slice, &conn.render_buf);
+                        if (!renderTemplate(&fm, hr.method, hr.target, head_slice, body_slice, &conn.render_buf)) {
+                            loopSimple(loop, conn, 500, "server error");
+                            return;
+                        }
                         var tbuf: [1024]u8 = undefined;
                         const prefix = if (hr.keep_alive) r.head_keep else r.head_close;
                         const thead = prefixHead(conn, prefix, conn.render_buf.items.len, hr.keep_alive, &tbuf);
@@ -5379,7 +5913,11 @@ fn loopProcess(loop: *Loop, conn: *Conn) void {
             conn.rend = 0;
         }
         conn.waiting = item;
-        loopEpollMod(loop, conn); // disarm EPOLLIN while in flight
+        // Lazy EPOLLIN disarm: leave IN armed while the handler
+        // runs. The eager disarm+rearm cost 2 epoll_ctl per JS
+        // request; disarm only if readable data actually
+        // arrives while waiting (loopReadable), which is the
+        // only case level-triggered EPOLLIN would spin.
         server.publishItem(item);
         loopEnqueue(loop, item);
         return; // one in-flight per connection (HTTP/1.1 order)
@@ -5392,7 +5930,13 @@ fn loopReadable(loop: *Loop, conn: *Conn) void {
         loopHandleDone(loop, conn);
         if (conn.dead) return;
     }
-    if (conn.waiting != null) return; // response pending; rbuf slices live in the item
+    if (conn.waiting != null) {
+        // Readable bytes arrived while JS owns the conn:
+        // disarm IN now (lazy) or level-triggered epoll
+        // refires forever. loopHandleDone re-arms.
+        loopEpollMod(loop, conn);
+        return; // response pending; rbuf slices live in the item
+    }
     if (conn.stream_item != null) {
         // Streaming: the item's head/body slice rbuf, so reading
         // (compact/grow in loopEnsureRoom) would dangle them and
@@ -5401,7 +5945,10 @@ fn loopReadable(loop: *Loop, conn: *Conn) void {
         // epoll refires for anything the peer sent meanwhile.
         loopPumpStream(loop, conn);
         if (conn.dead or conn.loopPtr() != loop) return;
-        if (conn.stream_item != null) return;
+        if (conn.stream_item != null) {
+            loopEpollMod(loop, conn); // lazy disarm, see waiting
+            return;
+        }
         loopProcess(loop, conn); // pipelined bytes already buffered
         if (conn.dead or conn.loopPtr() != loop) return;
         if (conn.waiting != null or conn.stream_item != null) return;
@@ -5614,12 +6161,10 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
                     var accepted: u32 = 0;
                     while (accepted < 512) : (accepted += 1) {
                         const stream = acceptStream(server, true) orelse break;
-                        const conn = galloc.create(Conn) catch {
+                        const conn = acquireConn(server, stream) orelse {
                             stream.close(server.io);
                             continue;
                         };
-                        conn.* = .{ .server = server, .stream = stream };
-                        conn.rbuf = &conn.rbuf_storage;
                         _ = server.active_conns.fetchAdd(1, .monotonic);
                         // Single-thread: force-stop walks loop.conns
                         // directly, so the fd->stream hashmap (lock +
@@ -5752,17 +6297,24 @@ fn loopIteration(loop: *Loop, timeout_us: u32, full: bool) c_int {
         // Idle iterations only: trimming mid-load walks the heap
         // and munmaps pages the next burst re-faults, which lands
         // directly in p99. Idle epoll timeouts still trim ~1/s.
-        if (epoll_n <= 0 and now - loop.last_trim_ms > 250) {
+        if (epoll_n > 0) loop.last_event_ms = now;
+        // Trim only after >=2s of quiet: trimming in a brief
+        // lull munmaps pages the next burst re-faults (p99).
+        if (epoll_n <= 0 and now - loop.last_event_ms >= 2000 and
+            now - loop.last_trim_ms >= 2000)
+        {
             loop.last_trim_ms = now;
             loop.trimIdle();
-            _ = malloc_trim(0);
+            if (builtin.abi == .gnu) _ = malloc_trim(0);
         }
     }
     return epoll_n;
 }
 
 fn loopMain(loop: *Loop) void {
-    if (!loopInit(loop)) return;
+    // loopInit ran synchronously in yatta_server_start so a
+    // failed loop is never counted; keep the guard for safety.
+    if (loop.epfd < 0 and !loopInit(loop)) return;
     const server = loop.server;
     while (!server.stopping.load(.acquire)) {
         _ = loopIteration(loop, 250_000, true);
@@ -5789,10 +6341,9 @@ fn loopMain(loop: *Loop) void {
         loop.item_cache[loop.item_cache_len] = null;
         server.recycleItemActual(item);
     }
-    for (loop.pending_local.items) |item| {
-        _ = item.resp_state.cmpxchgStrong(0, 2, .acq_rel, .acquire);
-        server.releaseItem(item);
-    }
+    // pending_local items were conn.waiting items already
+    // aborted/released by the loopDestroy sweep: no second
+    // release (double-recycle).
     loop.pending_local.clearRetainingCapacity();
     loop.flushReleaseLocal();
     if (loop.epfd >= 0) {
@@ -5846,6 +6397,14 @@ fn registerIdle(server: *Server, conn: *Conn) bool {
     _ = server.idle_total.fetchAdd(1, .monotonic);
     conn.last_active_ms = std.Io.Clock.real.now(server.io).toMilliseconds();
     server.idle_mutex.lock();
+    // Stopping check under the same mutex ioMain drains with:
+    // either the drain sees this conn, or stopping is already
+    // set and we refuse — never an orphan in a dead queue.
+    if (server.stopping.load(.acquire)) {
+        server.idle_mutex.unlock();
+        _ = server.idle_total.fetchSub(1, .monotonic);
+        return false;
+    }
     server.idle_queue.append(galloc, conn) catch {
         server.idle_mutex.unlock();
         _ = server.idle_total.fetchSub(1, .monotonic);
@@ -5948,7 +6507,8 @@ fn ioMain(server: *Server) void {
                 }
                 server.conn_mutex.unlock();
                 if (pushed > 0) {
-                    _ = server.conn_waiting.fetchAdd(pushed, .monotonic);
+                    const waiting = server.conn_waiting.fetchAdd(pushed, .monotonic) + pushed;
+                    server.maybeSpawnWorkers(waiting);
                     _ = server.conn_epoch.fetchAdd(1, .release);
                     server.io.futexWake(u32, &server.conn_epoch.v.raw, pushed);
                 }
@@ -6048,12 +6608,10 @@ fn acceptorMain(server: *Server) void {
             // listen socket and inherited by accepted sockets
             // (verified on Linux): 3 setsockopt syscalls per
             // connection saved.
-            const conn = galloc.create(Conn) catch {
+            const conn = acquireConn(server, stream) orelse {
                 stream.close(server.io);
                 continue;
             };
-            conn.* = .{ .server = server, .stream = stream };
-            conn.rbuf = &conn.rbuf_storage;
             batch[n_batch] = conn;
             n_batch += 1;
             // Non-Linux listen sockets stay blocking: one accept
@@ -6103,15 +6661,15 @@ fn acceptorMain(server: *Server) void {
         for (batch[0..n_batch]) |conn| {
             if (!server.conn_queue.push(conn)) {
                 _ = server.rejected.fetchAdd(1, .monotonic);
-                conn.stream.close(server.io);
-                galloc.destroy(conn);
+                conn.releaseRef(); // destroyConn closes + pools
                 continue;
             }
             accepted += 1;
         }
         server.conn_mutex.unlock();
         if (accepted > 0) {
-            _ = server.conn_waiting.fetchAdd(@intCast(accepted), .monotonic);
+            const waiting = server.conn_waiting.fetchAdd(@intCast(accepted), .monotonic) + @as(u32, @intCast(accepted));
+            server.maybeSpawnWorkers(waiting);
             _ = server.conn_epoch.fetchAdd(1, .release);
             server.io.futexWake(u32, &server.conn_epoch.v.raw, @intCast(accepted));
         }
@@ -6124,20 +6682,31 @@ fn acceptorMain(server: *Server) void {
 }
 
 fn workerMain(server: *Server) void {
+    // Counted idle at spawn (eager preset / lazy reservation).
+    var counted_idle = true;
     while (!server.stopping.load(.acquire)) {
         server.conn_mutex.lock();
         if (server.conn_queue.pop()) |conn| {
             _ = server.conn_waiting.fetchSub(1, .monotonic);
             server.conn_mutex.unlock();
+            if (counted_idle) {
+                _ = server.workers_idle.fetchSub(1, .monotonic);
+                counted_idle = false;
+            }
             handleConn(server, conn);
             flushServed();
             continue;
         }
         const epoch = server.conn_epoch.load(.acquire);
         server.conn_mutex.unlock();
+        if (!counted_idle) {
+            _ = server.workers_idle.fetchAdd(1, .monotonic);
+            counted_idle = true;
+        }
         if (server.stopping.load(.acquire)) break;
         server.io.futexWaitUncancelable(u32, &server.conn_epoch.v.raw, epoch);
     }
+    if (counted_idle) _ = server.workers_idle.fetchSub(1, .monotonic);
 }
 
 // --- server FFI exports ------------------------------------------------
@@ -6191,7 +6760,7 @@ fn listenSocket(io: std.Io, addr: std.Io.net.IpAddress, reuse_port: bool) ?std.I
                 storage[0] = 16;
                 storage[1] = @intCast(af_inet);
             } else {
-                std.mem.writeInt(u16, storage[0..2], @intCast(af_inet), .little);
+                std.mem.writeInt(u16, storage[0..2], @intCast(af_inet), builtin.cpu.arch.endian());
             }
             std.mem.writeInt(u16, storage[2..4], a.port, .big);
             @memcpy(storage[4..8], &a.bytes);
@@ -6202,11 +6771,12 @@ fn listenSocket(io: std.Io, addr: std.Io.net.IpAddress, reuse_port: bool) ?std.I
                 storage[0] = 28;
                 storage[1] = @intCast(af_inet6);
             } else {
-                std.mem.writeInt(u16, storage[0..2], @intCast(af_inet6), .little);
+                std.mem.writeInt(u16, storage[0..2], @intCast(af_inet6), builtin.cpu.arch.endian());
             }
             std.mem.writeInt(u16, storage[2..4], a.port, .big);
             std.mem.writeInt(u32, storage[4..8], a.flow, .big);
             @memcpy(storage[8..24], &a.bytes);
+            std.mem.writeInt(u32, storage[24..28], a.interface.index, builtin.cpu.arch.endian());
             addr_len = 28;
         },
     }
@@ -6239,24 +6809,21 @@ pub export fn yatta_server_start(
     reuse_port: u32, // bit0 SO_REUSEPORT, bit1 force loop threads
     out_port: ?*u16,
 ) i64 {
-    if (builtin.os.tag == .linux) {
-        // RSS discipline: cap glibc arenas (13 threads otherwise
-        // retain freed pages per-arena), trim/mmap thresholds low
-        // so burst allocations return to the OS instead of sitting
-        // in the heap high-water mark. M_ARENA_MAX=-8,
-        // M_TRIM_THRESHOLD=-1, M_MMAP_THRESHOLD=-3. Process-wide
-        // by nature; YATTA_NATIVE_MALLOPT=0 opts the host out.
+    if (builtin.os.tag == .linux and builtin.abi == .gnu) {
+        // RSS discipline: trim/mmap thresholds low so burst
+        // allocations return to the OS instead of sitting in the
+        // heap high-water mark. M_TRIM_THRESHOLD=-1,
+        // M_MMAP_THRESHOLD=-3. glibc-only symbols (musl has no
+        // mallopt/malloc_trim: referencing them broke musl
+        // links). No M_ARENA_MAX: capping arenas serializes
+        // malloc process-wide for the host app too.
+        // Process-wide by nature; YATTA_NATIVE_MALLOPT=0 opts out.
         const mallopt_env = std.c.getenv("YATTA_NATIVE_MALLOPT");
         const mallopt_off = if (mallopt_env) |v|
             std.mem.eql(u8, std.mem.span(v), "0")
         else
             false;
         if (!mallopt_off) {
-            // One arena serializes glibc malloc process-wide;
-            // multi-thread shapes (TLS workers, loop threads)
-            // get 4. Single-thread plain HTTP keeps 1 for RSS.
-            const arenas: c_int = if (reuse_port & 2 != 0 or cert_len > 0) 4 else 1;
-            _ = mallopt(-8, arenas);
             _ = mallopt(-1, 64 * 1024);
             _ = mallopt(-3, 64 * 1024);
         }
@@ -6339,6 +6906,8 @@ pub export fn yatta_server_start(
     server.max_body = if (max_body == 0) 10 * 1024 * 1024 else max_body;
     server.idle_ms = if (idle_ms == 0) 255000 else idle_ms;
     server.fast_ptr = .init(0);
+    server.fast_mutex = .{};
+    server.retired_tables = .empty;
     server.stopping = .init(false);
     server.next_id = .init(1);
     server.active_conns = .init(0);
@@ -6369,6 +6938,8 @@ pub export fn yatta_server_start(
     server.conn_epoch = .init(0);
     server.item_pool_mutex = .{};
     server.item_pool = .empty;
+    server.conn_pool_mutex = .{};
+    server.conn_pool = .empty;
     server.item_graveyard = .empty;
     server.loops = @splat(null);
     server.loop_count = 0;
@@ -6379,6 +6950,7 @@ pub export fn yatta_server_start(
     // Workers fields initialized before any loop thread can
     // accept and call pushConn (lazy worker spawn reads them).
     server.workers_spawned = .init(0);
+    server.workers_idle = .init(0);
     server.workers_max = std.math.clamp(workers, 1, 512);
     // Linux plain HTTP: epoll loops own connections (see Loop).
     // Loop count scales with CPUs but leaves room for the JS thread
@@ -6415,28 +6987,51 @@ pub export fn yatta_server_start(
                 for (0..want) |i| {
                     const loop = galloc.create(Loop) catch break;
                     loop.* = .{ .server = server };
+                    // Init here, not in loopMain: a loop whose
+                    // epoll setup failed used to count toward
+                    // loop_count anyway, and if every loop died
+                    // no acceptor was spawned either (dead server
+                    // that still reported started).
+                    if (!loopInit(loop)) {
+                        galloc.destroy(loop);
+                        break;
+                    }
                     server.loops[i] = loop;
-                    spawned += 1;
                     const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, loopMain, .{loop}) catch {
-                        spawned -= 1;
                         server.loops[i] = null;
+                        if (loop.epfd >= 0) _ = std.c.close(loop.epfd);
+                        if (loop.wake_fd >= 0) _ = std.c.close(loop.wake_fd);
                         galloc.destroy(loop);
                         break;
                     };
                     t.detach();
+                    spawned += 1;
                 }
                 server.loop_count = spawned;
             }
         }
     }
-    server.workers_max = if (server.loop_count > 0)
-        std.math.clamp(workers, 1, 8)
+    // Respect the requested count up to a sane cap on BOTH
+    // lanes (the loop lane used to clamp to 8, so the 9th
+    // concurrent WS/chunked conn deadlocked behind 8 workers;
+    // HTTPS defaulted to clamp(cpus,2,32) blocking workers).
+    // Floor 32: spawn is lazy past the eager count, so the
+    // floor costs nothing until long-lived conns queue up.
+    server.workers_max = std.math.clamp(workers, 32, 512);
+    const n_workers = if (server.loop_count > 0)
+        0
     else
-        std.math.clamp(workers, 1, 512);
-    const n_workers = if (server.loop_count > 0) 0 else server.workers_max;
+        @min(server.workers_max, @max(@as(u32, 2), @min(workers, 32)));
+    // Preset before spawning: loop threads are already live
+    // and a handoff pushConn must see the eager pool, not 0.
     server.workers_spawned.store(n_workers, .release);
+    server.workers_idle.store(n_workers, .release);
     for (0..n_workers) |_| {
-        const t = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerMain, .{server}) catch break;
+        const t = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerMain, .{server}) catch {
+            _ = server.workers_spawned.fetchSub(1, .monotonic);
+            _ = server.workers_idle.fetchSub(1, .monotonic);
+            break;
+        };
         t.detach();
     }
     if (server.loop_count == 0) {
@@ -6544,13 +7139,21 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
                 item.dropRef(server);
             }
         }
-        // Pending (not yet polled) items are unpublished; abort
-        // them too, then put them back for owner completion.
+        // Pending (not yet polled) items: abort HTTP items and
+        // DROP them from the queue — owners (worker/loop conn)
+        // release them, and returning them to pending left
+        // dangling pointers to recycled items for a later poll.
+        // WS events have no owner but this queue: release here.
         const pending_items = takePending(server);
         for (pending_items.items) |item| {
-            if (item.kind == .http) abortItem(server, item);
+            if (item.kind == .http) {
+                abortItem(server, item);
+            } else {
+                server.releaseItem(item);
+            }
         }
-        returnPending(server, pending_items, 0);
+        var pending_mut = pending_items;
+        pending_mut.deinit(galloc);
         server.streams_mutex.lock();
         var fit = server.conn_streams.valueIterator();
         while (fit.next()) |st| {
@@ -6580,10 +7183,10 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
                 conn.releaseRef();
             }
             loop.fresh.clearRetainingCapacity();
-            for (loop.pending_local.items) |item| {
-                abortItem(server, item);
-                server.releaseItem(item);
-            }
+            // pending_local items are conn.waiting items the
+            // loopDestroy sweep above already aborted/released;
+            // releasing again here double-recycled them. Any
+            // item whose conn is gone was released by its owner.
             loop.pending_local.clearRetainingCapacity();
             while (loop.item_cache_len > 0) {
                 loop.item_cache_len -= 1;
@@ -6604,6 +7207,21 @@ pub export fn yatta_server_stop(handle: i64, force: u32) i32 {
     }
     for (server.loops[0..server.loop_count]) |maybe| {
         if (maybe) |loop| loop.wake();
+    }
+    // Reclaim fast tables (current + retired). Stopping is set
+    // and the registry slot is gone, so no new fast hits or
+    // responds can start; a worker mid-hit on the worker lane
+    // is the one residual race, bounded to the stop call.
+    {
+        server.fast_mutex.lock();
+        const cur_raw = server.fast_ptr.swap(0, .acq_rel);
+        const retired = server.retired_tables;
+        server.retired_tables = .empty;
+        server.fast_mutex.unlock();
+        if (cur_raw != 0) freeFastTable(@ptrFromInt(cur_raw));
+        for (retired.items) |t| freeFastTable(t);
+        var retired_mut = retired;
+        retired_mut.deinit(galloc);
     }
     return 0;
 }
@@ -6801,6 +7419,18 @@ pub export fn yatta_server_poll_ptrs(handle: i64, out: ?[*]u8, cap_desc: usize) 
     server.coarse_ms.store(std.Io.Clock.real.now(server.io).toMilliseconds(), .monotonic);
     const items = takePending(server);
     const take = @min(@min(items.items.len, cap_desc), batchTarget());
+    // JS reconstructs pointers as f64 (lo + hi*2^32): exact
+    // only below 2^53. A slice at/above that would become a
+    // corrupt pointer in JS — refuse the batch (items stay
+    // queued) instead of handing out a wrong address.
+    for (items.items[0..take]) |item| {
+        for ([_][]u8{ item.a, item.b, item.c, item.head, item.body }) |part| {
+            if (part.len > 0 and @intFromPtr(part.ptr) >= (1 << 53)) {
+                returnPending(server, items, 0);
+                return -2;
+            }
+        }
+    }
     var prev_a: []u8 = &.{};
     var prev_b: []u8 = &.{};
     var prev_c: []u8 = &.{};
@@ -7034,7 +7664,7 @@ fn itoa(buf: []u8, v: usize) []u8 {
     return out;
 }
 
-fn buildRespHead(buf: []u8, status: u16, head: []const u8, body_len: ?usize, close_after: bool, chunked: bool) ?[]u8 {
+fn buildRespHead(buf: []u8, status: u16, head: []const u8, body_len: ?usize, close_after: bool, chunked: bool, omit_connection: bool) ?[]u8 {
     var n: usize = 0;
     const put = struct {
         fn f(b: []u8, pos: *usize, bytes: []const u8) bool {
@@ -7063,7 +7693,10 @@ fn buildRespHead(buf: []u8, status: u16, head: []const u8, body_len: ?usize, clo
         if (!put(buf, &n, itoa(&num, bl))) return null;
         if (!put(buf, &n, "\r\n")) return null;
     }
-    if (!put(buf, &n, if (close_after) "connection: close\r\nserver: yatta-native\r\n\r\n" else "connection: keep-alive\r\nserver: yatta-native\r\n\r\n")) return null;
+    if (omit_connection) {
+        // WS 101: JS head already has Connection: Upgrade.
+        if (!put(buf, &n, "server: yatta-native\r\n\r\n")) return null;
+    } else if (!put(buf, &n, if (close_after) "connection: close\r\nserver: yatta-native\r\n\r\n" else "connection: keep-alive\r\nserver: yatta-native\r\n\r\n")) return null;
     return buf[0..n];
 }
 
@@ -7083,7 +7716,7 @@ fn tryDirectWrite(it: *Item, status: u16, flags: u8, head: []const u8, body: []c
     // Building another head here double-wrapped it on worker lanes.
     const raw_full = flags & 16 != 0;
     var stack_head: [4096]u8 = undefined;
-    const head_bytes: []const u8 = if (raw_full) &.{} else buildRespHead(&stack_head, status, head, if (no_body or is_ws) null else body.len, close_after and !is_ws, false) orelse return false;
+    const head_bytes: []const u8 = if (raw_full) &.{} else buildRespHead(&stack_head, status, head, if (no_body or is_ws) null else body.len, close_after and !is_ws, false, is_ws) orelse return false;
     const send_body: []const u8 = if (raw_full) body else if (no_body or is_ws or it.is_head) &.{} else body;
     const fd = it.conn_stream.?.socket.handle;
     var iov = [2]std.c.iovec_const{
@@ -7158,14 +7791,17 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
         var entries: [256]Entry = undefined;
         var n_entries: usize = 0;
         while (done + n_entries < count and n_entries < entries.len) {
-            if (off + 20 > len) break;
+            // Checked stepwise: head_len+body_len wraps usize
+            // on 32-bit and slips past a summed comparison.
+            if (len - off < 20) break;
             const id = std.mem.readInt(u64, d[off..][0..8], .little);
             const status = std.mem.readInt(u16, d[off + 8 ..][0..2], .little);
             const flags = d[off + 10];
             const head_len = std.mem.readInt(u32, d[off + 12 ..][0..4], .little);
             const body_len = std.mem.readInt(u32, d[off + 16 ..][0..4], .little);
             off += 20;
-            if (off + head_len + body_len > len) break;
+            if (head_len > len - off) break;
+            if (body_len > len - off - head_len) break;
             entries[n_entries] = .{
                 .id = id,
                 .status = status,
@@ -7174,7 +7810,8 @@ pub export fn yatta_server_respond(handle: i64, data: ?[*]const u8, len: usize) 
                 .body = d[off + head_len .. off + head_len + body_len],
             };
             n_entries += 1;
-            off += ((20 + head_len + body_len + 3) & ~@as(usize, 3)) - 20;
+            const entry_len = 20 + @as(usize, head_len) + body_len;
+            off += ((entry_len + 3) & ~@as(usize, 3)) - 20;
         }
         if (n_entries == 0) break;
         var done_conns: [256]*Conn = undefined;
@@ -7411,15 +8048,37 @@ fn freeFastRoute(route: *FastRoute) void {
     if (route.vary.len > 0) galloc.free(route.vary);
     if (route.validate.len > 0) galloc.free(route.validate);
     if (route.rate_key.len > 0) galloc.free(route.rate_key);
-    var it = route.cache_map.iterator();
-    while (it.next()) |e| {
-        galloc.free(e.key_ptr.*);
-        galloc.free(e.value_ptr.*.full_keep);
-        galloc.free(e.value_ptr.*.full_close);
-        galloc.destroy(e.value_ptr.*);
-    }
-    route.cache_map.deinit(galloc);
+    route.cache.release();
     galloc.destroy(route);
+}
+
+fn adoptCache(old_table: *FastTable, route: *FastRoute) void {
+    if (route.cache_ttl_ms == 0) return;
+    var old_route: ?*FastRoute = old_table.map.get(route.pattern);
+    if (old_route == null) {
+        for (old_table.patterns.items) |r| {
+            if (std.mem.eql(u8, r.pattern, route.pattern)) {
+                old_route = r;
+                break;
+            }
+        }
+    }
+    const old = old_route orelse return;
+    if (old.cache_ttl_ms == 0 or old.cache == route.cache) return;
+    old.cache.retain();
+    route.cache.release();
+    route.cache = old.cache;
+}
+
+fn freeFastTable(table: *FastTable) void {
+    var vit = table.map.valueIterator();
+    while (vit.next()) |r| freeFastRoute(r.*);
+    var kit = table.map.keyIterator();
+    while (kit.next()) |k| galloc.free(k.*);
+    table.map.deinit(galloc);
+    for (table.patterns.items) |r| freeFastRoute(r);
+    table.patterns.deinit(galloc);
+    galloc.destroy(table);
 }
 
 /// Install/replace the fast-route table. Format: u32 count; per route
@@ -7484,21 +8143,36 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
             continue;
         }
         const route = galloc.create(FastRoute) catch break;
+        const resp_cache = galloc.create(RespCache) catch {
+            galloc.destroy(route);
+            break;
+        };
+        resp_cache.* = .{};
         route.* = .{
             .head_keep = &.{},
             .head_close = &.{},
             .body = galloc.dupe(u8, body) catch &.{},
+            .cache = resp_cache,
         };
         // 1xx/204/304 must not carry a body or content-length:
-        // drop it at install so every lane stays framed.
-        if (status < 200 or status == 204 or status == 304) {
+        // drop it at install so every lane stays framed. Echo/
+        // template/cache on such a status would print a
+        // content-length and a body anyway: static no-body wins.
+        const no_body_status = status < 200 or status == 204 or status == 304;
+        if (no_body_status) {
             galloc.free(route.body);
             route.body = &.{};
         }
         route.pattern = galloc.dupe(u8, key) catch &.{};
-        route.template = route_flags & 2 != 0;
-        route.echo = route_flags & 1 != 0;
-        if (route_flags & 4 != 0) route.cache_ttl_ms = ttl_ms;
+        route.template = route_flags & 2 != 0 and !no_body_status;
+        route.echo = route_flags & 1 != 0 and !no_body_status;
+        // Cache + echo/template conflict: the lanes check cache
+        // first, so a template/echo route with cache set would
+        // never render. The explicit render mode wins; cache
+        // only applies to handler-backed routes.
+        if (route_flags & 4 != 0 and !no_body_status and
+            route_flags & 3 == 0)
+            route.cache_ttl_ms = ttl_ms;
         // Flag 8: vary payload is "varyNames\0validateSpec";
         // before the NUL stays vary names, after it is the
         // validation spec. No NUL = no spec, all vary.
@@ -7551,7 +8225,7 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
                 if (std.ascii.eqlIgnoreCase(t, "cookie")) route.vary_cookie = true;
             }
         }
-        if (route_flags & 3 != 0) {
+        if (route.echo or route.template) {
             // Echo/template: build only the prefix heads (length
             // printed per request); no static full responses.
             const buildPrefix = struct {
@@ -7587,8 +8261,8 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
                     return buf.toOwnedSlice(galloc) catch &.{};
                 }
             };
-            route.head_keep = build.headBytes(status, head, body.len, false);
-            route.head_close = build.headBytes(status, head, body.len, true);
+            route.head_keep = build.headBytes(status, head, route.body.len, false);
+            route.head_close = build.headBytes(status, head, route.body.len, true);
             route.full_keep = std.mem.concat(galloc, u8, &.{ route.head_keep, route.body }) catch &.{};
             route.full_close = std.mem.concat(galloc, u8, &.{ route.head_close, route.body }) catch &.{};
         }
@@ -7597,7 +8271,18 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
         if (std.mem.indexOf(u8, path_part, "/:") != null or
             std.mem.indexOf(u8, path_part, "/*") != null)
         {
-            table.patterns.append(galloc, route) catch {
+            // Duplicate pattern replaces in place (first match
+            // wins at lookup, so appending would shadow it).
+            var replaced = false;
+            for (table.patterns.items) |*slot| {
+                if (std.mem.eql(u8, slot.*.pattern, key)) {
+                    freeFastRoute(slot.*);
+                    slot.* = route;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) table.patterns.append(galloc, route) catch {
                 freeFastRoute(route);
                 break;
             };
@@ -7626,25 +8311,33 @@ pub export fn yatta_server_set_fast_routes(handle: i64, data: ?[*]const u8, len:
             (validate_spec.len > 0 and route.validate.len == 0) or
             (rate_key_part.len > 0 and route.rate_key.len == 0) or
             route.head_keep.len == 0 or route.head_close.len == 0 or
-            (route_flags & 3 == 0 and (route.full_keep.len == 0 or route.full_close.len == 0)))
+            (!route.echo and !route.template and (route.full_keep.len == 0 or route.full_close.len == 0)))
         {
             break;
         }
         installed += 1;
     }
     if (installed != count) {
-        var vit = table.map.valueIterator();
-        while (vit.next()) |r| freeFastRoute(r.*);
-        var kit = table.map.keyIterator();
-        while (kit.next()) |k| galloc.free(k.*);
-        table.map.deinit(galloc);
-        for (table.patterns.items) |r| freeFastRoute(r);
-        table.patterns.deinit(galloc);
-        galloc.destroy(table);
+        freeFastTable(table);
         return -2;
     }
-    // Atomic swap; old table leaked on purpose (see Server.fast_ptr).
+    // Carry response-cache state across the reinstall: same
+    // pattern + cache enabled on both sides adopts the old
+    // shared RespCache (entries, counters, in-flight stores).
+    server.fast_mutex.lock();
+    const old_raw = server.fast_ptr.load(.acquire);
+    if (old_raw != 0) {
+        const old_table: *FastTable = @ptrFromInt(old_raw);
+        var vit = table.map.valueIterator();
+        while (vit.next()) |r| adoptCache(old_table, r.*);
+        for (table.patterns.items) |r| adoptCache(old_table, r);
+        // Retire, do not free: in-flight workers may still hold
+        // routes from the old table. Freed at stop (bounded by
+        // reinstall count; see Server.retired_tables).
+        server.retired_tables.append(galloc, old_table) catch {};
+    }
     server.fast_ptr.store(@intFromPtr(table), .release);
+    server.fast_mutex.unlock();
     return installed;
 }
 
@@ -7664,12 +8357,12 @@ pub export fn yatta_server_stats(handle: i64, out: ?[*]u8, cap: usize) i64 {
         const table: *FastTable = @ptrFromInt(fraw);
         var vit = table.map.valueIterator();
         while (vit.next()) |r| {
-            resp_cache_hits += r.*.cache_hits.load(.monotonic);
-            resp_cache_misses += r.*.cache_misses.load(.monotonic);
+            resp_cache_hits += r.*.cache.hits.load(.monotonic);
+            resp_cache_misses += r.*.cache.misses.load(.monotonic);
         }
         for (table.patterns.items) |r| {
-            resp_cache_hits += r.cache_hits.load(.monotonic);
-            resp_cache_misses += r.cache_misses.load(.monotonic);
+            resp_cache_hits += r.cache.hits.load(.monotonic);
+            resp_cache_misses += r.cache.misses.load(.monotonic);
         }
     }
     const text = std.fmt.bufPrint(o[0..cap], "port={d} active={d} served={d} pending={d} ws={d} tls={d} io_uring={d} rejected={d} idle={d} cache_hits={d} cache_misses={d}", .{
@@ -7724,7 +8417,7 @@ pub export fn yatta_server_trim(handle: i64) i32 {
     server.idle_mutex.lock();
     if (server.idle_queue.items.len == 0) server.idle_queue.clearAndFree(galloc);
     server.idle_mutex.unlock();
-    if (builtin.os.tag == .linux) _ = malloc_trim(0);
+    if (builtin.os.tag == .linux and builtin.abi == .gnu) _ = malloc_trim(0);
     return @intCast(n_excess);
 }
 
@@ -7969,9 +8662,17 @@ const TlsConn = struct {
     plain: std.ArrayList(u8) = .empty,
     plain_pos: usize = 0,
     write_mutex: std.Io.Mutex = .init,
+    // Handshake-message reassembly: Finished/KeyUpdate may be
+    // fragmented across records or coalesced into one; the old
+    // code assumed exactly one whole message per record and
+    // dropped/ignored the rest.
+    hs_frag: std.ArrayList(u8) = .empty,
+    ccs_seen: u32 = 0,
+    handshake_done: bool = false,
 
     fn deinit(self: *TlsConn) void {
         self.plain.deinit(galloc);
+        self.hs_frag.deinit(galloc);
     }
     fn nonce(iv: [12]u8, seq: u64) [12]u8 {
         var n = iv;
@@ -8059,7 +8760,18 @@ const TlsConn = struct {
         var payload_buf: [16645]u8 = undefined;
         const payload = payload_buf[0..len];
         try readRawExact(conn, payload);
-        if (header[0] == 20) return 20; // change_cipher_spec, ignore
+        if (header[0] == 20) {
+            // Middlebox-compat CCS: exactly one, before the
+            // handshake completes, payload must be {1} with a
+            // legacy version. Unbounded/unvalidated CCS was a
+            // free record-flood lane past every other check.
+            self.ccs_seen += 1;
+            if (self.handshake_done or self.ccs_seen > 1 or
+                len != 1 or payload[0] != 1 or
+                header[1] != 3 or header[2] != 3)
+                return error.BadRecord;
+            return 20;
+        }
         if (header[0] == 21) return error.Alert;
         if (header[0] != 23) return error.BadRecord;
         if (len < 17) return error.BadRecord;
@@ -8103,24 +8815,27 @@ const TlsConn = struct {
             }
             try self.plain.appendSlice(galloc, content);
         } else if (ctype == 22) {
-            // handshake (Finished / KeyUpdate): stash in plain too,
-            // caller distinguishes via returned type and drains it.
-            self.plain.clearRetainingCapacity();
-            self.plain_pos = 0;
-            try self.plain.appendSlice(galloc, content);
+            // Handshake (Finished / KeyUpdate): append to the
+            // reassembly buffer; caller parses whole messages.
+            if (self.hs_frag.items.len + content.len > 65536)
+                return error.BadRecord;
+            try self.hs_frag.appendSlice(galloc, content);
         } else if (ctype == 21) {
             return error.Alert;
+        } else {
+            return error.BadRecord; // unknown inner content type
         }
         return ctype;
     }
     fn readPlain(self: *TlsConn, conn: *Conn, buf: []u8) !usize {
         while (self.plain_pos >= self.plain.items.len) {
+            // Drain any complete post-handshake messages first
+            // (a KeyUpdate coalesced with Finished, or split
+            // across records, waits in hs_frag).
+            if (try self.handlePostHandshake(conn)) continue;
             const ctype = self.readRecord(conn) catch return error.ReadFailed;
             if (ctype == 22) {
-                // post-handshake message (KeyUpdate)
-                try self.handlePostHandshake(conn);
-                self.plain.clearRetainingCapacity();
-                self.plain_pos = 0;
+                _ = try self.handlePostHandshake(conn);
             }
         }
         const avail = self.plain.items[self.plain_pos..];
@@ -8129,29 +8844,51 @@ const TlsConn = struct {
         self.plain_pos += n;
         return n;
     }
-    fn handlePostHandshake(self: *TlsConn, conn: *Conn) !void {
-        const msg = self.plain.items;
-        if (msg.len >= 5 and msg[0] == 24) {
-            // KeyUpdate: rotate client read secret
-            var next: [32]u8 = undefined;
-            expandLabel(self.read_secret, "traffic upd", "", &next);
-            self.read_secret = next;
-            self.read_keys = trafficKeys(next, self.cipher);
-            if (msg[4] == 1) {
-                // update_requested: send our KeyUpdate, rotate
-                // write keys under write_mutex: a concurrent WS
-                // sender encrypting without it would race seq
-                // (AEAD nonce reuse) and interleave records.
-                self.write_mutex.lockUncancelable(conn.server.io);
-                defer self.write_mutex.unlock(conn.server.io);
-                try self.encryptRecord(conn, 22, &[_]u8{ 24, 0, 0, 1, 0 });
-                var wnext: [32]u8 = undefined;
-                expandLabel(self.write_secret, "traffic upd", "", &wnext);
-                self.write_secret = wnext;
-                self.write_keys = trafficKeys(wnext, self.cipher);
+    /// Parse whole handshake messages out of hs_frag. Returns
+    /// true if at least one complete message was consumed.
+    /// Incomplete trailing bytes stay buffered for the next
+    /// record (fragmented KeyUpdate).
+    fn handlePostHandshake(self: *TlsConn, conn: *Conn) !bool {
+        var consumed_any = false;
+        while (self.hs_frag.items.len >= 4) {
+            const msg = self.hs_frag.items;
+            const msg_len = (@as(usize, msg[1]) << 16) |
+                (@as(usize, msg[2]) << 8) | msg[3];
+            if (msg_len > 65536) return error.BadRecord;
+            if (msg.len < 4 + msg_len) break; // fragmented: wait
+            const body = msg[4 .. 4 + msg_len];
+            if (msg[0] == 24) {
+                // KeyUpdate body is exactly one byte:
+                // 0 = update_not_requested, 1 = requested.
+                if (msg_len != 1 or body[0] > 1) return error.BadRecord;
+                const requested = body[0] == 1;
+                var next: [32]u8 = undefined;
+                expandLabel(self.read_secret, "traffic upd", "", &next);
+                self.read_secret = next;
+                self.read_keys = trafficKeys(next, self.cipher);
+                if (requested) {
+                    // Rotate write keys under write_mutex: a
+                    // concurrent WS sender encrypting without
+                    // it would race seq (AEAD nonce reuse).
+                    self.write_mutex.lockUncancelable(conn.server.io);
+                    const enc_result = self.encryptRecord(conn, 22, &[_]u8{ 24, 0, 0, 1, 0 });
+                    var wnext: [32]u8 = undefined;
+                    expandLabel(self.write_secret, "traffic upd", "", &wnext);
+                    self.write_secret = wnext;
+                    self.write_keys = trafficKeys(wnext, self.cipher);
+                    self.write_mutex.unlock(conn.server.io);
+                    try enc_result;
+                }
             }
+            // Other post-handshake types from a client
+            // (NewSessionTicket is server-only): skip the
+            // framed message, never desync on its length.
+            const rest = self.hs_frag.items[4 + msg_len ..];
+            std.mem.copyForwards(u8, self.hs_frag.items[0..rest.len], rest);
+            self.hs_frag.items.len = rest.len;
+            consumed_any = true;
         }
-        // NewSessionTicket etc. from client: ignore.
+        return consumed_any;
     }
     fn sendCloseNotify(self: *TlsConn, conn: *Conn) void {
         self.write_mutex.lockUncancelable(conn.server.io);
@@ -8487,24 +9224,33 @@ fn tlsHandshake(server: *Server, conn: *Conn, cfg: *TlsConfig) !*TlsConn {
     }
     const c_ap = deriveSecret(master, "c ap traffic", th_full);
     const s_ap = deriveSecret(master, "s ap traffic", th_full);
-    // --- read client Finished ---
+    // --- read client Finished (may be fragmented across
+    // records, or coalesced with a following KeyUpdate) ---
     while (true) {
-        const ctype = try tls.readRecord(conn);
-        if (ctype == 20) continue;
-        if (ctype != 22) return error.BadHandshake;
-        const msg = tls.plain.items;
-        if (msg.len < 4 or msg[0] != 20) return error.BadHandshake;
-        const msg_len = (@as(usize, msg[1]) << 16) | (@as(usize, msg[2]) << 8) | msg[3];
-        if (msg.len < 4 + msg_len or msg_len != 32) return error.BadHandshake;
-        var finished_key: [32]u8 = undefined;
-        expandLabel(c_hs, "finished", "", &finished_key);
-        var expected: [32]u8 = undefined;
-        HmacSha256.create(&expected, &th_full, &finished_key);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, msg[4..36].*)) {
-            return error.BadFinished;
+        if (tls.hs_frag.items.len >= 4) {
+            const msg = tls.hs_frag.items;
+            const msg_len = (@as(usize, msg[1]) << 16) |
+                (@as(usize, msg[2]) << 8) | msg[3];
+            if (msg[0] != 20 or msg_len != 32) return error.BadHandshake;
+            if (msg.len >= 4 + msg_len) {
+                var finished_key: [32]u8 = undefined;
+                expandLabel(c_hs, "finished", "", &finished_key);
+                var expected: [32]u8 = undefined;
+                HmacSha256.create(&expected, &th_full, &finished_key);
+                if (!std.crypto.timing_safe.eql([32]u8, expected, msg[4..36].*)) {
+                    return error.BadFinished;
+                }
+                // Keep any coalesced bytes for readPlain.
+                const rest = tls.hs_frag.items[4 + msg_len ..];
+                std.mem.copyForwards(u8, tls.hs_frag.items[0..rest.len], rest);
+                tls.hs_frag.items.len = rest.len;
+                break;
+            }
         }
-        break;
+        const ctype = try tls.readRecord(conn);
+        if (ctype != 20 and ctype != 22) return error.BadHandshake;
     }
+    tls.handshake_done = true;
     tls.plain.clearRetainingCapacity();
     tls.plain_pos = 0;
     tls.read_secret = c_ap;

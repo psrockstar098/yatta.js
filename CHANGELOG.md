@@ -6,6 +6,28 @@ All notable changes to Yatta JS are documented here. The format follows
 
 ## [1.1.0]
 
+### Fixed — native JS lane audit parity (2026-12-29)
+- `observability.histogram` returned `null` for large-magnitude
+  values (256-byte snapshot buffer vs Zig's 1600); `inc` no longer
+  surfaces a failed counter create as the value `-2`, and
+  `nativeCache.set`/`cacheSetMany` throw on full/OOM instead of
+  silently dropping writes.
+- JS twins now match Zig exactly: `reliability.backoffMs` includes
+  the deterministic jitter, and `jsonCount` uses a token scanner
+  (duplicate keys count per occurrence; BOM, lone surrogates and
+  invalid UTF-8 are rejected like the native scanner).
+- Delimiter-framed batch/event APIs (`nativeEvents.emit`,
+  `nativeBatch.jobPushMany`/`eventEmitMany`/`metricIncMany`) throw
+  on inputs that would silently corrupt framing (newlines, empty
+  job payloads, spaces/tabs in topics) in both lanes, until the
+  wire format is length-prefixed on both sides. `poll` clamps
+  negative/NaN cursors instead of wrapping to a huge u64.
+- `beatPipeline` no longer replays commands over a second
+  connection after a native io/overflow failure (non-idempotent
+  commands could double-apply), and returns `[]` for no commands.
+  `httpsGet` docs corrected: `caPem` replaces system roots in both
+  lanes, it does not add to them.
+
 ### Fixed — observability dashboard live updates (2026-12-29)
 - Dashboard boot no longer dies on an undefined `renderCockpit`
   listener before `connect()`/`fetchTelemetry()` run — the page

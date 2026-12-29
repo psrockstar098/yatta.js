@@ -365,25 +365,183 @@ export function jsonCount(data: Uint8Array | string): number {
   const input = bytes(data);
   const lib = loadZig(false);
   if (lib) return Number(lib.yatta_json_count(input, BigInt(input.length)));
+  return jsonCountJs(input);
+}
+
+/**
+ * JS twin of the Zig scanner. JSON.parse cannot match it: duplicate
+ * object keys collapse into one property ({"a":1,"a":2} counts 3 via
+ * parse, 5 via the token scanner), a BOM is accepted, lone \uD800
+ * surrogates are accepted, and invalid UTF-8 is lossy-replaced. This
+ * iterative token scanner counts exactly what Zig counts — object/
+ * array begins, keys, and scalar values — and rejects the same
+ * inputs. No recursion, so deep nesting cannot overflow the stack.
+ */
+function jsonCountJs(input: Uint8Array): number {
+  let text: string;
   try {
-    const parsed = JSON.parse(decoder.decode(input));
-    let count = 0;
-    const walk = (v: unknown): void => {
-      count += 1;
-      if (Array.isArray(v)) v.forEach(walk);
-      else if (v !== null && typeof v === "object") {
-        // Object keys count as string values — matches the Zig scanner.
-        for (const [key, value] of Object.entries(v)) {
-          count += 1;
-          void key;
-          walk(value);
-        }
-      }
-    };
-    walk(parsed);
-    return count;
+    // ignoreBOM: keep U+FEFF in the text so it is rejected like Zig
+    // rejects it, instead of the decoder silently stripping it.
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(input);
   } catch {
     return -1;
+  }
+  const n = text.length;
+  let i = 0;
+  let count = 0;
+  const stack: ("obj" | "arr")[] = [];
+  type Mode = "value" | "valueOrEnd" | "keyOrEnd" | "key" | "colon" | "commaOrEnd" | "end";
+  let mode: Mode = "value";
+  const afterValue = (): void => {
+    mode = stack.length > 0 ? "commaOrEnd" : "end";
+  };
+  const hex4 = (at: number): number => {
+    if (at + 4 > n) return -1;
+    let value = 0;
+    for (let k = 0; k < 4; k++) {
+      const c = text.charCodeAt(at + k);
+      value <<= 4;
+      if (c >= 48 && c <= 57) value |= c - 48;
+      else if (c >= 97 && c <= 102) value |= c - 87;
+      else if (c >= 65 && c <= 70) value |= c - 55;
+      else return -1;
+    }
+    return value;
+  };
+  // Scan a string starting at text[i] === '"'; advance past it.
+  const scanString = (): boolean => {
+    i += 1;
+    while (i < n) {
+      const c = text[i]!;
+      if (c === '"') {
+        i += 1;
+        return true;
+      }
+      if (c === "\\") {
+        const esc = text[i + 1];
+        if (esc === '"' || esc === "\\" || esc === "/" || esc === "b" ||
+            esc === "f" || esc === "n" || esc === "r" || esc === "t") {
+          i += 2;
+        } else if (esc === "u") {
+          const code = hex4(i + 2);
+          if (code < 0) return false;
+          if (code >= 0xd800 && code <= 0xdbff) {
+            // High surrogate: Zig requires the low half to follow.
+            if (text[i + 6] !== "\\" || text[i + 7] !== "u") return false;
+            const low = hex4(i + 8);
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            i += 12;
+          } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return false; // lone low surrogate
+          } else {
+            i += 6;
+          }
+        } else {
+          return false;
+        }
+      } else if (c < " ") {
+        return false; // unescaped control character
+      } else {
+        i += 1;
+      }
+    }
+    return false; // unterminated
+  };
+  const scanNumber = (): boolean => {
+    if (text[i] === "-") i += 1;
+    if (text[i] === "0") {
+      i += 1;
+    } else if (text[i]! >= "1" && text[i]! <= "9") {
+      while (i < n && text[i]! >= "0" && text[i]! <= "9") i += 1;
+    } else {
+      return false;
+    }
+    if (text[i] === ".") {
+      i += 1;
+      if (!(text[i]! >= "0" && text[i]! <= "9")) return false;
+      while (i < n && text[i]! >= "0" && text[i]! <= "9") i += 1;
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      i += 1;
+      if (text[i] === "+" || text[i] === "-") i += 1;
+      if (!(text[i]! >= "0" && text[i]! <= "9")) return false;
+      while (i < n && text[i]! >= "0" && text[i]! <= "9") i += 1;
+    }
+    return true;
+  };
+  while (true) {
+    while (i < n && (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r")) i += 1;
+    if (i >= n) return (mode as Mode) === "end" ? count : -1;
+    const c = text[i]!;
+    if (mode === "value" || mode === "valueOrEnd") {
+      if (c === "]" && mode === "valueOrEnd") {
+        i += 1;
+        stack.pop();
+        afterValue();
+      } else if (c === "{") {
+        count += 1;
+        i += 1;
+        stack.push("obj");
+        mode = "keyOrEnd";
+      } else if (c === "[") {
+        count += 1;
+        i += 1;
+        stack.push("arr");
+        mode = "valueOrEnd";
+      } else if (c === '"') {
+        if (!scanString()) return -1;
+        count += 1;
+        afterValue();
+      } else if (c === "t" && text.startsWith("true", i)) {
+        i += 4;
+        count += 1;
+        afterValue();
+      } else if (c === "f" && text.startsWith("false", i)) {
+        i += 5;
+        count += 1;
+        afterValue();
+      } else if (c === "n" && text.startsWith("null", i)) {
+        i += 4;
+        count += 1;
+        afterValue();
+      } else if (c === "-" || (c >= "0" && c <= "9")) {
+        if (!scanNumber()) return -1;
+        count += 1;
+        afterValue();
+      } else {
+        return -1;
+      }
+    } else if (mode === "keyOrEnd" || mode === "key") {
+      if (c === "}" && mode === "keyOrEnd") {
+        i += 1;
+        stack.pop();
+        afterValue();
+      } else if (c === '"') {
+        if (!scanString()) return -1;
+        count += 1; // keys count as string values — matches Zig
+        mode = "colon";
+      } else {
+        return -1;
+      }
+    } else if (mode === "colon") {
+      if (c !== ":") return -1;
+      i += 1;
+      mode = "value";
+    } else if (mode === "commaOrEnd") {
+      const top = stack[stack.length - 1]!;
+      if (c === ",") {
+        i += 1;
+        mode = top === "obj" ? "key" : "value";
+      } else if ((c === "}" && top === "obj") || (c === "]" && top === "arr")) {
+        i += 1;
+        stack.pop();
+        afterValue();
+      } else {
+        return -1;
+      }
+    } else {
+      return -1; // trailing data after the root value
+    }
   }
 }
 
@@ -455,7 +613,10 @@ export async function drakChecksum(data: Uint8Array | string): Promise<bigint | 
  * BEAT pipeline through the Zig native client — no beat-js needed.
  * Sends commands (v1 line protocol, same port as v2) pipelined in one
  * FFI call and returns the reply lines. JS fallback uses a Bun socket
- * with the identical wire bytes.
+ * with the identical wire bytes. No connection pooling: the Zig ABI
+ * connects per call and exposes no persistent handle, so JS cannot
+ * pool the native lane (that needs a Zig open/pipeline/close ABI);
+ * batching many commands into one call is the amortization today.
  *
  * ```ts
  * const replies = await beatPipeline("127.0.0.1", 5555, ["SET k v", "GET k"]);
@@ -467,6 +628,7 @@ export async function beatPipeline(
   port: number,
   commands: string[],
 ): Promise<string[]> {
+  if (commands.length === 0) return [];
   const payload = encoder.encode(commands.map((c) => c.replace(/\n/g, " ") + "\n").join(""));
   const lib = loadZig(false);
   if (lib) {
@@ -491,6 +653,15 @@ export async function beatPipeline(
         .map((line) => line.replace(/\r$/, ""));
     }
     if (mode() === "required") throw new Error(`beatPipeline native failed: ${written}`);
+    // -1 bad args / -2 connect failed: nothing was sent, so the JS
+    // twin may retry safely. -3 io failed / -4 reply too big: the
+    // commands may already have executed (INCR is not idempotent) —
+    // replaying them over a second connection would double-apply.
+    if (written < -2n) {
+      throw new Error(
+        `beatPipeline native failed: ${written} (commands may have executed; not replayed)`,
+      );
+    }
   }
   // JS twin: same wire protocol over a Bun TCP socket.
   return await new Promise<string[]>((resolve, reject) => {
@@ -538,7 +709,11 @@ export interface HttpsResult {
 /**
  * HTTPS GET with TLS in Zig (std.http + TLS 1.3, system CA verified).
  * One FFI call; JS fallback is fetch() with the same result shape.
- * `caPem` adds a private CA (internal services, tests).
+ * `caPem` REPLACES the system roots in both lanes (Zig seeds its CA
+ * bundle with only this PEM; Bun fetch `tls.ca` behaves the same —
+ * verified: a public host fails with an unrelated private CA in
+ * both). Use it for internal services/tests whose chain roots at
+ * that CA; public hosts will not verify while it is set.
  */
 export async function httpsGet(url: string, options?: { caPem?: string }): Promise<HttpsResult> {
   const lib = loadZig(false);
@@ -694,7 +869,14 @@ export const nativeCache = {
     const lib = loadZig(false);
     if (lib) {
       const k = enc(key), v = encFresh(value);
-      lib.yatta_cache_set(k, BigInt(k.length), v, BigInt(v.length), BigInt(ttlMs), nowMs());
+      const rc = lib.yatta_cache_set(k, BigInt(k.length), v, BigInt(v.length), BigInt(ttlMs), nowMs());
+      // -3 cache full (per-shard cap), -2 OOM: the value was NOT
+      // stored. Discarding rc made a dropped write look like success.
+      if (rc !== 0) {
+        throw new Error(
+          `nativeCache.set failed: ${rc === -3 ? "cache full" : rc === -2 ? "out of memory" : `native error ${rc}`}`,
+        );
+      }
       return;
     }
     jsCache.set(key, { value, expires: ttlMs <= 0 ? Infinity : Date.now() + ttlMs });
@@ -781,6 +963,16 @@ export const nativeJobs = {
 
 export const nativeEvents = {
   emit(topic: string, payload: string): number {
+    // Poll framing is delimiter-based ("seq topic payload\n"), so a
+    // space/newline in the topic or a newline in the payload would
+    // silently corrupt every poll that returns this event (truncated
+    // topic, phantom NaN-seq rows). Fail loud in both lanes until
+    // the wire format is length-prefixed on the Zig side too.
+    if (/[ \n]/.test(topic) || payload.includes("\n")) {
+      throw new Error(
+        "nativeEvents.emit: topic must not contain space/newline and payload must not contain newline (delimiter framing)",
+      );
+    }
     const lib = loadZig(false);
     if (lib) {
       const t = enc(topic), p = encFresh(payload);
@@ -792,30 +984,36 @@ export const nativeEvents = {
     return seq;
   },
   poll(sinceSeq = 0): { seq: number; topic: string; payload: string }[] {
+    // Negative/NaN cursors: BigInt(-5) wraps to a huge u64 in the
+    // FFI call and polls nothing, while the JS twin returns all.
+    const since = Number.isFinite(sinceSeq) ? Math.max(0, Math.trunc(sinceSeq)) : 0;
     const lib = loadZig(false);
     if (lib) {
       let out = out256k;
-      let len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+      let len = lib.yatta_event_poll(BigInt(since), out, BigInt(out.length));
       // -needed retry, bounded: a bigger event can overwrite
       // the ring between retries.
       let retries = 0;
       while (len < 0n && retries < 3 && Number(-len) <= 64 * 1024 * 1024) {
         out = new Uint8Array(Number(-len));
-        len = lib.yatta_event_poll(BigInt(sinceSeq), out, BigInt(out.length));
+        len = lib.yatta_event_poll(BigInt(since), out, BigInt(out.length));
         retries++;
       }
       if (len <= 0n) return [];
-      return dec(out, Number(len)).replace(/\n$/, "").split("\n").map((line) => {
+      const events: { seq: number; topic: string; payload: string }[] = [];
+      for (const line of dec(out, Number(len)).replace(/\n$/, "").split("\n")) {
         const first = line.indexOf(" ");
-        const second = line.indexOf(" ", first + 1);
-        return {
+        const second = first < 0 ? -1 : line.indexOf(" ", first + 1);
+        if (second < 0) continue; // malformed row: never emit NaN seq
+        events.push({
           seq: Number(line.slice(0, first)),
           topic: line.slice(first + 1, second),
           payload: line.slice(second + 1),
-        };
-      });
+        });
+      }
+      return events;
     }
-    return jsEvents.filter((e) => e.seq > sinceSeq);
+    return jsEvents.filter((e) => e.seq > since);
   },
 };
 
@@ -863,18 +1061,50 @@ export const reliability = {
   backoffMs(attempt: number, baseMs = 100, capMs = 30_000, seed = 1n): number {
     const lib = loadZig(false);
     if (lib) return Number(lib.yatta_backoff_ms(attempt, BigInt(baseMs), BigInt(capMs), seed));
-    let delay = baseMs;
-    for (let i = 0; i < attempt && delay < capMs; i++) delay *= 2;
-    return Math.min(delay, capMs);
+    // Exact JS twin of yatta_backoff_ms, jitter included: the old
+    // fallback dropped the deterministic jitter, so retry timing
+    // differed by lane (and never exceeded capMs, while Zig adds up
+    // to delay/4 on top). Hash is u64 wrapping arithmetic.
+    const base = Math.trunc(baseMs);
+    const cap = Math.trunc(capMs);
+    if (!(base > 0) || !(cap > 0)) return 0;
+    const tries = attempt >>> 0; // FFI u32 conversion
+    let delay = Math.min(base, cap);
+    for (let i = 0; i < tries && delay < cap; i++) delay = Math.min(delay * 2, cap);
+    const mask = 0xffffffffffffffffn;
+    let x = (BigInt(seed) & mask) ^ ((BigInt(tries) * 0x9e3779b97f4a7c15n) & mask);
+    x ^= x >> 33n;
+    x = (x * 0xff51afd7ed558ccdn) & mask;
+    x ^= x >> 33n;
+    const jitterSpan = BigInt(Math.trunc(delay / 4) + 1);
+    return delay + Number(x % jitterSpan);
   },
 };
+
+// Counter names proven to exist in the native map (see inc).
+const knownCounters = new Set<string>();
 
 export const observability = {
   inc(name: string, delta = 1): number {
     const lib = loadZig(false);
     if (lib) {
       const [n, nLen] = encPair(name);
-      return Number(lib.yatta_metric_inc(n, nLen, big(delta)));
+      const result = lib.yatta_metric_inc(n, nLen, big(delta));
+      // Zig returns -2 when the counter cannot be created (name cap
+      // / OOM) and -1 on bad args — but -2/-1 are also legitimate
+      // counter values. For a name not yet proven to exist, verify
+      // with a read: a failed create leaves no cell (get reads 0 or
+      // the pre-existing value), a real -2 reads back -2.
+      if ((result === -2n || result === -1n) && !knownCounters.has(name)) {
+        if (lib.yatta_metric_get(n, nLen) !== result) {
+          throw new Error(
+            `observability.inc failed: ${result === -2n ? "counter limit or out of memory" : "native error -1"}`,
+          );
+        }
+      }
+      if (knownCounters.size > 65_536) knownCounters.clear();
+      knownCounters.add(name);
+      return Number(result);
     }
     const value = (jsCounters.get(name) ?? 0) + delta;
     jsCounters.set(name, value);
@@ -889,10 +1119,20 @@ export const observability = {
     return jsCounters.get(name) ?? 0;
   },
   observe(name: string, value: number): void {
+    // Zig rejects non-finite values; the JS twin used to record
+    // NaN/Infinity into sum/min/max. Same answer both lanes.
+    if (!Number.isFinite(value)) {
+      throw new Error("observability.observe: value must be finite");
+    }
     const lib = loadZig(false);
     if (lib) {
       const [n, nLen] = encPair(name);
-      lib.yatta_histogram_observe(n, nLen, value);
+      const rc = lib.yatta_histogram_observe(n, nLen, value);
+      if (rc !== 0) {
+        throw new Error(
+          `observability.observe failed: ${rc === -2 ? "histogram limit or out of memory" : `native error ${rc}`}`,
+        );
+      }
       return;
     }
     const h = jsHistograms.get(name) ?? { count: 0, sum: 0, min: value, max: value };
@@ -903,7 +1143,10 @@ export const observability = {
     const lib = loadZig(false);
     if (lib) {
       const n = enc(name);
-      const out = new Uint8Array(256);
+      // Zig formats into a 1600-byte buffer ("{d:.3}" of 1e100 needs
+      // >100 chars per field); a 256-byte out made writeOut fail
+      // with -4 and this returned null for large-magnitude values.
+      const out = new Uint8Array(1600);
       const len = lib.yatta_histogram_snapshot(n, BigInt(n.length), out, BigInt(out.length));
       if (len < 0n) return null;
       const [count, sum, min, max, avg] = dec(out, Number(len)).split(" ").map(Number);
@@ -1061,34 +1304,84 @@ export const nativeBatch = {
         p.set(v, off + 8 + k.length);
         off += 8 + k.length + v.length;
       }
-      return Number(lib.yatta_cache_set_many(p, BigInt(p.length), BigInt(ttlMs), nowMs()));
+      const rc = lib.yatta_cache_set_many(p, BigInt(p.length), BigInt(ttlMs), nowMs());
+      // -3 full / -2 OOM mid-batch: earlier pairs are stored, the
+      // rest are not. A negative "count" hid that partial write.
+      if (rc < 0n) {
+        throw new Error(
+          `nativeBatch.cacheSetMany failed: ${rc === -3n ? "cache full" : rc === -2n ? "out of memory" : `native error ${rc}`} (batch may be partially applied)`,
+        );
+      }
+      return Number(rc);
     }
     for (const [k, v] of pairs) nativeCache.set(k, v, ttlMs);
     return pairs.length;
   },
   metricIncMany(names: string[], delta = 1): number {
+    // Delimiter framing (names joined by "\n", empty names skipped
+    // in Zig): a newline/empty name would silently split or drop.
+    // Fail loud in both lanes until length-prefixed on both sides.
+    for (const name of names) {
+      if (name === "" || name.includes("\n")) {
+        throw new Error("nativeBatch.metricIncMany: names must be non-empty without newline (delimiter framing)");
+      }
+    }
     const lib = loadZig(false);
     if (lib) {
       const n = enc(names.join("\n"));
-      return Number(lib.yatta_metric_inc_many(n, BigInt(n.length), BigInt(delta)));
+      const rc = lib.yatta_metric_inc_many(n, BigInt(n.length), BigInt(delta));
+      if (rc < 0n) throw new Error(`nativeBatch.metricIncMany failed: native error ${rc} (batch may be partially applied)`);
+      return Number(rc);
     }
     for (const name of names) observability.inc(name, delta);
     return names.length;
   },
   jobPushMany(runAtMs: number, payloads: string[]): number {
+    // Delimiter framing (payloads joined by "\n", empty payloads
+    // skipped in Zig): "one\ntwo" became two jobs and "" vanished,
+    // while the JS twin stored both verbatim. Fail loud in both
+    // lanes until length-prefixed on both sides. Single
+    // nativeJobs.push has no such limit (length passed explicitly).
+    for (const payload of payloads) {
+      if (payload === "" || payload.includes("\n")) {
+        throw new Error("nativeBatch.jobPushMany: payloads must be non-empty without newline (delimiter framing); use nativeJobs.push for those");
+      }
+    }
     const lib = loadZig(false);
     if (lib) {
       const p = encFresh(payloads.join("\n"));
-      return Number(lib.yatta_job_push_many(BigInt(runAtMs), p, BigInt(p.length)));
+      const rc = lib.yatta_job_push_many(BigInt(runAtMs), p, BigInt(p.length));
+      if (rc < 0n) {
+        throw new Error(
+          `nativeBatch.jobPushMany failed: ${rc === -3n ? "job queue full" : rc === -2n ? "out of memory" : `native error ${rc}`} (batch may be partially applied)`,
+        );
+      }
+      return Number(rc);
     }
     for (const payload of payloads) nativeJobs.push(runAtMs, payload);
     return payloads.length;
   },
   eventEmitMany(events: [string, string][]): number {
+    // Delimiter framing ("topic\tpayload" lines, then poll's
+    // "seq topic payload"): tab/space/newline in a topic or newline
+    // in a payload shifts fields or drops lines silently. Fail
+    // loud in both lanes until length-prefixed on both sides.
+    for (const [topic, payload] of events) {
+      if (/[ \t\n]/.test(topic) || payload.includes("\n")) {
+        throw new Error(
+          "nativeBatch.eventEmitMany: topic must not contain space/tab/newline and payload must not contain newline (delimiter framing)",
+        );
+      }
+    }
     const lib = loadZig(false);
     if (lib) {
       const l = encFresh(events.map(([t, p]) => `${t}\t${p}`).join("\n"));
-      return Number(lib.yatta_event_emit_many(l, BigInt(l.length)));
+      const rc = lib.yatta_event_emit_many(l, BigInt(l.length));
+      // -1 is the legit "no events" answer for an empty batch.
+      if (rc < 0n && events.length > 0) {
+        throw new Error(`nativeBatch.eventEmitMany failed: native error ${rc} (batch may be partially applied)`);
+      }
+      return Number(rc);
     }
     let seq = -1;
     for (const [t, p] of events) seq = nativeEvents.emit(t, p);

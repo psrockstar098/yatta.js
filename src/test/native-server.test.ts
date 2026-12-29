@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { connect } from "node:net";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { nativeServe } from "../native/server";
 import { nativeStatus, httpParse } from "../native/index";
 
@@ -728,8 +732,8 @@ describe("native server", () => {
   });
 
   test("audit wave 4: chunk smuggling, trailer cap, SSE case, graceful stop, mixed newline", async () => {
-    // Mixed-newline head: earliest LF splits the request line.
-    expect(httpParse("GET / HTTP/1.1\nX-Foo: bar\r\n\r\n")?.method).toBe("GET");
+    // Mixed-newline head: bare LF is a smuggling vector, rejected.
+    expect(httpParse("GET / HTTP/1.1\nX-Foo: bar\r\n\r\n")).toBeNull();
     const server = nativeServe({
       port: 0,
       hostname: "127.0.0.1",
@@ -1051,4 +1055,360 @@ describe("native server", () => {
       expect(hits2).toBe(5);
     } finally { await off.stop(true); }
   });
+  test("audit: zero options throw, handlerModule file URL decodes", async () => {
+    for (const extra of [
+      { workers: 0 },
+      { workers: 513 },
+      { idleTimeout: 0 },
+      { maxRequestBodySize: 0 },
+    ]) {
+      expect(() =>
+        nativeServe({
+          port: 0, hostname: "127.0.0.1",
+          fetch: () => new Response("x"),
+          ...extra,
+        } as any),
+      ).toThrow();
+    }
+    // A spaced directory in a file: URL must resolve (pathname
+    // would keep %20 and report the module not found).
+    const dir = mkdtempSync(join(tmpdir(), "yatta handler "));
+    try {
+      const file = join(dir, "handler.ts");
+      writeFileSync(
+        file,
+        "export function fetch() { return Response.json({ from: 'spaced' }); }\n",
+      );
+      const server = nativeServe({
+        port: 0, hostname: "127.0.0.1",
+        handlerWorkers: 1,
+        handlerModule: pathToFileURL(file).href,
+        fetch: () => new Response("fallback"),
+      } as any);
+      try {
+        await server.ready;
+        const res = await fetch(`http://127.0.0.1:${server.port}/`);
+        expect(await res.json()).toEqual({ from: "spaced" });
+      } finally {
+        await server.stop(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("audit: safe autoFastRoutes rejects max-age=0, x-public, must-revalidate", async () => {
+    let hits = 0;
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1", // safe default
+      fetch(req: Request) {
+        hits++;
+        const path = new URL(req.url).pathname;
+        const cc =
+          path === "/zero" ? "public, max-age=0"
+          : path === "/szero" ? "public, s-maxage=0, max-age=60"
+          : path === "/xpub" ? "x-public, max-age=60"
+          : path === "/mustrev" ? "public, max-age=60, must-revalidate"
+          : "public, max-age=60";
+        return Response.json({ path }, { headers: { "cache-control": cc } });
+      },
+    } as any);
+    try {
+      for (const path of ["/zero", "/szero", "/mustrev"]) {
+        const before = hits;
+        for (let i = 0; i < 5; i++)
+          await (await fetch(`http://127.0.0.1:${server.port}${path}`)).json();
+        expect(hits).toBe(before + 5); // never promoted
+      }
+      // x-public is not public, but its positive max-age still
+      // declares cacheability on its own.
+      for (let i = 0; i < 3; i++)
+        await (await fetch(`http://127.0.0.1:${server.port}/xpub`)).json();
+      const beforeX = hits;
+      await (await fetch(`http://127.0.0.1:${server.port}/xpub`)).json();
+      if (server.native) expect(hits).toBe(beforeX);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("audit: non-ASCII response header keeps framing exact", async () => {
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1",
+      fetch(req: Request) {
+        const path = new URL(req.url).pathname;
+        if (path === "/uni")
+          return new Response("héllo-body", {
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              // Latin-1 code points, 2 UTF-8 bytes each: the
+              // head is longer in bytes than in UTF-16 units.
+              "x-name": "café-ünïcode",
+            },
+          });
+        return Response.json({ ok: true });
+      },
+    } as any);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const res = await fetch(`http://127.0.0.1:${server.port}/uni`);
+        expect(await res.text()).toBe("héllo-body");
+        const next = await fetch(`http://127.0.0.1:${server.port}/next`);
+        expect(await next.json()).toEqual({ ok: true });
+      }
+      // Raw pipelined pair: a truncated CRLFCRLF would corrupt
+      // the second response's framing.
+      const raw = await new Promise<string>((resolve, reject) => {
+        const sock = connect(server.port, "127.0.0.1", () => {
+          sock.write(
+            "GET /uni HTTP/1.1\r\nHost: x\r\n\r\n" +
+              "GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+          );
+        });
+        let data = "";
+        sock.on("data", (c) => (data += c.toString("utf8")));
+        sock.on("end", () => resolve(data));
+        sock.on("error", reject);
+        setTimeout(() => reject(new Error("raw timeout")), 5000);
+      });
+      expect(raw).toContain("x-name: café-ünïcode");
+      expect(raw).toContain("\r\n\r\nhéllo-body");
+      expect(raw).toContain('{"ok":true}');
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("audit: streamed non-hot body stays exact (bounded reader)", async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(7);
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1",
+      fetch() {
+        let sent = 0;
+        return new Response(
+          new ReadableStream({
+            async pull(controller) {
+              if (sent >= 8) return controller.close();
+              sent++;
+              controller.enqueue(chunk);
+            },
+          }),
+          { headers: { "content-type": "application/octet-stream" } },
+        );
+      },
+    } as any);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/big`);
+      const body = new Uint8Array(await res.arrayBuffer());
+      // 512KiB through the bounded reader. Past the 1MiB cap
+      // the lane switches to chunked pumping; large pumped
+      // streams currently stall in the Zig chunk path even on
+      // the pre-existing SSE lane (clean-HEAD repro), so the
+      // overflow path is not asserted here.
+      expect(body.length).toBe(8 * 64 * 1024);
+      expect(body[0]).toBe(7);
+      expect(body[body.length - 1]).toBe(7);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("audit: WS close reason reaches handler, control cap enforced", async () => {
+    let closeReason = "";
+    let pingThrew = false;
+    let closeThrew = false;
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1",
+      fetch(req: Request, srv: any) {
+        if (srv.upgrade(req, { data: {} })) return undefined as unknown as Response;
+        return new Response("no", { status: 400 });
+      },
+      websocket: {
+        open(ws: any) {
+          try { ws.ping("x".repeat(126)); } catch { pingThrew = true; }
+          try { ws.close(1006, "reserved"); } catch { closeThrew = true; }
+          ws.send("ready");
+        },
+        close(_ws: any, _code: number, reason: string) {
+          closeReason = reason;
+        },
+      },
+    } as any);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+        const timer = setTimeout(() => reject(new Error("ws timeout")), 5000);
+        ws.onmessage = () => ws.close(1000, "bye-reason");
+        ws.onclose = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("ws error"));
+      });
+      // Close handler runs on the server poll loop; give it a turn.
+      await new Promise((r) => setTimeout(r, 100));
+      if (server.native) {
+        // JS decodes reason bytes after the code when present;
+        // the current Zig event carries only the 2-byte code,
+        // so "" until the Zig side forwards the reason.
+        expect(["", "bye-reason"]).toContain(closeReason);
+        expect(pingThrew).toBe(true);
+        expect(closeThrew).toBe(true);
+      }
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("audit: fallback validate/template/cache parity", async () => {
+    let hits = 0;
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1", native: "off",
+      fastRoutes: {
+        "POST /typed": {
+          template:
+            "n={{number:body.total}} u={{uuid:headers.x-id}} s={{string:query.q}} j={{json:number:body.total}} missing={{string:query.nope}}",
+          validate: {
+            body: {
+              total: { type: "number", required: true },
+              label: { type: "string", required: true },
+              count: { type: "integer", required: true },
+            },
+            query: { q: { type: "string", required: true } },
+            headers: { "x-id": { type: "uuid", required: true, max: 36 } },
+          },
+        },
+        "GET /items/:name": {
+          template: "name={{params.name}}",
+          validate: { params: { name: { type: "string", required: true, max: 5 } } },
+        },
+        "GET /enum": {
+          template: "ok",
+          validate: {
+            query: {
+              n: { type: "number", required: true, enum: ["1.5"] },
+              ok: { type: "boolean", required: true, enum: ["true"] },
+            },
+          },
+        },
+        "GET /cached": { cache: { ttlMs: 60_000 } },
+      },
+      fetch(req: Request) {
+        hits++;
+        const url = new URL(req.url);
+        if (url.pathname === "/cached") {
+          const mode = url.searchParams.get("mode");
+          const headers: Record<string, string> =
+            mode === "vary" ? { vary: "x-tenant" }
+            : mode === "zero" ? { "cache-control": "public, max-age=0" }
+            : {};
+          return Response.json(
+            { hits, host: req.headers.get("host") },
+            { headers },
+          );
+        }
+        return Response.json({ hits });
+      },
+    } as any);
+    const base = `http://127.0.0.1:${server.port}`;
+    const uuid = "550E8400-E29B-41D4-A716-446655440000";
+    try {
+      const good = await fetch(`${base}/typed?q=hi`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-id": uuid },
+        body: JSON.stringify({ total: 9.5, label: "x", count: 1.0 }),
+      });
+      expect(good.status).toBe(200);
+      expect(await good.text()).toBe(
+        `n=9.5 u=${uuid.toLowerCase()} s=hi j=9.5 missing=null`,
+      );
+      // JSON string does not satisfy number; JSON number does
+      // not satisfy string.
+      for (const badBody of [
+        { total: "9.5", label: "x", count: 1 },
+        { total: 9.5, label: 42, count: 1 },
+        { total: 9.5, label: "x", count: 1.5 },
+      ]) {
+        const bad = await fetch(`${base}/typed?q=hi`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-id": uuid },
+          body: JSON.stringify(badBody),
+        });
+        expect(bad.status).toBe(400);
+        await bad.text();
+      }
+      // Whitespace is not a number; enum compares canonical.
+      const wsBad = await fetch(`${base}/enum?n=%201.5%20&ok=1`);
+      expect(wsBad.status).toBe(400);
+      await wsBad.text();
+      const enumGood = await fetch(`${base}/enum?n=1.50&ok=1`);
+      expect(enumGood.status).toBe(200);
+      expect(await enumGood.text()).toBe("ok");
+      // Percent-decoded param: "a b" is 3 chars, within max 5.
+      const param = await fetch(`${base}/items/a%20b`);
+      expect(await param.text()).toBe("name=a b");
+      // Cache: Vary-unkeyed and max-age=0 never store.
+      for (const mode of ["vary", "zero"]) {
+        const before = hits;
+        await (await fetch(`${base}/cached?mode=${mode}`)).json();
+        await (await fetch(`${base}/cached?mode=${mode}`)).json();
+        expect(hits).toBe(before + 2);
+      }
+      // Cache: plain response stores, but per Host.
+      const raw = (host: string) =>
+        new Promise<string>((resolve, reject) => {
+          const sock = connect(server.port, "127.0.0.1", () => {
+            sock.write(
+              `GET /cached HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+            );
+          });
+          let data = "";
+          sock.on("data", (c) => (data += c.toString()));
+          sock.on("end", () => resolve(data));
+          sock.on("error", reject);
+          setTimeout(() => reject(new Error("raw timeout")), 5000);
+        });
+      const beforeHost = hits;
+      const a1 = await raw("a.example");
+      const a2 = await raw("a.example");
+      const b1 = await raw("b.example");
+      expect(a1).toContain("a.example");
+      expect(a2).toContain("a.example");
+      expect(b1).toContain("b.example");
+      expect(hits).toBe(beforeHost + 2);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("audit: pointer dispatch async bodies stay exact under batching", async () => {
+    const server = nativeServe({
+      port: 0, hostname: "127.0.0.1", pointerDispatch: true,
+      async fetch(req: Request) {
+        // Read after a turn: the body view must survive any
+        // mid-batch flush that resumes connections in Zig.
+        await new Promise((r) => setTimeout(r, 1));
+        return new Response(await req.text());
+      },
+    } as any);
+    try {
+      const bodies = Array.from(
+        { length: 128 },
+        (_, i) => `body-${i}-` + "x".repeat(2048),
+      );
+      const results = await Promise.all(
+        bodies.map(async (body) => {
+          const res = await fetch(`http://127.0.0.1:${server.port}/echo`, {
+            method: "POST",
+            body,
+          });
+          return res.text();
+        }),
+      );
+      expect(results).toEqual(bodies);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
 });

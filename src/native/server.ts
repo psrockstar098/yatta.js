@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { zigServerSymbols } from "./index";
 
 export type FastRouteFieldType =
@@ -78,8 +78,12 @@ export interface FastRouteResponse {
    * without JS. Key may be a pattern: "GET /users/:id" or
    * "GET /files/*". Placeholders: {{params.id}} {{query.q}}
    * {{headers.x-name}} {{body}} {{method}} {{path}}; prefix
-   * {{json:params.id}} for JSON-string escaping. Content-Type
-   * defaults to application/json when the template starts with {.
+   * {{json:params.id}} for JSON-string escaping. Typed prefixes
+   * {{number:params.id}} {{integer:query.n}} {{boolean:query.ok}}
+   * {{uuid:headers.x}} {{string:query.s}} (also {{number:body.x}})
+   * render the canonical value or null; json: composes, e.g.
+   * {{json:number:params.id}}. Content-Type defaults to
+   * application/json when the template starts with {.
    */
   template?: string;
   /**
@@ -258,6 +262,15 @@ interface AutoObserveCtx {
   key: string; // "GET /path"
 }
 
+/** Raw response head split around the content-length digits,
+ *  pre-encoded: preBytes + digits + postBytes is the full head. */
+interface RawHeadParts {
+  pre: string;
+  post: string;
+  preBytes: Uint8Array;
+  postBytes: Uint8Array;
+}
+
 const encoder = new TextEncoder();
 function internMethod(buf: Uint8Array, off: number, len: number): string {
   if (len === 3 && buf[off] === 71 && buf[off + 1] === 69 && buf[off + 2] === 84) return "GET";
@@ -280,6 +293,41 @@ const EMPTY_BODY = new Uint8Array(0);
  *  last-seen slot or be replayable from a cache entry. */
 function hasSetCookieHead(head: string): boolean {
   return head.toLowerCase().includes("set-cookie:");
+}
+
+/** Cache-Control directives as exact tokens (name -> value, ""
+ *  for valueless): "x-public" is not public, "publicx" is not
+ *  public, and a quoted/embedded "max-age=0" inside another
+ *  directive's value is not a freshness lifetime. Duplicate
+ *  max-age/s-maxage keep the smallest (most conservative). */
+function parseCacheControl(value: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const part of value.split(",")) {
+    const eq = part.indexOf("=");
+    const name = (eq < 0 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (!name) continue;
+    let v = eq < 0 ? "" : part.slice(eq + 1).trim();
+    if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1);
+    const prev = out.get(name);
+    if (prev === undefined) out.set(name, v);
+    else if (
+      (name === "max-age" || name === "s-maxage") &&
+      /^\d+$/.test(prev) && /^\d+$/.test(v) && Number(v) < Number(prev)
+    )
+      out.set(name, v);
+  }
+  return out;
+}
+
+/** All Cache-Control header lines of a response head, joined. */
+function cacheControlFromHead(head: string): string {
+  const values: string[] = [];
+  for (const line of head.split("\r\n")) {
+    const colon = line.indexOf(":");
+    if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === "cache-control")
+      values.push(line.slice(colon + 1).trim());
+  }
+  return values.join(",");
 }
 
 /** Host header token safe to splice into req.url: no userinfo
@@ -572,7 +620,11 @@ export class NativeServerImpl implements NativeServer {
   // count at [0..4], records after): no per-response allocation
   // and no copy on flush. Flushed synchronously over FFI, then
   // reset; async completions append between flushes.
-  private respBuf = new Uint8Array(32 * 1024);
+  // 256KiB: at 32KiB a dispatch batch of small responses filled
+  // the buffer mid-batch and forced a flush (which, on the
+  // pointer lane, resumes connections and overwrites the conn
+  // buffers unread request bodies still view) every ~200 items.
+  private respBuf = new Uint8Array(256 * 1024);
   private resp32 = new Uint32Array(this.respBuf.buffer);
   private respLen = 4;
   private respCount = 0;
@@ -696,10 +748,27 @@ export class NativeServerImpl implements NativeServer {
   publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number {
     if (this.opts._workerLane)
       throw new Error("publish is not supported in handlerWorkers mode");
+    return this.publishEncoded(topic, data, null);
+  }
+
+  /** Encode once, fan out to every subscriber: ws.send(data)
+   *  per subscriber re-encoded the same string per socket. */
+  private publishEncoded(
+    topic: string,
+    data: string | ArrayBufferView | ArrayBuffer,
+    exclude: NativeWebSocketImpl | null,
+  ): number {
     const subs = this.topics.get(topic);
     if (!subs) return 0;
+    const opcode = typeof data === "string" ? 1 : 2;
+    const bytes =
+      typeof data === "string"
+        ? encoder.encode(data)
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : new Uint8Array(data);
     let sent = 0;
-    for (const ws of subs) sent += ws.send(data as any);
+    for (const ws of subs) if (ws !== exclude) sent += ws.sendEncoded(opcode, bytes);
     return sent;
   }
 
@@ -784,7 +853,21 @@ export class NativeServerImpl implements NativeServer {
   }
   wsClose(id: bigint, code: number, reason: string): void {
     if (!this.running) return;
-    const r = encoder.encode(reason);
+    // Control-frame payload cap is 125 bytes; the 2-byte code
+    // leaves 123 for the reason. Truncate on a code-point
+    // boundary instead of handing Zig an over-cap frame.
+    let r = encoder.encode(reason);
+    if (r.length > 123) {
+      let kept = "";
+      let keptBytes = 0;
+      for (const ch of reason) {
+        const n = encoder.encode(ch).length;
+        if (keptBytes + n > 123) break;
+        kept += ch;
+        keptBytes += n;
+      }
+      r = encoder.encode(kept);
+    }
     this.lib.yatta_server_ws_close(this.handle, id, code, r, BigInt(r.length));
   }
   topicJoin(topic: string, ws: NativeWebSocketImpl): void {
@@ -797,11 +880,7 @@ export class NativeServerImpl implements NativeServer {
     if (set) { set.delete(ws); if (set.size === 0) this.topics.delete(topic); }
   }
   topicPublish(topic: string, data: any, exclude: NativeWebSocketImpl): number {
-    const subs = this.topics.get(topic);
-    if (!subs) return 0;
-    let sent = 0;
-    for (const ws of subs) if (ws !== exclude) sent += ws.send(data);
-    return sent;
+    return this.publishEncoded(topic, data, exclude);
   }
 
   private lastActivityMs = 0;
@@ -898,8 +977,8 @@ export class NativeServerImpl implements NativeServer {
           this.lastUrl = "";
           if (this.pollBuf.length > 32768) { this.pollBuf = new Uint8Array(32768); this.pollCap = 32768n; }
           if (this.respCount > 0) this.flushResponses();
-          if (this.respBuf.length > 32768) {
-            this.respBuf = new Uint8Array(32768);
+          if (this.respBuf.length > 256 * 1024) {
+            this.respBuf = new Uint8Array(256 * 1024);
             this.resp32 = new Uint32Array(this.respBuf.buffer);
             this.respLen = 4;
           }
@@ -1005,6 +1084,15 @@ export class NativeServerImpl implements NativeServer {
         const peer = flags & 16 ? prevPeer : this.decodeCached(buf.subarray(cOff, cOff + cLen), "peer");
         prevTarget = target;
         prevPeer = peer;
+        if ((flags & 4) && !prevParsed) {
+          // Dedupe says "same head as previous item" but that
+          // item threw before returning its parse (or the batch
+          // opened deduped): the head bytes are not in this
+          // batch, so serving with an older item's headers (or
+          // empty ones) would be wrong. 500 this item; a later
+          // non-deduped item re-establishes prevParsed.
+          try { this.queueResponse(u32[w+1]!, u32[w+2]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
+        } else {
         try { prevParsed = this.handleHttp(
           u32[w + 1]!,
           u32[w + 2]!,
@@ -1015,7 +1103,14 @@ export class NativeServerImpl implements NativeServer {
           flags & 4 ? null : buf.subarray(headOff, headOff + headLen),
           bodyLen > 0 ? buf.subarray(bodyOff, bodyOff + bodyLen) : EMPTY_BODY,
           flags & 4 ? prevParsed : null,
-        ); } catch (err) { logError("[native-server:dispatch]", err); try { this.queueResponse(u32[w+1]!, u32[w+2]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {} }
+        ); } catch (err) {
+          // A throw on a non-deduped head loses that head's
+          // parse: invalidate, or the next deduped item (same
+          // head as the thrower) inherits an older head.
+          if (!(flags & 4)) prevParsed = null;
+          logError("[native-server:dispatch]", err); try { this.queueResponse(u32[w+1]!, u32[w+2]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
+        }
+        }
       } else {
         const id = BigInt(u32[w + 1]!) + (BigInt(u32[w + 2]!) << 32n);
         this.handleWsEvent(kind, flags, id, buf.subarray(bodyOff, bodyOff + bodyLen));
@@ -1030,10 +1125,7 @@ export class NativeServerImpl implements NativeServer {
       // A throw mid-batch must not leave inDispatch stuck true
       // (async completions would stall forever) or unread
       // bodies pointing at overwritten poll/native memory.
-      for (const r of this.dispatchBodies) {
-        if (!r.bodyUsed) r._body = r._body.slice();
-      }
-      this.dispatchBodies.length = 0;
+      this.snapshotDispatchBodies();
       this.inDispatch = false;
     }
   }
@@ -1074,6 +1166,11 @@ export class NativeServerImpl implements NativeServer {
         const peer = flags & 16 ? prevPeer : this.decodeCached(sliceAt(off, 2), "peer");
         prevTarget = target;
         prevPeer = peer;
+        if ((flags & 4) && !prevParsed) {
+          // Same-head dedupe with no surviving parse (previous
+          // item threw): head bytes are not reachable here.
+          try { this.queueResponse(d32[off/4+2]!, d32[off/4+3]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
+        } else {
         try { prevParsed = this.handleHttp(
           d32[off / 4 + 2]!,
           d32[off / 4 + 3]!,
@@ -1084,7 +1181,11 @@ export class NativeServerImpl implements NativeServer {
           flags & 4 ? null : sliceAt(off, 3),
           sliceAt(off, 4),
           flags & 4 ? prevParsed : null,
-        ); } catch (err) { logError("[native-server:dispatch]", err); try { this.queueResponse(d32[off/4+2]!, d32[off/4+3]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {} }
+        ); } catch (err) {
+          if (!(flags & 4)) prevParsed = null;
+          logError("[native-server:dispatch]", err); try { this.queueResponse(d32[off/4+2]!, d32[off/4+3]!, 500, "content-type: text/plain", encoder.encode("server error"), 0); } catch {}
+        }
+        }
       } else {
         const id = BigInt(d32[off / 4 + 2]!) + (BigInt(d32[off / 4 + 3]!) << 32n);
         this.handleWsEvent(kind, flags, id, sliceAt(off, 4));
@@ -1094,10 +1195,7 @@ export class NativeServerImpl implements NativeServer {
       // A throw mid-batch must not leave inDispatch stuck true
       // (async completions would stall forever) or unread
       // bodies pointing at overwritten poll/native memory.
-      for (const r of this.dispatchBodies) {
-        if (!r.bodyUsed) r._body = r._body.slice();
-      }
-      this.dispatchBodies.length = 0;
+      this.snapshotDispatchBodies();
       this.inDispatch = false;
     }
   }
@@ -1142,9 +1240,10 @@ export class NativeServerImpl implements NativeServer {
         handlers?.message?.(ws, flags === 1 ? decoder.decode(body) : Buffer.from(body));
       } else if (kind === 3) {
         const code = body.length >= 2 ? (body[0]! << 8) | body[1]! : 1006;
+        const reason = body.length > 2 ? decoder.decode(body.subarray(2)) : "";
         this.sockets.delete(id);
         ws.markClosed();
-        handlers?.close?.(ws, code, "");
+        handlers?.close?.(ws, code, reason);
       } else if (kind === 4) {
         handlers?.ping?.(ws, Buffer.from(body));
       } else if (kind === 5) {
@@ -1329,10 +1428,15 @@ export class NativeServerImpl implements NativeServer {
   // cheaper than res.text() + peek + encodeInto (the promise and
   // the UTF-8 encode both vanish; string/JSON/binary bodies are
   // already bytes inside Bun). bytes() consumes the body, so the
-  // SSE exclusion is decided before calling it; a streamed
-  // non-SSE body buffers whole here exactly as the old text()
-  // lane did. Declared-length/stream-mark headers make hcount 2+,
-  // so those shapes never reach this lane.
+  // SSE exclusion is decided before calling it. Declared-length/
+  // stream-mark headers make hcount 2+, so those shapes never
+  // reach this lane. A user ReadableStream is indistinguishable
+  // from a string body before consuming it (both expose a
+  // ReadableStream .body, and bytes() locks it so it cannot be
+  // cancelled or capped afterwards): the hot shapes
+  // Response.json/text/echo produce keep the sync bytes() lane,
+  // every other single-header shape goes through a bounded
+  // reader that streams past 1MiB instead of buffering whole.
   private inlineFinish(idLo: number, idHi: number, res: Response, keepAlive: boolean, isHead = false, autoCtx: AutoObserveCtx | null = null): boolean {
     if (!this.rawOk || typeof (res as any).bytes !== "function") return false;
     // No-body statuses: never buffer a stream just to discard it.
@@ -1359,6 +1463,12 @@ export class NativeServerImpl implements NativeServer {
       }
     }
     const status = res.status;
+    const hotShape =
+      isHead || hcount === 0 || ct === "application/json" || ct === "text/plain;charset=utf-8";
+    if (!hotShape && res.body) {
+      this.inlineStreamCap(idLo, idHi, res, head, keepAlive, autoCtx);
+      return true;
+    }
     let peeked: any; try { peeked = (globalThis as any).Bun?.peek?.((res as any).bytes()); } catch { return false; }
     if (peeked instanceof Uint8Array) {
       this.queueResponseBytes(idLo, idHi, status, head, peeked, keepAlive, isHead, autoCtx);
@@ -1381,6 +1491,67 @@ export class NativeServerImpl implements NativeServer {
     return true;
   }
 
+  /** Bounded body read for non-hot inline shapes: accumulate
+   *  up to 1MiB (then queue as one buffered response, exactly
+   *  like bytes()); past the cap, queue a stream-start and pump
+   *  the buffered prefix + remainder chunked, so an unbounded
+   *  or infinite stream never buffers whole in JS. */
+  private inlineStreamCap(
+    idLo: number,
+    idHi: number,
+    res: Response,
+    head: string,
+    keepAlive: boolean,
+    autoCtx: AutoObserveCtx | null,
+  ): void {
+    const status = res.status;
+    const reader = res.body!.getReader();
+    this.asyncPending++;
+    void (async () => {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.length === 0) continue;
+          chunks.push(value);
+          total += value.length;
+          if (total > 1024 * 1024) {
+            this.queueResponse(idLo, idHi, status, head, new Uint8Array(0), 1);
+            void this.pumpStream(
+              BigInt(idLo) + (BigInt(idHi) << 32n),
+              reader,
+              false,
+              chunks,
+            );
+            return;
+          }
+        }
+        const body =
+          chunks.length === 1
+            ? chunks[0]!
+            : (() => {
+                const out = new Uint8Array(total);
+                let off = 0;
+                for (const chunk of chunks) {
+                  out.set(chunk, off);
+                  off += chunk.length;
+                }
+                return out;
+              })();
+        this.queueResponseBytes(idLo, idHi, status, head, body, keepAlive, false, autoCtx);
+      } catch (err) {
+        logError("[native-server:body]", err);
+        try {
+          this.queueResponse(idLo, idHi, 500, "content-type: text/plain", encoder.encode("server error"), 0);
+        } catch {}
+      } finally {
+        this.asyncPending--;
+      }
+    })();
+  }
+
   // Raw prebuilt head+body from already-encoded body bytes: two
   // native copies into respBuf, no encode, no head build. The
   // full head (with exact content-length) is cached last-seen;
@@ -1398,8 +1569,8 @@ export class NativeServerImpl implements NativeServer {
   // so the common path skips the template-string cache key and
   // the Map hash. Set-Cookie heads are never retained here or in
   // rawHeadCache (encoded fresh per response).
-  private lastRawParts: { status: number; head: string; keepAlive: boolean; parts: { pre: string; post: string } } | null = null;
-  private rawHeadParts(status: number, head: string, keepAlive: boolean): { pre: string; post: string } {
+  private lastRawParts: { status: number; head: string; keepAlive: boolean; parts: RawHeadParts } | null = null;
+  private rawHeadParts(status: number, head: string, keepAlive: boolean): RawHeadParts {
     const last = this.lastRawParts;
     if (last && last.status === status && last.head === head && last.keepAlive === keepAlive)
       return last.parts;
@@ -1413,10 +1584,14 @@ export class NativeServerImpl implements NativeServer {
         : status === 304 ? "Not Modified" : status === 400 ? "Bad Request"
         : status === 401 ? "Unauthorized" : status === 403 ? "Forbidden"
         : status === 404 ? "Not Found" : status === 500 ? "Internal Server Error" : "";
-      parts = {
-        pre: `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `,
-        post: `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`,
-      };
+      const pre = `HTTP/1.1 ${status} ${reason}\r\n${head ? head + "\r\n" : ""}content-length: `;
+      const post = `\r\nconnection: ${keepAlive ? "keep-alive" : "close"}\r\nserver: yatta-native\r\n\r\n`;
+      // Pre-encoded once per cached head: the miss path writes
+      // pre + digits + post straight into respBuf. Byte lengths
+      // (not UTF-16 .length) size the head — a non-ASCII header
+      // value encodes longer than it counts, and sizing by
+      // .length truncated the trailing CRLFCRLF.
+      parts = { pre, post, preBytes: encoder.encode(pre), postBytes: encoder.encode(post) };
       if (cacheable && this.rawHeadCache.size < 128) this.rawHeadCache.set(cacheKey, parts);
     }
     if (cacheable) this.lastRawParts = { status, head, keepAlive, parts };
@@ -1465,17 +1640,16 @@ export class NativeServerImpl implements NativeServer {
         return;
       }
     }
-    let headBytes: Uint8Array;
     const last = this.lastRawHead;
-    if (cacheable && last && last.status === status && last.head === head && last.keepAlive === keepAlive && last.bodyLen === body.length) {
-      headBytes = last.bytes;
-    } else {
-      const parts = this.rawHeadParts(status, head, keepAlive);
-      headBytes = encoder.encode(parts.pre + body.length + parts.post);
-      if (cacheable)
-        this.lastRawHead = { status, head, keepAlive, bodyLen: body.length, bytes: headBytes };
-    }
-    const recLen = 20 + headBytes.length + wireBody.length;
+    const lastHit =
+      cacheable && last && last.status === status && last.head === head && last.keepAlive === keepAlive && last.bodyLen === body.length
+        ? last.bytes
+        : null;
+    const parts = lastHit ? null : this.rawHeadParts(status, head, keepAlive);
+    const headLen = lastHit
+      ? lastHit.length
+      : parts!.preBytes.length + String(body.length).length + parts!.postBytes.length;
+    const recLen = 20 + headLen + wireBody.length;
     if (this.respLen + recLen + 3 > this.respBuf.length) {
       if (this.respCount > 0) this.flushResponses();
       if (4 + recLen + 3 > this.respBuf.length) {
@@ -1489,9 +1663,20 @@ export class NativeServerImpl implements NativeServer {
     const r32 = this.resp32; const w = off >> 2;
     r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
-    r32[w + 4] = headBytes.length + wireBody.length;
-    this.respBuf.set(headBytes, off + 20);
-    if (wireBody.length > 0) this.respBuf.set(wireBody, off + 20 + headBytes.length);
+    r32[w + 4] = headLen + wireBody.length;
+    if (lastHit) {
+      this.respBuf.set(lastHit, off + 20);
+    } else {
+      this.respBuf.set(parts!.preBytes, off + 20);
+      encoder.encodeInto(String(body.length), this.respBuf.subarray(off + 20 + parts!.preBytes.length));
+      this.respBuf.set(parts!.postBytes, off + 20 + headLen - parts!.postBytes.length);
+      if (cacheable)
+        this.lastRawHead = {
+          status, head, keepAlive, bodyLen: body.length,
+          bytes: this.respBuf.slice(off + 20, off + 20 + headLen),
+        };
+    }
+    if (wireBody.length > 0) this.respBuf.set(wireBody, off + 20 + headLen);
     this.respLen = (off + recLen + 3) & ~3;
     if (cacheable && !isHead && body.length <= 256) {
       // Adaptive backoff: unique small JSON ({"id":n}) otherwise
@@ -1655,8 +1840,8 @@ export class NativeServerImpl implements NativeServer {
   ): void {
     if (declared > 0 && this.rawOk) {
       const parts = this.rawHeadParts(status, head, keepAlive);
-      const headBytes = encoder.encode(parts.pre + declared + parts.post);
-      const recLen = 20 + headBytes.length;
+      const headLen = parts.preBytes.length + String(declared).length + parts.postBytes.length;
+      const recLen = 20 + headLen;
       if (this.respLen + recLen + 3 > this.respBuf.length) {
         if (this.respCount > 0) this.flushResponses();
         if (4 + recLen + 3 > this.respBuf.length) {
@@ -1670,8 +1855,10 @@ export class NativeServerImpl implements NativeServer {
       const r32 = this.resp32; const w = off >> 2;
       r32[w] = idLo; r32[w + 1] = idHi;
       r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
-      r32[w + 4] = headBytes.length;
-      this.respBuf.set(headBytes, off + 20);
+      r32[w + 4] = headLen;
+      this.respBuf.set(parts.preBytes, off + 20);
+      encoder.encodeInto(String(declared), this.respBuf.subarray(off + 20 + parts.preBytes.length));
+      this.respBuf.set(parts.postBytes, off + 20 + headLen - parts.postBytes.length);
       this.respLen = (off + recLen + 3) & ~3;
       this.respCount += 1;
       this.afterQueue();
@@ -1799,6 +1986,7 @@ export class NativeServerImpl implements NativeServer {
     id: bigint,
     reader: ReadableStreamDefaultReader<Uint8Array>,
     suppressBody = false,
+    prefix: Uint8Array[] = [],
   ): Promise<void> {
     if (suppressBody) {
       // HEAD/no-body: cancel instead of pumping chunks the
@@ -1806,27 +1994,38 @@ export class NativeServerImpl implements NativeServer {
       try { await reader.cancel(); } catch {}
       return;
     }
+    // One chunk to Zig; false = terminal (client gone), stop.
+    const sendValue = async (value: Uint8Array): Promise<boolean> => {
+      // Split oversized chunks (Zig caps at 16MiB; a bigger
+      // chunk would -4 forever) and stop on terminal rc
+      // (-2 client gone / -3): reading an infinite generator
+      // for a dead client leaks forever.
+      for (let o = 0; o < value.length; o += 1048576) {
+        const part = value.subarray(o, Math.min(value.length, o + 1048576));
+        let rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
+        let wait = 1;
+        while (this.running && rc === -4) {
+          await new Promise((r) => setTimeout(r, wait));
+          wait = Math.min(wait * 2, 50);
+          rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
+        }
+        if (rc !== 0) {
+          try { await reader.cancel(); } catch {}
+          return false;
+        }
+      }
+      return true;
+    };
     try {
+      // Buffered prefix (inlineStreamCap overflow) first, then
+      // the live reader, through the same chunk path.
+      for (const chunk of prefix) {
+        if (chunk.length > 0 && !(await sendValue(chunk))) return;
+      }
       while (this.running) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value && value.length > 0) {
-          // Split oversized chunks (Zig caps at 16MiB; a bigger
-          // chunk would -4 forever) and stop on terminal rc
-          // (-2 client gone / -3): reading an infinite generator
-          // for a dead client leaks forever.
-          for (let o = 0; o < value.length; o += 1048576) {
-            const part = value.subarray(o, Math.min(value.length, o + 1048576));
-            let rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
-            let wait = 1;
-            while (this.running && rc === -4) {
-              await new Promise((r) => setTimeout(r, wait));
-              wait = Math.min(wait * 2, 50);
-              rc = this.lib.yatta_server_chunk(this.handle, id, part, BigInt(part.length), 0);
-            }
-            if (rc !== 0) { try { await reader.cancel(); } catch {} return; }
-          }
-        }
+        if (value && value.length > 0 && !(await sendValue(value))) return;
       }
     } catch {
       // Client gone or stream errored: end the body either way.
@@ -1867,8 +2066,8 @@ export class NativeServerImpl implements NativeServer {
     if (autoCtx && flags === 0) this.observeAuto(autoCtx, status, head, body);
   }
 
-  private rawHeadCache = new Map<string, { pre: string; post: string }>();
-  private lastRaw: { status: number; head: string; text: string; keepAlive: boolean; bytes: Uint8Array } | null = null;
+  private rawHeadCache = new Map<string, RawHeadParts>();
+  private lastRaw: { status: number; head: string; text: string; keepAlive: boolean; bytes: Uint8Array; bodyOff: number } | null = null;
   // Candidate text seen once: only a repeat pays the slice copy
   // that populates lastRaw (varied bodies never slice).
   private lastRawCandidate = "";
@@ -1904,8 +2103,11 @@ export class NativeServerImpl implements NativeServer {
       this.respLen = (bodyOff + written + 3) & ~3;
       this.respCount += 1;
       this.afterQueue();
-      if (autoCtx && status === 200 && text.length <= 65536)
-        this.observeAuto(autoCtx, status, head, encoder.encode(text));
+      // Body bytes are already in respBuf: observe that slice
+      // instead of re-encoding the text a second time, and skip
+      // heads safe mode already rejected.
+      if (autoCtx && status === 200 && text.length <= 65536 && !this.autoHeadRejected(autoCtx, head))
+        this.observeAuto(autoCtx, status, head, this.respBuf.subarray(bodyOff, bodyOff + written));
       return;
     }
     // Repeated identical response (health/JSON fleets): copy the
@@ -1932,8 +2134,11 @@ export class NativeServerImpl implements NativeServer {
       this.respLen = (off2 + 20 + last.bytes.length + 3) & ~3;
       this.respCount += 1;
       this.afterQueue();
-      if (autoCtx && status === 200 && text.length <= 65536)
-        this.observeAuto(autoCtx, status, head, encoder.encode(text));
+      if (autoCtx && status === 200 && text.length <= 65536 && !this.autoHeadRejected(autoCtx, head))
+        this.observeAuto(
+          autoCtx, status, head,
+          this.respBuf.subarray(off2 + 20 + last.bodyOff, off2 + 20 + last.bytes.length),
+        );
       return;
     }
     // Prebuild the full HTTP response (head+body contiguous) so
@@ -1945,7 +2150,10 @@ export class NativeServerImpl implements NativeServer {
     // shifts the body by the digit difference only.
     const parts = this.rawHeadParts(status, head, keepAlive);
     const digits = (v: number) => v < 10 ? 1 : v < 100 ? 2 : v < 1000 ? 3 : v < 10000 ? 4 : v < 100000 ? 5 : v < 1000000 ? 6 : 7;
-    const guessHeadLen = parts.pre.length + digits(text.length) + parts.post.length;
+    // Byte lengths, not UTF-16 .length: a non-ASCII header value
+    // encodes longer than it counts, and sizing the head by
+    // .length truncated the trailing CRLFCRLF into the body.
+    const guessHeadLen = parts.preBytes.length + digits(text.length) + parts.postBytes.length;
     const maxBody = text.length * 3;
     const recMax = 20 + guessHeadLen + 8 + maxBody;
     if (this.respLen + recMax + 3 > this.respBuf.length) {
@@ -1963,14 +2171,15 @@ export class NativeServerImpl implements NativeServer {
       text,
       this.respBuf.subarray(bodyOff, bodyOff + maxBody),
     );
-    const headText = parts.pre + written + parts.post;
-    const headLen = headText.length; // ASCII head: bytes == chars
+    const headLen = parts.preBytes.length + digits(written) + parts.postBytes.length;
     if (headLen !== guessHeadLen) {
       const newBodyOff = off + 20 + headLen;
       this.respBuf.copyWithin(newBodyOff, bodyOff, bodyOff + written);
       bodyOff = newBodyOff;
     }
-    encoder.encodeInto(headText, this.respBuf.subarray(off + 20, bodyOff));
+    this.respBuf.set(parts.preBytes, off + 20);
+    encoder.encodeInto(String(written), this.respBuf.subarray(off + 20 + parts.preBytes.length, bodyOff));
+    this.respBuf.set(parts.postBytes, bodyOff - parts.postBytes.length);
     const r32 = this.resp32; const w = off >> 2;
     r32[w] = idLo; r32[w + 1] = idHi;
     r32[w + 2] = status | (16 << 16); r32[w + 3] = 0;
@@ -1981,14 +2190,15 @@ export class NativeServerImpl implements NativeServer {
       this.lastRaw = {
         status, head, text, keepAlive,
         bytes: this.respBuf.slice(off + 20, bodyOff + written),
+        bodyOff: bodyOff - (off + 20),
       };
     } else if (cacheable && !isHead) {
       this.lastRawCandidate = text;
     }
     this.respCount += 1;
     this.afterQueue();
-    if (autoCtx && status === 200 && text.length <= 65536)
-      this.observeAuto(autoCtx, status, head, encoder.encode(text));
+    if (autoCtx && status === 200 && text.length <= 65536 && !this.autoHeadRejected(autoCtx, head))
+      this.observeAuto(autoCtx, status, head, this.respBuf.subarray(bodyOff, bodyOff + written));
   }
 
   // -- autoFastRoutes --
@@ -2040,32 +2250,72 @@ export class NativeServerImpl implements NativeServer {
    *  fastRoutes) for ttlMs. Called synchronously from the
    *  queue choke points after the response is queued, so the
    *  promoting response itself is never delayed or altered. */
+  /** Safe-mode negative cache probe for queue choke points:
+   *  lets callers skip observeAuto (and any body encode for it)
+   *  when this exact head was already rejected for the route. */
+  private autoHeadRejected(ctx: AutoObserveCtx, head: string): boolean {
+    return !!this.autoCfg?.safe && this.autoRejected.get(ctx.key) === head;
+  }
+
   private observeAuto(ctx: AutoObserveCtx, status: number, head: string, body: Uint8Array): void {
     const cfg = this.autoCfg;
     if (!cfg || this.autoInstalling || !this.running || this.stopping) return;
     if (status !== 200 || body.length > 65536 || head.length > 8192) return;
     // Negative cache: same route + same head already rejected
-    // by safe mode as undeclared-cacheable — skip all scanning.
-    if (cfg.safe && this.autoRejected.get(ctx.key) === head) return;
+    // by safe mode — skip all scanning.
+    if (this.autoHeadRejected(ctx, head)) return;
+    const reject = (): void => {
+      if (!cfg.safe) return;
+      if (this.autoRejected.size >= 4096) this.autoRejected.clear();
+      this.autoRejected.set(ctx.key, head);
+    };
     const lower = head.toLowerCase();
+    // Exact Cache-Control tokens, not substrings: "x-public"
+    // never declared anything, and "private" inside another
+    // directive's value is not a directive.
+    const cc = parseCacheControl(cacheControlFromHead(head));
     if (
       lower.includes("set-cookie:") ||
-      lower.includes("text/event-stream") ||
-      /(?:^|\r\n)cache-control:[^\r\n]*(?:private|no-store|no-cache)/.test(lower) ||
+      /(?:^|\r\n)content-type:[^\r\n]*text\/event-stream/.test(lower) ||
+      cc.has("private") || cc.has("no-store") || cc.has("no-cache") ||
       /(?:^|\r\n)vary:/.test(lower)
-    )
+    ) {
+      reject();
       return;
+    }
     // Safe default: the handler must have declared the response
     // cacheable. Promotion TTL never exceeds the declared
     // max-age/s-maxage (capped at cfg.ttlMs).
     let ttlMs = cfg.ttlMs;
     if (cfg.safe) {
-      const cc = /(?:^|\r\n)cache-control:[^\r\n]*/.exec(lower)?.[0] ?? "";
-      const age = /(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(cc);
-      const declaredSec = age ? Number(age[1]) : 0;
-      if (!cc.includes("public") && declaredSec <= 0) {
-        if (this.autoRejected.size >= 4096) this.autoRejected.clear();
-        this.autoRejected.set(ctx.key, head);
+      // An explicit zero/invalid freshness lifetime is a
+      // declaration too — "public, max-age=0" must not promote
+      // for the default 60s, and neither may s-maxage=0 (this
+      // cache is shared). must-revalidate/proxy-revalidate
+      // forbid serving without revalidation once stale; a
+      // promoted route cannot revalidate, so never promote.
+      const ages: number[] = [];
+      for (const name of ["max-age", "s-maxage"] as const) {
+        const raw = cc.get(name);
+        if (raw === undefined) continue;
+        if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+          reject();
+          return;
+        }
+        ages.push(Number(raw));
+      }
+      if (cc.has("must-revalidate") || cc.has("proxy-revalidate")) {
+        reject();
+        return;
+      }
+      // s-maxage governs shared caches when both are present.
+      const declaredSec = cc.has("s-maxage")
+        ? Number(cc.get("s-maxage"))
+        : ages.length > 0
+          ? ages[0]!
+          : 0;
+      if (!cc.has("public") && declaredSec <= 0) {
+        reject();
         return;
       }
       if (declaredSec > 0) ttlMs = Math.min(ttlMs, declaredSec * 1000);
@@ -2107,6 +2357,9 @@ export class NativeServerImpl implements NativeServer {
     });
     this.autoPromotedBytes += bytes;
     this.autoCandidates.delete(ctx.key);
+    // Table reinstall is an FFI call into Zig mid-dispatch:
+    // unread bodies must not still view conn/poll memory.
+    if (this.dispatchBodies.length > 0) this.snapshotDispatchBodies();
     if (!this.reinstallAuto()) {
       // Table unchanged in Zig: roll back and require a fresh
       // run of identical responses before retrying.
@@ -2176,10 +2429,26 @@ export class NativeServerImpl implements NativeServer {
     }
   }
 
+  /** Copy unread request bodies out of dispatch-owned memory.
+   *  Serialized bodies view the poll buffer (overwritten by the
+   *  next poll); pointer-dispatch bodies view conn.rbuf in Zig,
+   *  which a mid-batch flushResponses() synchronously resumes —
+   *  the single-thread loop then processes the next request on
+   *  that conn (or destroys it) and overwrites/frees the bytes
+   *  an async handler has not read yet. Snapshot BEFORE any
+   *  flush, not just in dispatch's finally. */
+  private snapshotDispatchBodies(): void {
+    for (const r of this.dispatchBodies) {
+      if (!r.bodyUsed) r._body = r._body.slice();
+    }
+    this.dispatchBodies.length = 0;
+  }
+
   private respLenBig = 0n;
   private respLenBigFor = -1;
   private flushResponses(): void {
     this.flushScheduled = false;
+    if (this.dispatchBodies.length > 0) this.snapshotDispatchBodies();
     if (!this.running) {
       // Stale worker flush after stop must not answer a new
       // server that reused the registry slot (handles are also
@@ -2222,15 +2491,18 @@ class NativeWebSocketImpl implements NativeWebSocket {
     return this.sendBinary(data as ArrayBufferView);
   }
   sendText(data: string): number {
-    if (this.readyState !== 1) return 0;
-    return this.server.wsSend(this.id, 1, encoder.encode(data));
+    return this.sendEncoded(1, encoder.encode(data));
   }
   sendBinary(data: ArrayBufferView | ArrayBuffer): number {
-    if (this.readyState !== 1) return 0;
     const bytes = ArrayBuffer.isView(data)
       ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
       : new Uint8Array(data);
-    return this.server.wsSend(this.id, 2, bytes);
+    return this.sendEncoded(2, bytes);
+  }
+  /** Pre-encoded frame (publish fan-out encodes once). */
+  sendEncoded(opcode: number, bytes: Uint8Array): number {
+    if (this.readyState !== 1) return 0;
+    return this.server.wsSend(this.id, opcode, bytes);
   }
   publish(topic: string, data: string | ArrayBufferView | ArrayBuffer): number {
     return this.server.topicPublish(topic, data, this);
@@ -2249,22 +2521,31 @@ class NativeWebSocketImpl implements NativeWebSocket {
   }
   close(code = 1000, reason = ""): void {
     if (this.readyState !== 1) return;
+    // RFC 6455: 1000-1014 (except reserved 1004/1005/1006) and
+    // the 3000-4999 application range are sendable; anything
+    // else is a programming error, not a frame to emit.
+    const sendable =
+      (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) ||
+      (code >= 3000 && code <= 4999);
+    if (!sendable) throw new RangeError(`invalid WebSocket close code ${code}`);
     this.readyState = 2;
     this.server.wsClose(this.id, code, reason);
   }
   ping(data: string | Buffer = ""): void {
-    if (this.readyState !== 1) return;
-    const bytes = typeof data === "string"
-      ? encoder.encode(data)
-      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    this.server.wsSend(this.id, 9, bytes);
+    this.controlFrame(9, data);
   }
   pong(data: string | Buffer = ""): void {
+    this.controlFrame(10, data);
+  }
+  private controlFrame(opcode: number, data: string | Buffer): void {
     if (this.readyState !== 1) return;
     const bytes = typeof data === "string"
       ? encoder.encode(data)
       : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    this.server.wsSend(this.id, 10, bytes);
+    // Control frames cap at 125 payload bytes (RFC 6455 5.5).
+    if (bytes.length > 125)
+      throw new RangeError(`WebSocket control frame payload exceeds 125 bytes (${bytes.length})`);
+    this.server.wsSend(this.id, opcode, bytes);
   }
 }
 
@@ -2288,22 +2569,89 @@ const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 /** Canonical typed rendering for {{number:...}} etc: the parsed
  *  value in canonical form, or "null" when missing/invalid, so
  *  the surrounding JSON stays valid either way. */
-function canonicalTyped(kind: "number" | "integer" | "boolean", value: string): string {
-  const v = value.trim();
+function canonicalTyped(
+  kind: "string" | "number" | "integer" | "boolean" | "uuid",
+  value: string,
+): string {
+  // Strict, no trimming: " 1 " is not a number/integer/uuid/
+  // boolean on either lane (headers arrive OWS-trimmed already;
+  // query/params values are raw). String renders as-is.
+  if (kind === "string") return value;
+  if (kind === "uuid") return UUID_RE.test(value) ? value.toLowerCase() : "null";
   if (kind === "number")
-    return NUMBER_RE.test(v) && Number.isFinite(Number(v)) ? String(Number(v)) : "null";
+    return NUMBER_RE.test(value) && Number.isFinite(Number(value))
+      ? String(Number(value) === 0 ? 0 : Number(value))
+      : "null";
   if (kind === "integer") {
-    if (!INTEGER_RE.test(v)) return "null";
+    if (!INTEGER_RE.test(value)) return "null";
     try {
-      return BigInt(v).toString();
+      return BigInt(value).toString();
     } catch {
       return "null";
     }
   }
-  const lower = v.toLowerCase();
+  const lower = value.toLowerCase();
   if (lower === "true" || lower === "1") return "true";
   if (lower === "false" || lower === "0") return "false";
   return "null";
+}
+
+/** One field value across sources, mirroring the Zig FieldVal:
+ *  params/query/headers are raw strings; body carries its JSON
+ *  kind so type checks stay strict there (a JSON number does
+ *  not satisfy string, a JSON string does not satisfy number). */
+interface FieldVal {
+  present: boolean;
+  raw?: string; // string form (body: JSON string only)
+  bodyKind?: "string" | "number" | "boolean";
+  num?: number;
+  bool?: boolean;
+  invalid?: boolean; // body object/array where a primitive is required
+}
+
+function bodyFieldVal(v: unknown): FieldVal {
+  if (v === undefined || v === null) return { present: false };
+  if (typeof v === "string") return { present: true, raw: v, bodyKind: "string" };
+  if (typeof v === "boolean") return { present: true, bodyKind: "boolean", bool: v };
+  if (typeof v === "number") return { present: true, bodyKind: "number", num: v };
+  return { present: true, invalid: true, bodyKind: "string" };
+}
+
+/** Canonical form of a present field under a type, or null when
+ *  the value does not satisfy the type. Body numbers keep JS
+ *  number semantics: 1.0/1e2 are integers (JSON.parse already
+ *  folded them), 1.5 is not — same verdict as the Zig lane. */
+function typedFieldValue(type: FastRouteFieldType, fv: FieldVal): string | null {
+  if (!fv.present || fv.invalid) return null;
+  if (type === "string" || type === "uuid") {
+    if (fv.bodyKind !== undefined && fv.bodyKind !== "string") return null;
+    if (fv.raw === undefined) return null;
+    const canon = canonicalTyped(type, fv.raw);
+    return canon === "null" && type === "uuid" ? null : canon;
+  }
+  if (type === "boolean") {
+    if (fv.bodyKind !== undefined) {
+      if (fv.bodyKind !== "boolean") return null;
+      return fv.bool ? "true" : "false";
+    }
+    const canon = canonicalTyped("boolean", fv.raw ?? "");
+    return canon === "null" ? null : canon;
+  }
+  if (type === "number") {
+    if (fv.bodyKind !== undefined) {
+      if (fv.bodyKind !== "number" || !Number.isFinite(fv.num)) return null;
+      return String(fv.num === 0 ? 0 : fv.num);
+    }
+    const canon = canonicalTyped("number", fv.raw ?? "");
+    return canon === "null" ? null : canon;
+  }
+  // integer
+  if (fv.bodyKind !== undefined) {
+    if (fv.bodyKind !== "number" || !Number.isInteger(fv.num)) return null;
+    return String(fv.num === 0 ? 0 : fv.num);
+  }
+  const canon = canonicalTyped("integer", fv.raw ?? "");
+  return canon === "null" ? null : canon;
 }
 
 /** Validate spec lines for the Zig table payload:
@@ -2366,43 +2714,100 @@ function rateLimitSpecLine(rl: FastRouteRateLimit): string {
 function checkField(
   source: ValidateSource,
   name: string,
-  raw: string | undefined,
+  fv: FieldVal,
   rule: FastRouteFieldRule,
   issues: ValidationIssue[],
 ): void {
   const label = `${source}.${name}`;
-  if (raw === undefined) {
+  if (!fv.present) {
     if (rule.required) issues.push({ source, name, message: `${label} is required` });
     return;
   }
   const type = rule.type ?? "string";
-  if (rule.enum && rule.enum.length > 0 && !rule.enum.includes(raw))
-    issues.push({ source, name, message: `${label} must be one of ${rule.enum.join(", ")}` });
-  if (type === "number" || type === "integer") {
-    const ok =
-      type === "number"
-        ? NUMBER_RE.test(raw.trim()) && Number.isFinite(Number(raw))
-        : INTEGER_RE.test(raw.trim());
-    if (!ok) {
-      issues.push({ source, name, message: `${label} must be ${type === "number" ? "a number" : "an integer"}` });
-      return;
+  const canonical = typedFieldValue(type, fv);
+  if (canonical === null) {
+    issues.push({
+      source,
+      name,
+      message:
+        type === "string"
+          ? `${label} must be a string`
+          : type === "uuid"
+            ? `${label} must be a uuid`
+            : `${label} must be ${type === "number" ? "a number" : type === "integer" ? "an integer" : "a boolean"}`,
+    });
+    return;
+  }
+  // Bounds: numeric for number/integer (exact BigInt compare
+  // for raw integer strings, f64 would round past 2^53),
+  // UTF-8 byte length for string/uuid, none for boolean.
+  let inBounds = true;
+  if (type === "number") {
+    const n = fv.bodyKind !== undefined ? fv.num! : Number(fv.raw);
+    if (rule.min !== undefined && n < rule.min) inBounds = false;
+    if (rule.max !== undefined && n > rule.max) inBounds = false;
+    if (!inBounds)
+      issues.push({
+        source, name,
+        message: `${label} must be ${rule.min !== undefined && n < rule.min ? `>= ${rule.min}` : `<= ${rule.max}`}`,
+      });
+  } else if (type === "integer") {
+    if (fv.bodyKind !== undefined) {
+      const n = fv.num!;
+      if (rule.min !== undefined && n < rule.min) inBounds = false;
+      if (rule.max !== undefined && n > rule.max) inBounds = false;
+    } else {
+      const n = BigInt(fv.raw!);
+      const bound = (v: number): bigint | null =>
+        Number.isInteger(v) ? BigInt(v) : null;
+      const lo = rule.min !== undefined ? bound(rule.min) : null;
+      const hi = rule.max !== undefined ? bound(rule.max) : null;
+      if (lo !== null && n < lo) inBounds = false;
+      else if (rule.min !== undefined && lo === null && Number(n) < rule.min) inBounds = false;
+      if (hi !== null && n > hi) inBounds = false;
+      else if (rule.max !== undefined && hi === null && Number(n) > rule.max) inBounds = false;
     }
-    const n = Number(raw);
-    if (rule.min !== undefined && n < rule.min)
-      issues.push({ source, name, message: `${label} must be >= ${rule.min}` });
-    if (rule.max !== undefined && n > rule.max)
-      issues.push({ source, name, message: `${label} must be <= ${rule.max}` });
-  } else if (type === "boolean") {
-    if (canonicalTyped("boolean", raw) === "null")
-      issues.push({ source, name, message: `${label} must be a boolean` });
-  } else if (type === "uuid") {
-    if (!UUID_RE.test(raw.trim()))
-      issues.push({ source, name, message: `${label} must be a uuid` });
-  } else {
-    if (rule.min !== undefined && raw.length < rule.min)
-      issues.push({ source, name, message: `${label} must be at least ${rule.min} characters` });
-    if (rule.max !== undefined && raw.length > rule.max)
-      issues.push({ source, name, message: `${label} must be at most ${rule.max} characters` });
+    if (!inBounds) {
+      const n = fv.bodyKind !== undefined ? fv.num! : Number(BigInt(fv.raw!));
+      issues.push({
+        source, name,
+        message: `${label} must be ${rule.min !== undefined && n < rule.min ? `>= ${rule.min}` : `<= ${rule.max}`}`,
+      });
+    }
+  } else if (type === "string" || type === "uuid") {
+    const len = encoder.encode(fv.raw!).length;
+    if (rule.min !== undefined && len < rule.min) {
+      inBounds = false;
+      issues.push({
+        source, name,
+        message: `${label} must be at least ${rule.min} characters`,
+      });
+    } else if (rule.max !== undefined && len > rule.max) {
+      inBounds = false;
+      issues.push({
+        source, name,
+        message: `${label} must be at most ${rule.max} characters`,
+      });
+    }
+  }
+  if (!inBounds) return;
+  // Enum compares the canonical form or the raw form (uuid
+  // case-insensitively): 1.50 matches "1.5", boolean 1 matches
+  // "true", +007 matches "7". Tokens trim like the Zig spec
+  // encoding (comma-joined, space/tab-trimmed) does.
+  if (rule.enum && rule.enum.length > 0) {
+    const hit = rule.enum.some((token) => {
+      const t = token.trim();
+      return type === "uuid"
+        ? t.toLowerCase() === canonical ||
+            (fv.raw !== undefined && t.toLowerCase() === fv.raw.toLowerCase())
+        : t === canonical || (fv.raw !== undefined && t === fv.raw);
+    });
+    if (!hit)
+      issues.push({
+        source, name,
+        message: `${label} must be one of ${rule.enum.join(", ")}`,
+      });
   }
 }
 
@@ -2433,14 +2838,8 @@ function validateFastRouteRequest(
           continue;
         }
       }
-      for (const [name, rule] of Object.entries(fields)) {
-        const v = obj[name];
-        if (v === undefined || v === null) checkField(source, name, undefined, rule, issues);
-        else if (typeof v === "string") checkField(source, name, v, rule, issues);
-        else if (typeof v === "number" || typeof v === "boolean")
-          checkField(source, name, String(v), rule, issues);
-        else issues.push({ source, name, message: `body.${name} must be a scalar value` });
-      }
+      for (const [name, rule] of Object.entries(fields))
+        checkField(source, name, bodyFieldVal(obj[name]), rule, issues);
       continue;
     }
     for (const [name, rule] of Object.entries(fields)) {
@@ -2450,7 +2849,13 @@ function validateFastRouteRequest(
           : source === "query"
             ? (url.searchParams.get(name) ?? undefined)
             : (req.headers.get(name) ?? undefined);
-      checkField(source, name, raw, rule, issues);
+      checkField(
+        source,
+        name,
+        raw === undefined ? { present: false } : { present: true, raw },
+        rule,
+        issues,
+      );
     }
   }
   return issues;
@@ -2643,6 +3048,19 @@ function installFastRoutes(
   if (rc < 0n) throw new Error(`yatta_server_set_fast_routes failed (${rc})`);
 }
 
+/** Percent-decode one path segment for a param value: the
+ *  pathname arrives encoded, handlers/templates/validation
+ *  see the decoded value (query values decode the same way
+ *  via URLSearchParams). Malformed sequences stay raw. */
+function decodeSegment(seg: string): string {
+  if (!seg.includes("%")) return seg;
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
 function matchFastPattern(
   routes: Record<string, FastRouteResponse> | undefined,
   method: string,
@@ -2663,14 +3081,14 @@ function matchFastPattern(
       const seg = patSegs[i]!;
       if (seg === "*") {
         if (i !== patSegs.length - 1) { ok = false; break; } // trailing only
-        params.rest = actSegs.slice(i).join("/");
+        params.rest = actSegs.slice(i).map(decodeSegment).join("/");
         return { route, params, key };
       }
       const actual = actSegs[i];
       if (actual === undefined) { ok = false; break; }
       if (seg.startsWith(":")) {
         if (!actual) { ok = false; break; }
-        params[seg.slice(1)] = actual;
+        params[seg.slice(1)] = decodeSegment(actual);
       } else if (seg !== actual) { ok = false; break; }
     }
     if (ok && actSegs.length === patSegs.length) return { route, params, key };
@@ -2685,22 +3103,73 @@ function renderTemplateJs(
   params: Record<string, string>,
   body: string,
 ): string {
-  return tpl.replace(
-    /\{\{\s*(json:|number:|integer:|boolean:)?\s*([\w.*-]+)\s*\}\}/g,
-    (_m, prefix: string | undefined, expr: string) => {
-      let value = "";
-      if (expr.startsWith("params.")) value = params[expr.slice(7)] ?? "";
-      else if (expr.startsWith("query.")) value = url.searchParams.get(expr.slice(6)) ?? "";
-      else if (expr.startsWith("headers.")) value = req.headers.get(expr.slice(8)) ?? "";
-      else if (expr === "body") value = body;
-      else if (expr === "method") value = req.method;
-      else if (expr === "path") value = url.pathname;
-      if (prefix === "json:") return JSON.stringify(value).slice(1, -1);
-      if (prefix === "number:" || prefix === "integer:" || prefix === "boolean:")
-        return canonicalTyped(prefix.slice(0, -1) as "number" | "integer" | "boolean", value);
-      return value;
-    },
-  );
+  // Lazily parsed JSON body for typed {{type:body.x}} only,
+  // mirroring the Zig renderer: plain {{body.x}} renders empty,
+  // typed renders the canonical value or null, json: composes
+  // with a type prefix ({{json:number:params.id}}).
+  let parsedBody: Record<string, unknown> | null = null;
+  let bodyTried = false;
+  const bodyField = (name: string): FieldVal => {
+    if (!bodyTried) {
+      bodyTried = true;
+      if (body.trim() !== "") {
+        try {
+          const parsed: unknown = JSON.parse(body);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            parsedBody = parsed as Record<string, unknown>;
+        } catch {}
+      }
+    }
+    return parsedBody ? bodyFieldVal(parsedBody[name]) : { present: false };
+  };
+  return tpl.replace(/\{\{\s*([^{}]*)\}\}/g, (_m, inner: string) => {
+    let expr = inner.trim();
+    let jsonEscape = false;
+    if (expr.startsWith("json:")) {
+      jsonEscape = true;
+      expr = expr.slice(5).trim();
+    }
+    let type: FastRouteFieldType | null = null;
+    const colon = expr.indexOf(":");
+    if (colon > 0) {
+      const maybe = expr.slice(0, colon);
+      if ((FIELD_TYPES as readonly string[]).includes(maybe)) {
+        type = maybe as FastRouteFieldType;
+        expr = expr.slice(colon + 1).trim();
+      }
+    }
+    let value: string;
+    if (type !== null) {
+      let fv: FieldVal = { present: false };
+      if (expr.startsWith("params.")) {
+        const v = params[expr.slice(7)];
+        if (v !== undefined) fv = { present: true, raw: v };
+      } else if (expr.startsWith("query.")) {
+        const v = url.searchParams.get(expr.slice(6));
+        if (v !== null) fv = { present: true, raw: v };
+      } else if (expr.startsWith("headers.")) {
+        const v = req.headers.get(expr.slice(8));
+        if (v !== null) fv = { present: true, raw: v };
+      } else if (expr.startsWith("body.")) {
+        fv = bodyField(expr.slice(5));
+      } else if (expr === "body") fv = { present: true, raw: body };
+      else if (expr === "method") fv = { present: true, raw: req.method };
+      else if (expr === "path") fv = { present: true, raw: url.pathname };
+      value = typedFieldValue(type, fv) ?? "null";
+    } else if (expr.startsWith("params.")) value = params[expr.slice(7)] ?? "";
+    else if (expr.startsWith("query."))
+      value = url.searchParams.get(expr.slice(6)) ?? "";
+    else if (expr.startsWith("headers."))
+      value = req.headers.get(expr.slice(8)) ?? "";
+    else if (expr === "body") value = body;
+    else if (expr === "method") value = req.method;
+    else if (expr === "path") value = url.pathname;
+    else value = "";
+    // Cap before append, like Zig: a huge {{body}} must not
+    // land whole in the rendered response.
+    const capped = value.slice(0, 1024 * 1024);
+    return jsonEscape ? JSON.stringify(capped).slice(1, -1) : capped;
+  });
 }
 
 function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
@@ -2711,11 +3180,23 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
     effectiveTemplate(route);
     validateSpecLines(route);
   }
-  // Local token buckets (route pattern + "|" + identity),
-  // mirroring the Zig bucket_shards semantics. Kept in this
-  // module: reliability lives in ./index, which imports this
-  // file, so importing it here would be circular.
-  const rateBuckets = new Map<string, { tokens: number; updated: number }>();
+  // Local token buckets (route pattern + NUL + identity; NUL
+  // cannot appear in a route key or header value, so identities
+  // containing "|" cannot collide across routes), mirroring
+  // the Zig bucket_shards semantics. Kept in this module:
+  // reliability lives in ./index, which imports this file, so
+  // importing it here would be circular. fullAt is when the
+  // bucket refills to capacity — from then on it is identical
+  // to a fresh bucket and may be evicted.
+  const rateBuckets = new Map<
+    string,
+    { tokens: number; updated: number; fullAt: number }
+  >();
+  // Rotating eviction cursor: a full map sweeps at most 1024
+  // entries per new identity, resuming where the last sweep
+  // stopped, so expired buckets anywhere in the map are
+  // eventually reached without an unbounded scan per request.
+  let rateSweep: Iterator<[string, { fullAt: number }]> | null = null;
   const MAX_JS_CACHE_BYTES = 16 * 1024 * 1024;
   const jsCache = new Map<string, { expires: number; status: number; head: string; body: Uint8Array; bytes: number }>();
   let jsCacheBytes = 0;
@@ -2741,15 +3222,33 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
             ? (srv.requestIP?.(req)?.address ?? "global")
             : (req.headers.get(keySource) ?? "global")
         ).slice(0, 256) || "global";
-        const bucketKey = `${matched!.key}|${identity}`;
+        const bucketKey = `${matched!.key}\0${identity}`;
         const now = Date.now();
         let bucket = rateBuckets.get(bucketKey);
         if (!bucket) {
+          if (rateBuckets.size >= 65_536) {
+            // Bounded sweep for expired (fully refilled, hence
+            // fresh-equivalent) buckets before denying: without
+            // eviction the first 65536 identities would 429
+            // every new identity forever.
+            let scanned = 0;
+            while (scanned < 1024 && rateBuckets.size >= 65_536) {
+              rateSweep ??= rateBuckets.entries();
+              const next = rateSweep.next();
+              if (next.done) {
+                rateSweep = null;
+                break;
+              }
+              scanned++;
+              if (next.value[1].fullAt <= now) rateBuckets.delete(next.value[0]);
+            }
+          }
           // Cap mirrors Zig max_named; a new identity past the
-          // cap is denied instead of growing the map unbounded.
+          // cap (nothing expired to evict) is denied instead of
+          // growing the map unbounded.
           if (rateBuckets.size >= 65_536)
             return Response.json({ error: "rate_limited" }, { status: 429 });
-          bucket = { tokens: rl.capacity, updated: now };
+          bucket = { tokens: rl.capacity, updated: now, fullAt: now };
           rateBuckets.set(bucketKey, bucket);
         }
         bucket.tokens = Math.min(
@@ -2760,6 +3259,12 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
         if (bucket.tokens < 1)
           return Response.json({ error: "rate_limited" }, { status: 429 });
         bucket.tokens -= 1;
+        bucket.fullAt =
+          rl.refillPerSec > 0
+            ? now + ((rl.capacity - bucket.tokens) / rl.refillPerSec) * 1000
+            : bucket.tokens >= rl.capacity
+              ? now
+              : Infinity;
       }
       // Validation runs before any fast-route serving (cache hit,
       // template, echo, static): a bad request gets the same 400
@@ -2789,7 +3294,9 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
         const vary = (fast.cache.varyHeaders ?? [])
           .map((h) => req.headers.get(h) ?? "")
           .join("\0");
-        const cacheKey = `${req.method} ${url.pathname}${url.search}\0${vary}`;
+        // Host is part of the key: the same path on two vhosts
+        // must never share an entry.
+        const cacheKey = `${req.method} ${url.protocol}//${url.host}${url.pathname}${url.search}\0${vary}`;
         const hit = credentialed ? undefined : jsCache.get(cacheKey);
         if (hit && hit.expires > Date.now()) {
           const headers: Record<string, string> = {};
@@ -2803,9 +3310,27 @@ function bunFallback(opts: NativeServeOptions, reason: string): NativeServer {
           });
         }
         const res = await opts.fetch(req, wrapBunServer(srv, reason));
-        const cc = (res?.headers.get("cache-control") ?? "").toLowerCase();
+        const cc = parseCacheControl(res?.headers.get("cache-control") ?? "");
+        const zeroAge = (name: string): boolean => {
+          const raw = cc.get(name);
+          return raw !== undefined && (!/^\d+$/.test(raw) || Number(raw) <= 0);
+        };
+        // Vary names a selecting header: only store when every
+        // named header is already in the key (configured
+        // varyHeaders, or Host, which the key always carries).
+        // Vary: * is never storable.
+        const varyTokens = (res?.headers.get("vary") ?? "")
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => t !== "");
+        const varyUnkeyed = varyTokens.some(
+          (t) => t === "*" || (t !== "host" && !varyHeaders.includes(t)),
+        );
         const uncacheable =
-          credentialed || cc.includes("private") || cc.includes("no-store") || cc.includes("no-cache");
+          credentialed ||
+          cc.has("private") || cc.has("no-store") || cc.has("no-cache") ||
+          zeroAge("max-age") || zeroAge("s-maxage") ||
+          varyUnkeyed;
         if (res && res.status === 200 && fast.cache.ttlMs > 0 && !uncacheable && !res.headers.has("set-cookie")) {
           const body = new Uint8Array(await res.clone().arrayBuffer());
           const headLines: string[] = [];
@@ -2911,12 +3436,15 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
   // different port or size than asked.
   if (opts.port !== undefined && (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535))
     throw new Error("port must be an integer between 0 and 65535");
-  if (opts.workers !== undefined && (!Number.isInteger(opts.workers) || opts.workers < 1 || opts.workers > 1024))
-    throw new Error("workers must be an integer between 1 and 1024");
-  if (opts.idleTimeout !== undefined && (!Number.isFinite(opts.idleTimeout) || opts.idleTimeout < 0 || opts.idleTimeout > 86400))
-    throw new Error("idleTimeout must be between 0 and 86400 seconds");
-  if (opts.maxRequestBodySize !== undefined && (!Number.isSafeInteger(opts.maxRequestBodySize) || opts.maxRequestBodySize < 0))
-    throw new Error("maxRequestBodySize must be a non-negative safe integer");
+  // Zero is not a silent default on any lane: Zig maps
+  // max_body/idle_ms 0 to 10MiB/255s and clamps workers, so
+  // accepting 0 here would run different limits than asked.
+  if (opts.workers !== undefined && (!Number.isInteger(opts.workers) || opts.workers < 1 || opts.workers > 512))
+    throw new Error("workers must be an integer between 1 and 512");
+  if (opts.idleTimeout !== undefined && (!Number.isFinite(opts.idleTimeout) || opts.idleTimeout <= 0 || opts.idleTimeout > 86400))
+    throw new Error("idleTimeout must be > 0 and <= 86400 seconds");
+  if (opts.maxRequestBodySize !== undefined && (!Number.isSafeInteger(opts.maxRequestBodySize) || opts.maxRequestBodySize <= 0))
+    throw new Error("maxRequestBodySize must be a positive safe integer");
   const mode = opts.native ?? (process.env.YATTA_NATIVE === "off" ? "off" : "auto");
   const handlerWorkers = opts.handlerWorkers ?? 0;
   if (
@@ -2947,9 +3475,16 @@ export function nativeServe(opts: NativeServeOptions): NativeServer {
     // synchronously, not bind then tear down via ready:false.
     const hm = opts.handlerModule!;
     if (/^(\.|\/|file:|[A-Za-z]:[\\/])/.test(hm) || hm.includes("/")) {
-      const filePath = hm.startsWith("file:")
-        ? new URL(hm).pathname
-        : resolvePath(hm);
+      // fileURLToPath, not URL.pathname: percent-encoded
+      // characters (%20 in a spaced directory) must decode,
+      // and Windows drive/UNC forms must convert, or an
+      // existing module reports not found.
+      let filePath: string;
+      try {
+        filePath = hm.startsWith("file:") ? fileURLToPath(hm) : resolvePath(hm);
+      } catch {
+        throw new Error(`handlerModule not found: ${hm}`);
+      }
       if (!existsSync(filePath))
         throw new Error(`handlerModule not found: ${hm}`);
     }
