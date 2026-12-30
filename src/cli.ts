@@ -61,6 +61,22 @@ const warn = (msg: string) => log(`${c.yellow}!${c.reset} ${msg}`);
 const fail = (msg: string) => log(`${c.red}✗${c.reset} ${msg}`);
 const step = (msg: string) => log(`${c.cyan}›${c.reset} ${msg}`);
 
+/**
+ * NODE_ENV for `yatta dev`.
+ *
+ * The dev command is the explicit opt-in to development, so an unset (or
+ * empty) NODE_ENV means development here — the same thing the scaffolded
+ * `bun run dev` script gets from `.env.development`. Without this, `yatta
+ * dev` booted production-like: no dashboard, fallback secrets refused, and
+ * the first run looked broken for a reason nothing printed. An explicitly
+ * set value always wins, including production: `NODE_ENV=production yatta
+ * dev` is a deliberate choice and stays fail-closed (dashboard then needs
+ * YATTA_OBSERVE_TOKEN, exactly like a deploy).
+ */
+export function devCommandNodeEnv(raw: string | undefined): string {
+  return raw && raw.trim() !== "" ? raw : "development";
+}
+
 /** Runs a command, streaming output. Returns the exit code. */
 function run(cmd: string, args: string[], cwd?: string): number {
   const res = spawnSync(cmd, args, { stdio: "inherit", cwd, shell: false });
@@ -187,19 +203,29 @@ observer.attach("realtime", realtime);
 // observer never reports ready and nothing is shipped off-box.
 observer.start();
 
-// Wrapping the dispatcher means every request produces a server span, a
+// Wrapping the dispatcher means every app request produces a server span, a
 // duration observation and a trace id header — without any per-route work.
 // Bun.serve hands the server to fetch(), but the wrapper is built before the
 // server exists, so it reads it through this holder.
+//
+// The observer's own /_yatta/* routes bypass the wrapper (fetch claims them
+// first, exactly like the framework entrypoint): a dashboard polling its own
+// telemetry every couple of seconds otherwise records itself as app traffic
+// and drowns the transactions it exists to show.
 let serverRef: unknown;
 
+// One URL parse per request, shared by fetch, the route-name collapse and
+// dispatch instead of each parsing req.url again.
+const requestUrls = new WeakMap<Request, URL>();
+
 const instrumented = observer.instrument(
-  async (request: Request): Promise<Response> => dispatch(request, serverRef),
+  async (request: Request): Promise<Response> =>
+    dispatch(request, serverRef, requestUrls.get(request)),
   // Collapse ids to a route pattern so spans aggregate by shape rather than
   // producing one series per concrete URL. Built with RegExp so the escaping
   // survives being embedded in this template literal.
   (request: Request) =>
-    new URL(request.url).pathname
+    (requestUrls.get(request) ?? new URL(request.url)).pathname
       .replace(new RegExp("\\\\/[0-9a-f-]{16,}", "gi"), "/:id")
       .replace(new RegExp("\\\\/\\\\d+", "g"), "/:n"),
 );
@@ -210,12 +236,28 @@ const server = Bun.serve({
   // port must fail with EADDRINUSE instead of silently sharing it.
   reusePort: false,
 
+  // Bun.serve closes a connection idle for ~10s by default, which silently
+  // kills the dashboard's SSE stream (/_yatta/api/stream) and the realtime
+  // SSE route between heartbeats. 255s is the maximum and comfortably
+  // longer than any heartbeat, matching the framework entrypoint.
+  idleTimeout: 255,
+
   fetch(req, srv) {
     serverRef = srv;
 
     // The peer address exists only here, and auth's per-IP rate limits need it.
     // Recorded before anything else touches the request.
     rememberPeerAddress(req, srv.requestIP(req)?.address);
+
+    const url = new URL(req.url);
+    requestUrls.set(req, url);
+
+    // Observer routes are claimed before instrumentation, so dashboard
+    // polls and its SSE stream never become app transactions. The token
+    // gate inside dispatch still applies to every one of them.
+    if (observer.router.matches(url.pathname)) {
+      return dispatch(req, srv, url);
+    }
 
     return instrumented(req);
   },
@@ -231,10 +273,10 @@ const server = Bun.serve({
 });
 
 /**
- * The real request path, wrapped by the observer so every call is traced.
- *
- * Kept out of fetch() so instrumentation covers the observer's own routes and
- * the runtime's liveness endpoints consistently.
+ * The real request path. App traffic reaches it through the observer
+ * wrapper so every call is traced; the observer's own /_yatta/* routes are
+ * handed straight here by fetch, uninstrumented, so the dashboard never
+ * records its own polling as app transactions.
  */
 
 // The observe token, hashed once at startup. Compared in constant time below;
@@ -251,8 +293,12 @@ function observeTokenMatches(supplied: string): boolean {
   return crypto.timingSafeEqual(suppliedHash, observeTokenHash);
 }
 
-async function dispatch(req: Request, srv: unknown): Promise<Response> {
-  const url = new URL(req.url);
+async function dispatch(
+  req: Request,
+  srv: unknown,
+  parsedUrl?: URL,
+): Promise<Response> {
+  const url = parsedUrl ?? new URL(req.url);
 
   // SSE for the realtime engine. The WebSocket side is attached below via
   // Bun.serve's websocket option; SSE is a plain HTTP response, so without
@@ -263,11 +309,13 @@ async function dispatch(req: Request, srv: unknown): Promise<Response> {
 
   // The observer owns everything under /_yatta/ — health, telemetry, the issue
   // queue and the dashboard — so those endpoints work without registering a route.
-  // Gated, exactly like the framework's own entrypoint: the dashboard HTML 404s
-  // in production, but the /api/* routes behind it answer to anyone unless the
-  // gate closes them too — including POSTs that purge jobs and clear caches.
-  // Open only in development; everywhere else a token is required, and the 404
-  // body stays generic so it names nothing.
+  // Gated, exactly like the framework's own entrypoint: without a token the
+  // whole surface 404s outside development (the /api/* routes behind the
+  // dashboard answer to anyone unless the gate closes them too — including
+  // POSTs that purge jobs and clear caches). With YATTA_OBSERVE_TOKEN set,
+  // production gets the dashboard behind that token: func/observe.ts enables
+  // it when a token exists, and this gate demands the token on every request.
+  // Open only in development; the 404 body stays generic so it names nothing.
   if (observer.router.matches(url.pathname)) {
     if (process.env.NODE_ENV !== "development" && !observeToken) {
       return Response.json({ error: "Not found" }, { status: 404 });
@@ -791,10 +839,14 @@ export const observer = createObserver({
   // breadcrumbed or broadcast. "silent" turns logging off entirely.
   logLevel: process.env.NODE_ENV === "production" ? "warn" : "info",
 
-  // Serve the dashboard. Off by default so it cannot leak in production.
-  // Fail closed: only explicit development gets the dashboard.
-  // Unset NODE_ENV used to count as development here.
-  dashboard: process.env.NODE_ENV === "development",
+  // Serve the dashboard. Fail closed: explicit development, or a configured
+  // YATTA_OBSERVE_TOKEN. The entrypoint gate demands that token on every
+  // /_yatta/* request, so production + token gets the dashboard behind the
+  // token (as the docs promise) while production without one stays dark.
+  // Unset NODE_ENV is production-like and gets neither.
+  dashboard:
+    process.env.NODE_ENV === "development" ||
+    Boolean(process.env.YATTA_OBSERVE_TOKEN),
 
   // Process memory, CPU and event-loop delay. Sampled on a timer, so it is on
   // while developing and off in production unless you turn it on.
@@ -2018,7 +2070,12 @@ export function scaffoldInto(dir: string): void {
   writeYattaFolder(join(dir, "yatta"));
   writeFileSync(join(dir, "package.json"), TEMPLATE_PKG(basename(dir)));
   writeFileSync(join(dir, "tsconfig.json"), TEMPLATE_TSCONFIG);
-  writeFileSync(join(dir, ".env.development"), "NODE_ENV=development\n");
+  // Not a scaffold blocker, so an existing one survives: it may carry the
+  // project's own development settings beyond NODE_ENV.
+  const envDevPath = join(dir, ".env.development");
+  if (!existsSync(envDevPath)) {
+    writeFileSync(envDevPath, "NODE_ENV=development\n");
+  }
   ok(`Scaffolded ${dir}/`);
 }
 
@@ -2055,6 +2112,16 @@ function cmdInit(): number {
   step("Creating yatta/…");
 
   writeYattaFolder(yattaDir);
+
+  // The dev script wireUpProjectPackage writes loads .env.development;
+  // init never wrote that file, so `bun run dev` in an init-ed project
+  // pointed at a missing env file and NODE_ENV stayed unset
+  // (production-like: no dashboard). Write it like `yatta new` does,
+  // without overwriting one the project already has.
+  const envDevPath = join(root, ".env.development");
+  if (!existsSync(envDevPath)) {
+    writeFileSync(envDevPath, "NODE_ENV=development\n");
+  }
 
   ok("Created:");
   log("");
@@ -2861,7 +2928,12 @@ export async function main(argv: string[]): Promise<number> {
       return cmdUnlink();
     case "dev": {
       const entry = requireProject("dev");
-      return entry ? run("bun", ["--watch", entry]) : 1;
+      if (!entry) return 1;
+      // spawnSync inherits process.env, so this reaches the server (and
+      // every subsystem it mounts) without a flag the entrypoint would
+      // have to parse. See devCommandNodeEnv for the rule.
+      process.env.NODE_ENV = devCommandNodeEnv(process.env.NODE_ENV);
+      return run("bun", ["--watch", entry]);
     }
     case "start": {
       const entry = requireProject("start");

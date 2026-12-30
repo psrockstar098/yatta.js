@@ -221,6 +221,43 @@ describe("The entrypoint boots", () => {
     expect(good.status).toBe(200);
   }, BOOT_TIMEOUT_MS);
 
+  it("serves the dashboard in production behind the observe token", async () => {
+    // The docs promise: "development by default; in production it needs
+    // YATTA_OBSERVE_TOKEN". The gate let the token through, but the
+    // dashboard flag in func/observe was development-only, so the router
+    // answered a correctly-authenticated production request with
+    // 404 "Dashboard disabled" — the documented path could never work.
+    freshDir();
+    const server = await start({ YATTA_OBSERVE_TOKEN: "entrypoint-observe-token" });
+
+    const dashboard = await fetch(`${server.url}/_yatta/dashboard`, {
+      headers: { "x-yatta-observe-token": "entrypoint-observe-token" },
+    });
+    expect(dashboard.status).toBe(200);
+    expect(dashboard.headers.get("content-type")).toContain("text/html");
+    const html = await dashboard.text();
+    expect(html).not.toContain("Dashboard disabled");
+    expect(html.length).toBeGreaterThan(1000);
+
+    // Enabling the dashboard behind a token must not open it without one.
+    const anonymous = await fetch(`${server.url}/_yatta/dashboard`);
+    expect(anonymous.status).toBe(401);
+
+    const wrong = await fetch(`${server.url}/_yatta/dashboard`, {
+      headers: { "x-yatta-observe-token": "wrong" },
+    });
+    expect(wrong.status).toBe(401);
+  }, BOOT_TIMEOUT_MS);
+
+  it("serves the dashboard in development without a token", async () => {
+    freshDir();
+    const server = await start({ NODE_ENV: "development" });
+
+    const dashboard = await fetch(`${server.url}/_yatta/dashboard`);
+    expect(dashboard.status).toBe(200);
+    expect(dashboard.headers.get("content-type")).toContain("text/html");
+  }, BOOT_TIMEOUT_MS);
+
   it("treats an empty CLUSTER_WORKER_ID as a single node, not a cluster worker", async () => {
     // CLUSTER_WORKER_ID="" used to count as cluster mode (presence check), so the
     // process logged "[Cluster Worker #]" with an empty id and ran one worker per

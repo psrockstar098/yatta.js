@@ -10,7 +10,7 @@
     "typescript": "^7"
   },
   "scripts": {
-    "dev": "bun --watch yatta/main.ts",
+    "dev": "bun --watch --env-file=.env.development yatta/main.ts",
     "start": "bun yatta/main.ts"
   }
 }

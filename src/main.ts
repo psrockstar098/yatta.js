@@ -515,6 +515,14 @@ async function bootstrap() {
            * parameter for a browser you cannot add headers to. In development, and
            * only in development, the gate is open: a token nobody knows yet would
            * make the first run look broken.
+           *
+           * The dashboard flag in func/observe.ts follows the same rule
+           * (development, or a token is configured). It used to be
+           * development-only, so a production deploy with a token passed this
+           * gate and then got "Dashboard disabled" from the router — the
+           * documented production path could never work. Keep the two in step:
+           * token configured ⇒ gate demands it and dashboard serves behind it;
+           * no token outside development ⇒ both stay closed.
            */
           if (env.NODE_ENV !== "development" && !observeToken) {
             return Response.json({ error: "Not found" }, { status: 404 });

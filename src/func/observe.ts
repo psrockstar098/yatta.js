@@ -14,9 +14,16 @@ export const observer = createObserver({
   logLevel: "debug",
 
   // Served by src/main.ts on the observer's own paths.
-  // Fail closed: only explicit development gets the dashboard.
-  // Unset NODE_ENV used to count as development here.
-  dashboard: isExplicitDevelopment(),
+  // Fail closed: explicit development, or a configured observe token.
+  // The token is what the docs promise for production ("in production it
+  // needs YATTA_OBSERVE_TOKEN"), and src/main.ts enforces it on every
+  // /_yatta/* request before the router runs — so enabling the dashboard
+  // here when a token exists does not open it to anyone without the token.
+  // Without a token outside development the dashboard stays off and the
+  // gate in src/main.ts 404s the whole surface. Unset NODE_ENV is
+  // production-like and gets neither.
+  dashboard:
+    isExplicitDevelopment() || Boolean(process.env.YATTA_OBSERVE_TOKEN),
 
   // Process and event-loop metrics, off in production by default because
   // they cost a background sample every ten seconds.

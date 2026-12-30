@@ -2963,6 +2963,20 @@ export class Observer {
   }
 
   private instrumentDb(db: any): any {
+    /*
+     * In place, like every other subsystem — never a returned Proxy.
+     *
+     * This used to wrap `db.run` in place but return a Proxy for the table
+     * handles, and every caller (attachSubsystems, the scaffold template,
+     * the playground) discarded attach()'s return value. So the handle the
+     * app actually held recorded raw SQL but no `db.<table>.<op>` spans and
+     * no slow queries from table calls — the dashboard's Database view was
+     * empty for exactly the wiring the docs tell people to write. Wrapping
+     * the table handles themselves (they are cached per database, so
+     * `db.users`, `db.table("users")` and `db("users")` all reach the same
+     * object) makes the original handle the instrumented one, and the
+     * return value is that same handle for anyone who does keep it.
+     */
     const self = this;
     const slowThreshold = this.slowQueryThresholdMs;
 
@@ -2990,138 +3004,248 @@ export class Observer {
 
     const origRun = db.run;
     if (typeof origRun === "function") {
-      db.run = function (sql: string, params: any[] = [], mode = "all") {
-        // Unsampled request: no span, no SQL normalising, no breadcrumb,
-        // no slow-query record. Error capture stays — it is not sampled.
-        if (self.tracer.activeUnsampled) {
-          try {
-            return origRun.call(this, sql, params, mode);
-          } catch (err) {
-            self.errors.capture(err);
-            throw err;
-          }
-        }
-
-        const start = performance.now();
-        const span = self.tracer.startSpan("db.query", { kind: "client" });
-        // A root span can still roll unsampled; only then pay for the
-        // normalised SQL the span/breadcrumb/slow record would carry.
-        const normSql = span.sampled ? normalizeSql(sql) : "";
-        if (span.sampled) {
-          span.setAttributes({
-            "db.statement": normSql,
-            "db.system": "sqlite",
-          });
-        }
-
-        try {
-          const res = origRun.call(this, sql, params, mode);
-          if (!span.sampled) return res;
-          const duration = performance.now() - start;
-          span.ok();
-          self.tracer.endSpan(span);
-
-          self.errors.breadcrumb(
-            "db",
-            `Executed SQL (${duration.toFixed(1)}ms): ${normSql.slice(0, 80)}`,
-            { durationMs: duration },
-          );
-          recordSlow(duration, normSql, undefined, span);
-          return res;
-        } catch (err) {
-          span.recordError(err);
-          self.tracer.endSpan(span);
-          self.errors.capture(err);
-          throw err;
-        }
-      };
-    }
-
-    return new Proxy(db, {
-      get(target, prop, receiver) {
-        const val = Reflect.get(target, prop, receiver);
-        if (typeof prop !== "string" || !val || typeof val !== "object") {
-          return val;
-        }
-
-        // Only wrap real table handles; wrapping storage drivers broke
-        // bun:sqlite private-field access in v5.
-        if (!isTableHandle(val)) return val;
-
-        return new Proxy(val, {
-          get(tableTarget, tableMethod, tableReceiver) {
-            const methodFn = Reflect.get(
-              tableTarget,
-              tableMethod,
-              tableReceiver,
-            );
-            if (typeof methodFn !== "function") return methodFn;
-
-            return function (this: unknown, ...args: any[]) {
-              // Unsampled request: call through with no span/breadcrumb/
-              // slow-query work; errors are still captured.
-              if (self.tracer.activeUnsampled) {
-                const failedFast = (err: any) => {
+      try {
+        db.run = function (sql: string, params: any[] = [], mode = "all") {
+          // Unsampled request: no span, no SQL normalising, no breadcrumb,
+          // no slow-query record. Error capture stays — it is not sampled.
+          if (self.tracer.activeUnsampled) {
+            try {
+              const res = origRun.call(this, sql, params, mode);
+              if (res instanceof Promise) {
+                return res.then(undefined, (err: any) => {
                   self.errors.capture(err);
                   throw err;
-                };
-                try {
-                  const res = methodFn.apply(this, args);
-                  if (res instanceof Promise)
-                    return res.then(undefined, failedFast);
-                  return res;
-                } catch (err) {
-                  return failedFast(err);
-                }
+                });
               }
+              return res;
+            } catch (err) {
+              self.errors.capture(err);
+              throw err;
+            }
+          }
 
-              const start = performance.now();
-              const opName = `db.${prop}.${String(tableMethod)}`;
-              const span = self.tracer.startSpan(opName, {
-                kind: "client",
-                attributes: {
-                  "db.table": prop,
-                  "db.operation": String(tableMethod),
-                  "db.system": "sqlite",
-                },
-              });
+          const start = performance.now();
+          const span = self.tracer.startSpan("db.query", { kind: "client" });
+          // A root span can still roll unsampled; only then pay for the
+          // normalised SQL the span/breadcrumb/slow record would carry.
+          const normSql = span.sampled ? normalizeSql(sql) : "";
+          if (span.sampled) {
+            span.setAttributes({
+              "db.statement": normSql,
+              "db.system": "sqlite",
+            });
+          }
 
-              const done = (data: any) => {
-                if (!span.sampled) return data;
-                const duration = performance.now() - start;
-                span.ok();
-                self.tracer.endSpan(span);
-                self.errors.breadcrumb(
-                  "db",
-                  `${prop}.${String(tableMethod)} (${duration.toFixed(1)}ms)`,
-                );
-                recordSlow(
-                  duration,
-                  `${prop}.${String(tableMethod)}()`,
-                  prop,
-                  span,
-                );
-                return data;
-              };
-              const failed = (err: any) => {
-                span.recordError(err);
-                self.tracer.endSpan(span);
+          const done = (data: any) => {
+            if (!span.sampled) return data;
+            const duration = performance.now() - start;
+            span.ok();
+            self.tracer.endSpan(span);
+
+            self.errors.breadcrumb(
+              "db",
+              `Executed SQL (${duration.toFixed(1)}ms): ${normSql.slice(0, 80)}`,
+              { durationMs: duration },
+            );
+            recordSlow(duration, normSql, undefined, span);
+            return data;
+          };
+          const failed = (err: any) => {
+            span.recordError(err);
+            self.tracer.endSpan(span);
+            self.errors.capture(err);
+            throw err;
+          };
+
+          try {
+            // Async drivers return a Promise: the span and the slow-query
+            // check must wait for it, or every async query records ~0ms
+            // and no async failure is ever captured. Sync drivers keep
+            // returning their value synchronously.
+            const res = origRun.call(this, sql, params, mode);
+            if (res instanceof Promise) return res.then(done, failed);
+            return done(res);
+          } catch (err) {
+            return failed(err);
+          }
+        };
+      } catch {
+        // A frozen/sealed db handle cannot be wrapped in place. Observing
+        // must never break the app it observes, so leave it unwrapped.
+      }
+    }
+
+    /*
+     * Table operations, wrapped on the table handle itself.
+     *
+     * The explicit op list mirrors instrumentAuth/instrumentStorage.
+     * `where()` is deliberately absent: it only builds a QueryBuilder, and
+     * the builder's terminal calls (all/first/count/exists/paginate) call
+     * the wrapped table methods, so the query still spans exactly once.
+     * Private Table helpers are absent for the same reason — wrapping every
+     * function on the prototype would span requireSchema/deserializeRow
+     * internals and bury the real operations.
+     */
+    const TABLE_OPS = [
+      "findFirst",
+      "findMany",
+      "findById",
+      "first",
+      "insert",
+      "insertMany",
+      "update",
+      "updateById",
+      "upsert",
+      "delete",
+      "deleteById",
+      "count",
+      "exists",
+      "search",
+      "paginate",
+      "rebuildSearchIndex",
+    ] as const;
+
+    // One wrap per table object per attach: schema discovery, own-property
+    // discovery and the table()/unsafeTable() accessors below can all reach
+    // the same cached handle, and wrapping it twice would double every span.
+    const wrappedTables = new WeakSet<object>();
+
+    const wrapTable = (tableName: string, table: any): any => {
+      if (!table || typeof table !== "object") return table;
+      if (wrappedTables.has(table)) return table;
+      // Only wrap real table handles; wrapping storage drivers broke
+      // bun:sqlite private-field access in v5.
+      if (!isTableHandle(table)) return table;
+      wrappedTables.add(table);
+
+      for (const method of TABLE_OPS) {
+        const methodFn = table[method];
+        if (typeof methodFn !== "function") continue;
+
+        try {
+          table[method] = function (this: unknown, ...args: any[]) {
+            // Unsampled request: call through with no span/breadcrumb/
+            // slow-query work; errors are still captured.
+            if (self.tracer.activeUnsampled) {
+              const failedFast = (err: any) => {
                 self.errors.capture(err);
                 throw err;
               };
-
               try {
                 const res = methodFn.apply(this, args);
-                if (res instanceof Promise) return res.then(done, failed);
-                return done(res);
+                if (res instanceof Promise)
+                  return res.then(undefined, failedFast);
+                return res;
               } catch (err) {
-                return failed(err);
+                return failedFast(err);
               }
+            }
+
+            const start = performance.now();
+            const span = self.tracer.startSpan(
+              `db.${tableName}.${method}`,
+              {
+                kind: "client",
+                attributes: {
+                  "db.table": tableName,
+                  "db.operation": method,
+                  "db.system": "sqlite",
+                },
+              },
+            );
+
+            const done = (data: any) => {
+              if (!span.sampled) return data;
+              const duration = performance.now() - start;
+              span.ok();
+              self.tracer.endSpan(span);
+              self.errors.breadcrumb(
+                "db",
+                `${tableName}.${method} (${duration.toFixed(1)}ms)`,
+              );
+              recordSlow(
+                duration,
+                `${tableName}.${method}()`,
+                tableName,
+                span,
+              );
+              return data;
             };
-          },
-        });
-      },
-    });
+            const failed = (err: any) => {
+              span.recordError(err);
+              self.tracer.endSpan(span);
+              self.errors.capture(err);
+              throw err;
+            };
+
+            try {
+              const res = methodFn.apply(this, args);
+              if (res instanceof Promise) return res.then(done, failed);
+              return done(res);
+            } catch (err) {
+              return failed(err);
+            }
+          };
+        } catch {
+          // Frozen/sealed handle: leave that method unwrapped rather than
+          // failing attach() (and with it, boot) over observability.
+        }
+      }
+      return table;
+    };
+
+    /*
+     * Find the tables that already exist. Two shapes reach here:
+     *
+     * - A real Yatta database: table handles are not own properties (they
+     *   resolve through the factory proxy from the schema), so walk the
+     *   schema and pull each cached handle through table()/the property.
+     * - A plain object with table handles as own properties (a hand-rolled
+     *   db, a test double): walk those.
+     */
+    const schema =
+      db.schema && typeof db.schema === "object" ? db.schema : null;
+    if (schema) {
+      for (const tableName of Object.keys(schema)) {
+        try {
+          const handle =
+            typeof db.table === "function"
+              ? db.table(tableName)
+              : db[tableName];
+          wrapTable(tableName, handle);
+        } catch {
+          // A schema entry whose handle cannot be built is the app's error
+          // to surface on use, not attach()'s to throw at boot.
+        }
+      }
+    }
+    for (const prop of Object.keys(db)) {
+      try {
+        wrapTable(prop, db[prop]);
+      } catch {
+        // A throwing getter on an unrelated property must not fail attach.
+      }
+    }
+
+    /*
+     * Tables reached later — db.unsafeTable("audit_log"), a schema table
+     * first touched after attach, db("users") — go through these accessors,
+     * so wrap them too and instrument each handle on first access. The
+     * WeakSet above keeps repeat access from re-wrapping.
+     */
+    for (const accessor of ["table", "unsafeTable"] as const) {
+      const origAccessor = db[accessor];
+      if (typeof origAccessor !== "function") continue;
+      try {
+        db[accessor] = function (this: unknown, name: string, ...rest: any[]) {
+          return wrapTable(name, origAccessor.call(this, name, ...rest));
+        };
+      } catch {
+        // Frozen/sealed db: schema/own-property tables above still wrapped.
+      }
+    }
+
+    return db;
   }
 
   private instrumentCache(cache: any): any {
@@ -3829,9 +3953,10 @@ export class Observer {
     // Cached DB metadata inspection (prevents poll storms)
     const dbInstance = this.attachedSubsystems["db"];
     let databaseStats = {
-      tables: this.cachedDbStats.tables,
-      path: dbInstance?.path || "Database/app.db",
-      journalMode: "WAL",
+      attached: !!dbInstance,
+      tables: dbInstance ? this.cachedDbStats.tables : [],
+      path: dbInstance?.path || null,
+      journalMode: dbInstance ? "WAL" : null,
     };
 
     if (dbInstance?.sqlite && now - this.cachedDbStats.lastChecked > 30_000) {
@@ -3967,6 +4092,7 @@ export class Observer {
       environment: this.environment,
       version: this.version,
       generatedAt: now,
+      tracesSampleRate: this.config.tracesSampleRate ?? 1,
       uptimeSeconds: Math.round((now - this.startedAt) / 1000),
       hardware,
       apdex: apdexStats,
@@ -3977,8 +4103,8 @@ export class Observer {
       slowQueries: this.slowQueries.all().reverse().slice(0, 30),
       services,
       database: databaseStats,
-      queues: { metrics: queueMetrics, dead: deadJobs },
-      cache: cacheMetrics,
+      queues: { metrics: queueMetrics, dead: deadJobs, attached: !!jobsInstance },
+      cache: { ...cacheMetrics, attached: !!cacheInstance },
       realtime: realtimeStats,
       mail: mailStats,
       errors: this.errors.stats(),
@@ -5671,7 +5797,12 @@ function renderApplicationConsole(observer: Observer): string {
     }
 
     // ── Data loading ───────────────────────────────────────────────────────
+    var lastAnalysisAt = 0, lastGraphAt = 0;
     function fetchTelemetry() {
+      // Analysis/graph are separate endpoints; refresh them on the poll
+      // (throttled) or they freeze while the pill says LIVE.
+      if (live && Date.now() - lastAnalysisAt > 10000) { lastAnalysisAt = Date.now(); loadAnalysis(); }
+      if (live && view === 'graph' && Date.now() - lastGraphAt > 10000) { lastGraphAt = Date.now(); loadGraph(); }
       if (telemetryInFlight) return;
       telemetryInFlight = true;
       api('/api/telemetry').then(function (data) {
@@ -5699,7 +5830,7 @@ function renderApplicationConsole(observer: Observer): string {
     }
     function loadIssues(force) {
       if (!force && issuesLoaded && !issuesDirty) return;
-      api('/api/errors').then(function (data) {
+      return api('/api/errors').then(function (data) {
         issues = data.issues || [];
         issueStats = data.stats || issueStats;
         issuesLoaded = true;
@@ -5791,9 +5922,12 @@ function renderApplicationConsole(observer: Observer): string {
       if (live) {
         connect();
         fetchTelemetry();
+        if (view === 'logs') startLogsTimer();
       } else {
         if (es) es.close();
         stopTelemetryPolling();
+        if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+        stopLogsTimer();
         setLiveUI(false);
         $('#live-label').textContent = 'PAUSED';
       }
@@ -5833,6 +5967,7 @@ function renderApplicationConsole(observer: Observer): string {
       else if (view === 'analysis') renderAnalysis();
       else if (view === 'runtime') renderRuntime();
       else if (view === 'audit') renderAudit();
+      else if (view === 'graph') renderGraph();
       else if (view === 'logs') renderLogs();
     }
     function renderNavBadge() {
@@ -5897,7 +6032,7 @@ function renderApplicationConsole(observer: Observer): string {
       var slowest = (state.endpoints || []).slice().sort(function (a, b) { return b.p95Ms - a.p95Ms; })[0];
       function hs(label, val, sub) { return '<div class="card"><div class="card-b"><div class="kpi-label">' + label + '</div><div class="kpi-val" style="font-size:19px">' + val + '</div><div class="kpi-sub">' + sub + '</div></div></div>'; }
       $('#health-strip').innerHTML =
-        hs('Requests (1h)', fmtNum(tot), tot ? (tot < 60 ? (tot / 60).toFixed(1) : Math.round(tot / 60)) + '/min avg' : 'no traffic yet') +
+        hs('Requests (1h)' + (state.tracesSampleRate < 1 ? ' · sampled ' + Math.round(state.tracesSampleRate * 100) + '%' : ''), fmtNum(tot), tot ? (tot < 60 ? (tot / 60).toFixed(1) : Math.round(tot / 60)) + '/min avg' : 'no traffic yet') +
         hs('Error Rate', '<span style="color:' + (errRate > 5 ? 'var(--rose)' : errRate > 1 ? 'var(--amber)' : 'var(--emerald)') + '">' + errRate.toFixed(2) + '%</span>', fmtNum(tot5) + ' server errors') +
         hs('Status Mix', tot ? Math.round((tot2 / tot) * 100) + '% 2xx' : '—', '<div class="mixbar" role="img" aria-label="status mix"><i style="width:' + (tot ? (tot2 / tot) * 100 : 0) + '%;background:var(--emerald)"></i><i style="width:' + (tot ? (tot4 / tot) * 100 : 0) + '%;background:var(--amber)"></i><i style="width:' + (tot ? (tot5 / tot) * 100 : 0) + '%;background:var(--rose)"></i></div>' + fmtNum(tot4) + ' 4xx · ' + fmtNum(tot5) + ' 5xx') +
         hs('Slowest Endpoint', slowest ? fmtMs(slowest.p95Ms) : '—', slowest ? esc(slowest.method + ' ' + slowest.operationId) : 'no endpoints yet') +
@@ -5977,9 +6112,9 @@ function renderApplicationConsole(observer: Observer): string {
       var heapPct = hw.memory.totalMb ? Math.round((hw.memory.rssMb / hw.memory.totalMb) * 100) : 0;
       $('#health-tbody').innerHTML =
         row('Process', true, 'uptime ' + fmtUptime(state.uptimeSeconds || 0)) +
-        row('Database', !!(state.database && state.database.path), (state.database && state.database.journalMode) || 'not attached') +
-        row('Cache', true, Math.round((c.hitRatio || 0) * 100) + '% hit · ' + fmtNum(c.size || 0) + ' entries') +
-        row('Jobs', !(q.dead > 0), fmtNum(q.queued || 0) + ' queued · ' + fmtNum(q.dead || 0) + ' dead') +
+        row('Database', !!(state.database && state.database.attached), (state.database && state.database.attached) ? (state.database.journalMode || 'attached') : 'not attached') +
+        row('Cache', !!c.attached, c.attached ? Math.round((c.hitRatio || 0) * 100) + '% hit · ' + fmtNum(c.size || 0) + ' entries' : 'not attached') +
+        row('Jobs', !!(state.queues && state.queues.attached) && !(q.dead > 0), (state.queues && state.queues.attached) ? fmtNum(q.queued || 0) + ' queued · ' + fmtNum(q.dead || 0) + ' dead' : 'not attached') +
         row('Memory', heapPct < 95, heapPct + '% of system · rss ' + fmtNum(hw.memory.rssMb) + ' MB') +
         row('Event loop', !hw.eventLoop.isBlocked, hw.eventLoop.delayMs + ' ms delay');
     }
@@ -5996,7 +6131,7 @@ function renderApplicationConsole(observer: Observer): string {
         var hT = (t / max) * (H - 12), h5 = (b.c5xx / max) * (H - 12), h4 = (b.c4xx / max) * (H - 12), h2 = hT - h5 - h4;
         if (h2 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h2.toFixed(1) + '" rx="1" fill="#404040"/>';
         if (h4 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - h2 - h4).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h4.toFixed(1) + '" rx="1" fill="#d97706"/>';
-        if (h5 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - hT).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h5.toFixed(1) + '" rx="1" fill="#2dd4bf"/>';
+        if (h5 > 0.5) s += '<rect x="' + x.toFixed(1) + '" y="' + (H - hT).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h5.toFixed(1) + '" rx="1" fill="#f87171"/>';
       });
       svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
       svg.innerHTML = s;
@@ -6144,8 +6279,8 @@ function renderApplicationConsole(observer: Observer): string {
     function renderDatabase() {
       var db = state.database;
       $('#db-info-tbody').innerHTML =
-        kvRow('Path', esc(db.path)) +
-        kvRow('Journal Mode', esc(db.journalMode)) +
+        kvRow('Path', esc(db.path || 'not attached')) +
+        kvRow('Journal Mode', esc(db.journalMode || '—')) +
         kvRow('File Size', (state.hardware.storage.appDbBytes / 1024).toFixed(1) + ' KB');
       $('#db-tables-tbody').innerHTML = (db.tables || []).map(function (t) {
         return '<tr><td class="mono"><strong>' + esc(t.name) + '</strong></td><td class="r mono">' + fmtNum(t.rows) + '</td></tr>';
@@ -6345,24 +6480,28 @@ function renderApplicationConsole(observer: Observer): string {
       }).join('') || emptyRow(5, 'No edges yet');
     }
     function loadRuntime() {
-      api('/api/runtime').then(function (d) { runtime = d; if (view === 'runtime') renderRuntime(); })
+      api('/api/runtime').then(function (d) { runtime = d; if (view === 'runtime') renderRuntime(true); })
         .catch(function (err) { toast('Runtime failed: ' + err.message, 'err'); });
     }
     function saveRuntime(patch, label) {
       api('/api/runtime', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) })
-        .then(function (d) { runtime = d.runtime; renderRuntime(); toast(label + ' saved (audit-logged)'); })
+        .then(function (d) { runtime = d.runtime; renderRuntime(true); toast(label + ' saved (audit-logged)'); })
         .catch(function (err) { toast(err.message, 'err'); loadRuntime(); });
     }
     function ctlRow(label, control) {
       return '<div class="flex" style="justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border)"><span>' + label + '</span>' + control + '</div>';
     }
-    function renderRuntime() {
+    function renderRuntime(force) {
       if (!runtime) { loadRuntime(); return; }
       var r = runtime;
+      // The 2s telemetry poll re-renders this view; rebuilding the form
+      // would wipe whatever the operator is typing. Only load/save
+      // (force) rebuilds it; polls refresh the read-only table below.
+      var rebuildForm = force || !$('#rt-sample');
       var levels = ['trace','debug','info','warn','error','fatal','silent'].map(function (l) {
         return '<option' + (r.logLevel === l ? ' selected' : '') + '>' + l + '</option>';
       }).join('');
-      $('#runtime-form').innerHTML =
+      if (rebuildForm) $('#runtime-form').innerHTML =
         ctlRow('Log level', '<select class="f-select" id="rt-loglevel">' + levels + '</select>') +
         ctlRow('Trace sample rate <span class="faint">(0–1)</span>', '<input class="f-input" id="rt-sample" type="number" min="0" max="1" step="0.05" value="' + r.tracesSampleRate + '" style="width:90px">') +
         ctlRow('Slow query threshold <span class="faint">(ms)</span>', '<input class="f-input" id="rt-slow" type="number" min="1" max="60000" value="' + r.slowQueryThresholdMs + '" style="width:90px">') +
@@ -6377,7 +6516,7 @@ function renderApplicationConsole(observer: Observer): string {
         '<button class="btn ghost sm" data-action="runtime-preset" data-preset="normal">Normal</button>' +
         '<button class="btn ghost sm" data-action="runtime-preset" data-preset="incident">Incident</button></div>';
       var flags = r.featureFlags || {};
-      $('#flags-list').innerHTML = Object.keys(flags).sort().map(function (name) {
+      if (rebuildForm) $('#flags-list').innerHTML = Object.keys(flags).sort().map(function (name) {
         return ctlRow('<span class="mono">' + esc(name) + '</span>',
           '<button class="btn ' + (flags[name] ? '' : 'ghost ') + 'sm" data-action="flag-toggle" data-flag="' + esc(name) + '" data-value="' + (flags[name] ? '0' : '1') + '">' + (flags[name] ? 'ON' : 'OFF') + '</button>');
       }).join('') || '<div class="muted">No flags yet. Add one below; read it with observer.flag(name).</div>';
@@ -6499,19 +6638,24 @@ function renderApplicationConsole(observer: Observer): string {
       api('/api/traces/' + encodeURIComponent(traceId)).then(function (wf) {
         if (!wf) { drawerBody().innerHTML = '<p class="muted">Trace not found in the span buffer.</p>'; return; }
         var isIssue = !!curIssue;
-        if (isIssue && currentDTab() !== 'wf') return; // waterfall is a secondary tab for issues
+        curWf = wf;
+        curSpan = null;
+        if (isIssue && currentDTab() !== 'wf') return; // cached for the Waterfall tab
         if (!isIssue) {
           $('#dw-sub').textContent = 'trace ' + wf.traceId + ' · ' + wf.totalDurationMs + ' ms total';
         }
-        curWf = wf;
-        curSpan = null;
         renderWfPane();
       }).catch(function () {
         drawerBody().innerHTML = '<p class="muted">Could not load trace.</p>';
       });
     }
     function renderWfPane() {
-      if (!curWf) { drawerBody().innerHTML = '<p class="muted">Loading waterfall…</p>'; return; }
+      if (!curWf) {
+        drawerBody().innerHTML = '<p class="muted">Loading waterfall…</p>';
+        var occ = curIssue && (curIssue.occurrences[occIndex] || curIssue.occurrences[0]);
+        if (occ && occ.traceId) loadWaterfall(occ.traceId);
+        return;
+      }
       var wf = curWf;
       var html = '<div class="mono faint" style="font-size:11px;margin-bottom:10px">' + wf.spans.length + ' spans · total ' + fmtMs(wf.totalDurationMs) + '</div>';
       html += wf.spans.map(function (s) {
@@ -6555,13 +6699,10 @@ function renderApplicationConsole(observer: Observer): string {
       api('/api/errors/' + action + '?fingerprint=' + encodeURIComponent(fp), { method: 'POST' })
         .then(function () {
           toast('Issue ' + (action === 'resolve' ? 'resolved' : action === 'ignore' ? 'ignored' : 'reopened'));
-          loadIssues(true);
-    loadAnalysis();
-          if (curIssue && curIssue.fingerprint === fp) {
-            for (var i = 0; i < issues.length; i++) {
-              if (issues[i].fingerprint === fp) { curIssue = issues[i]; break; }
-            }
-          }
+          loadAnalysis();
+          return loadIssues(true).then(function () {
+            if (curIssue && curIssue.fingerprint === fp) openIssue(fp);
+          });
         }).catch(function () { toast('Action failed', 'err'); });
     }
     /*

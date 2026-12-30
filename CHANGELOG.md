@@ -19,6 +19,20 @@ All notable changes to Yatta JS are documented here. The format follows
 - Dashboard health memory row judges RSS against system memory
   (Bun heap % flapped down/up); requests/min shows one decimal
   under 60/hour instead of `0/min`.
+- **Dashboard reachable in production with `YATTA_OBSERVE_TOKEN`**
+  (was 404 "Dashboard disabled" even with a valid token), and in
+  `yatta dev`/playground without `NODE_ENV` set. Still fail-closed
+  in production without a token.
+- **DB instrumentation records on the original handle** — the
+  table Proxy return was discarded by every caller, so no `db.*`
+  spans/slow queries were recorded. Scaffold/playground servers
+  set `idleTimeout: 255` and bypass instrumentation for `/_yatta/*`
+  so dashboard polls don't pollute transactions.
+- Runtime Control form no longer wiped by the 2s poll; issue
+  Waterfall tab no longer hangs on "Loading waterfall…";
+  Analysis/App Graph refresh while LIVE; pause stops all timers;
+  health rows show real attached state (no fake green Database/
+  Cache); sampled counts are labelled with the sample rate.
 
 ### Simplified — two lanes only (2026-12-29)
 - **Removed the separate Yatta Native Fast and Yatta Native

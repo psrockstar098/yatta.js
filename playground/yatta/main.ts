@@ -8,6 +8,7 @@ import api from "./backend/routes";
 import { realtime, sseResponse } from "./func/realtime";
 import { observer } from "./func/observe";
 import { rememberPeerAddress } from "./func/peer";
+import crypto from "node:crypto";
 
 const port = Number(process.env.PORT) || 4000;
 
@@ -44,19 +45,28 @@ observer.attach("realtime", realtime);
 // observer never reports ready and nothing is shipped off-box.
 observer.start();
 
-// Wrapping the dispatcher means every request produces a server span, a
+// Wrapping the dispatcher means every app request produces a server span, a
 // duration observation and a trace id header — without any per-route work.
 // Bun.serve hands the server to fetch(), but the wrapper is built before the
 // server exists, so it reads it through this holder.
+//
+// The observer's own /_yatta/* routes bypass the wrapper (fetch claims them
+// first, exactly like the framework entrypoint): a dashboard polling its own
+// telemetry every couple of seconds otherwise records itself as app traffic
+// and drowns the transactions it exists to show.
 let serverRef: unknown;
 
+// One URL parse per request, shared by fetch, the route-name collapse and
+// dispatch instead of each parsing req.url again.
+const requestUrls = new WeakMap<Request, URL>();
+
 const instrumented = observer.instrument(
-  async (request: Request): Promise<Response> => dispatch(request, serverRef),
+  async (request: Request): Promise<Response> =>
+    dispatch(request, serverRef, requestUrls.get(request)),
   // Collapse ids to a route pattern so spans aggregate by shape rather than
-  // producing one series per concrete URL. Built with RegExp so the escaping
-  // survives being embedded in this template literal.
+  // producing one series per concrete URL.
   (request: Request) =>
-    new URL(request.url).pathname
+    (requestUrls.get(request) ?? new URL(request.url)).pathname
       .replace(new RegExp("\\/[0-9a-f-]{16,}", "gi"), "/:id")
       .replace(new RegExp("\\/\\d+", "g"), "/:n"),
 );
@@ -65,12 +75,28 @@ const server = Bun.serve({
   port,
   reusePort: true,
 
+  // Bun.serve closes a connection idle for ~10s by default, which silently
+  // kills the dashboard's SSE stream (/_yatta/api/stream) and the realtime
+  // SSE route between heartbeats. 255s is the maximum and comfortably
+  // longer than any heartbeat, matching the framework entrypoint.
+  idleTimeout: 255,
+
   fetch(req, srv) {
     serverRef = srv;
 
     // The peer address exists only here, and auth's per-IP rate limits need it.
     // Recorded before anything else touches the request.
     rememberPeerAddress(req, srv.requestIP(req)?.address);
+
+    const url = new URL(req.url);
+    requestUrls.set(req, url);
+
+    // Observer routes are claimed before instrumentation, so dashboard
+    // polls and its SSE stream never become app transactions. The token
+    // gate inside dispatch still applies to every one of them.
+    if (observer.router.matches(url.pathname)) {
+      return dispatch(req, srv, url);
+    }
 
     return instrumented(req);
   },
@@ -86,13 +112,32 @@ const server = Bun.serve({
 });
 
 /**
- * The real request path, wrapped by the observer so every call is traced.
- *
- * Kept out of fetch() so instrumentation covers the observer's own routes and
- * the runtime's liveness endpoints consistently.
+ * The real request path. App traffic reaches it through the observer
+ * wrapper so every call is traced; the observer's own /_yatta/* routes are
+ * handed straight here by fetch, uninstrumented, so the dashboard never
+ * records its own polling as app transactions.
  */
-async function dispatch(req: Request, srv: unknown): Promise<Response> {
-  const url = new URL(req.url);
+
+// The observe token, hashed once at startup. Compared in constant time below;
+// hashing the supplied value to a fixed 32-byte digest avoids leaking the
+// expected token's length.
+const observeToken = process.env.YATTA_OBSERVE_TOKEN;
+const observeTokenHash = observeToken
+  ? crypto.createHash("sha256").update(observeToken).digest()
+  : null;
+
+function observeTokenMatches(supplied: string): boolean {
+  if (!observeTokenHash) return false;
+  const suppliedHash = crypto.createHash("sha256").update(supplied).digest();
+  return crypto.timingSafeEqual(suppliedHash, observeTokenHash);
+}
+
+async function dispatch(
+  req: Request,
+  srv: unknown,
+  parsedUrl?: URL,
+): Promise<Response> {
+  const url = parsedUrl ?? new URL(req.url);
 
   // SSE for the realtime engine. The WebSocket side is attached below via
   // Bun.serve's websocket option; SSE is a plain HTTP response, so without
@@ -103,7 +148,38 @@ async function dispatch(req: Request, srv: unknown): Promise<Response> {
 
   // The observer owns everything under /_yatta/ — health, telemetry, the issue
   // queue and the dashboard — so those endpoints work without registering a route.
+  // Gated, exactly like the framework's own entrypoint and the scaffold: this
+  // copy used to hand every /_yatta request to the router ungated, so in
+  // production the telemetry/error/log APIs (and POSTs that purge jobs and
+  // clear caches) answered anyone even though the dashboard HTML 404d.
+  // Without a token the whole surface 404s outside development; with
+  // YATTA_OBSERVE_TOKEN set, production gets the dashboard behind that token
+  // (func/observe.ts enables it when a token exists) and this gate demands
+  // the token on every request. Open only in development; the 404 body stays
+  // generic so it names nothing.
   if (observer.router.matches(url.pathname)) {
+    if (process.env.NODE_ENV !== "development" && !observeToken) {
+      return Response.json({ error: "Not found" }, { status: 404 });
+    }
+
+    if (observeTokenHash) {
+      const headerToken = req.headers.get("x-yatta-observe-token");
+      const queryToken = url.searchParams.get("token");
+      const supplied = headerToken ?? queryToken;
+
+      if (!supplied || !observeTokenMatches(supplied)) {
+        return Response.json({ error: "Not authorised" }, { status: 401 });
+      }
+
+      if (queryToken && !headerToken) {
+        console.warn(
+          "[observe] WARNING: Observe token supplied via URL query parameter. " +
+            "This exposes the token in server logs, proxies, and browser history. " +
+            "Use the x-yatta-observe-token header instead.",
+        );
+      }
+    }
+
     return (await observer.router.handle(req)) ??
       Response.json({ error: "Not found" }, { status: 404 });
   }

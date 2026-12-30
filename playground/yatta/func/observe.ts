@@ -26,8 +26,14 @@ export const observer = createObserver({
   // breadcrumbed or broadcast. "silent" turns logging off entirely.
   logLevel: process.env.NODE_ENV === "production" ? "warn" : "info",
 
-  // Serve the dashboard. Off by default so it cannot leak in production.
-  dashboard: process.env.NODE_ENV === "development",
+  // Serve the dashboard. Fail closed: explicit development, or a configured
+  // YATTA_OBSERVE_TOKEN. The entrypoint gate demands that token on every
+  // /_yatta/* request, so production + token gets the dashboard behind the
+  // token (as the docs promise) while production without one stays dark.
+  // Unset NODE_ENV is production-like and gets neither.
+  dashboard:
+    process.env.NODE_ENV === "development" ||
+    Boolean(process.env.YATTA_OBSERVE_TOKEN),
 
   // Process memory, CPU and event-loop delay. Sampled on a timer, so it is on
   // while developing and off in production unless you turn it on.
