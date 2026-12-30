@@ -247,3 +247,16 @@ describe("Scaffold and playground servers keep SSE alive and unpolluted", () => 
     });
   }
 });
+
+describe("Scaffold production boot env", () => {
+  it("scaffold template and playground pass subsystemEnv to every subsystem", async () => {
+    const { readFileSync } = await import("node:fs");
+    const cli = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
+    const playground = readFileSync(new URL("../../playground/yatta/main.ts", import.meta.url), "utf8");
+    for (const src of [cli, playground]) {
+      expect(src).toContain("const subsystemEnv");
+      expect(src).toContain('"AUTH_SECRET"');
+      expect(src.split("env: subsystemEnv").length - 1).toBe(8);
+    }
+  });
+});

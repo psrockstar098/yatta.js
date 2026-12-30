@@ -173,16 +173,25 @@ const port = Number(process.env.PORT) || 4000;
 const runtime = createRuntime({ taskTimeoutMs: 30_000 });
 await runtime.start();
 
+// Env subsystems need, named explicitly: only an allowlist crosses the
+// tenant boundary, so without this production boot fails (auth cannot
+// see AUTH_SECRET/APP_URL). Same list as the framework entrypoint.
+const subsystemEnv: Record<string, string> = {};
+for (const key of ["NODE_ENV","PORT","STORAGE_SECRET","AUTH_SECRET","DATABASE_URL","DATABASE_PATH","APP_URL","RP_ID","S3_BUCKET","S3_ENDPOINT","AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","CLUSTER_WORKER_ID"]) {
+  const value = process.env[key];
+  if (value !== undefined) subsystemEnv[key] = value;
+}
+
 // Heavy, CPU-bound work goes to the cpu pool; everything else to the io pool.
 const subsystems = [
-  defineSubsystem({ name: "auth",    entrypoint: new URL("./func/auth.ts", import.meta.url),    workload: "cpu" }),
-  defineSubsystem({ name: "jobs",    entrypoint: new URL("./func/jobs.ts", import.meta.url),    workload: "cpu" }),
-  defineSubsystem({ name: "db",      entrypoint: new URL("./func/db.ts", import.meta.url),      workload: "io" }),
-  defineSubsystem({ name: "cache",   entrypoint: new URL("./func/cache.ts", import.meta.url),   workload: "io" }),
-  defineSubsystem({ name: "mail",    entrypoint: new URL("./func/mail.ts", import.meta.url),    workload: "io" }),
-  defineSubsystem({ name: "storage", entrypoint: new URL("./func/storage.ts", import.meta.url), workload: "io" }),
-  defineSubsystem({ name: "events",  entrypoint: new URL("./func/events.ts", import.meta.url),  workload: "io" }),
-  defineSubsystem({ name: "cron",    entrypoint: new URL("./func/cron.ts", import.meta.url),    workload: "io" }),
+  defineSubsystem({ name: "auth",    entrypoint: new URL("./func/auth.ts", import.meta.url),    workload: "cpu", env: subsystemEnv }),
+  defineSubsystem({ name: "jobs",    entrypoint: new URL("./func/jobs.ts", import.meta.url),    workload: "cpu", env: subsystemEnv }),
+  defineSubsystem({ name: "db",      entrypoint: new URL("./func/db.ts", import.meta.url),      workload: "io", env: subsystemEnv }),
+  defineSubsystem({ name: "cache",   entrypoint: new URL("./func/cache.ts", import.meta.url),   workload: "io", env: subsystemEnv }),
+  defineSubsystem({ name: "mail",    entrypoint: new URL("./func/mail.ts", import.meta.url),    workload: "io", env: subsystemEnv }),
+  defineSubsystem({ name: "storage", entrypoint: new URL("./func/storage.ts", import.meta.url), workload: "io", env: subsystemEnv }),
+  defineSubsystem({ name: "events",  entrypoint: new URL("./func/events.ts", import.meta.url),  workload: "io", env: subsystemEnv }),
+  defineSubsystem({ name: "cron",    entrypoint: new URL("./func/cron.ts", import.meta.url),    workload: "io", env: subsystemEnv }),
 ];
 
 for (const subsystem of subsystems) {
