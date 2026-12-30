@@ -23,7 +23,7 @@ const cliSource = readFileSync(new URL("../cli.ts", import.meta.url), "utf8");
 function dispatched(): string[] {
   const body = cliSource.slice(
     cliSource.indexOf("export async function main"),
-    cliSource.indexOf("export async function main") + 4000,
+    cliSource.indexOf("export async function main") + 8000,
   );
 
   const names: string[] = [];
